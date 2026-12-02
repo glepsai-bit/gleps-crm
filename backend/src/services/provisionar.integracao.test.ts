@@ -12,7 +12,6 @@ import request from 'supertest';
 import jwt from 'jsonwebtoken';
 import { randomUUID } from 'crypto';
 import * as bcrypt from 'bcryptjs';
-import { fromZonedTime, formatInTimeZone } from 'date-fns-tz';
 
 const chatMock = vi.hoisted(() => vi.fn());
 vi.mock('./ai/chat', async (orig) => ({ ...(await orig<typeof import('./ai/chat')>()), chat: chatMock }));
@@ -41,7 +40,6 @@ import { createTestApp } from '../test/app';
 import { prisma } from '../config/database';
 import { ValidationError } from '../utils/errors';
 import { criarEtapasFixas } from './tag.service';
-import { codificarHorario } from './agenda.service';
 import { __clearKeyCache } from './ai/client-factory';
 import { mensagemDeModeloInvalido } from './ai/modelos';
 import { SPEC_CLINICA, SPEC_MINIMO, SPEC_SDR } from './provisionar/fixtures.test-util';
@@ -147,18 +145,20 @@ const respostaChat = (text: string, toolCalls: { id: string; name: string; argum
   finishReason: 'stop',
 });
 
-/** Um horário válido pelas regras do spec (seg–sex, 10:00, ≥ 2 dias à frente). */
-function horarioValidoPara(profissionalId: string, produtoId: string): string {
-  const tz = 'America/Sao_Paulo';
-  let d = new Date(Date.now() + 2 * 86_400_000);
-  for (let i = 0; i < 7; i++) {
-    const dow = Number(formatInTimeZone(d, tz, 'i')) % 7;
-    if (dow >= 1 && dow <= 5) break;
-    d = new Date(d.getTime() + 86_400_000);
-  }
-  const inicio = fromZonedTime(`${formatInTimeZone(d, tz, 'yyyy-MM-dd')}T10:00:00`, tz);
-  return codificarHorario({ profissionalId, produtoId, inicio });
+/**
+ * O id de horário é assinado e preso à conversa (02/12): o teste não consegue
+ * mais montar um — como o modelo, ele só tem o que `consultar_horarios`
+ * devolveu NESTA conversa. Lê o primeiro id da lista ("- id <id> | rótulo | com …").
+ */
+function primeiroHorarioDaConsulta(resultado: string): { id: string; rotulo: string } {
+  const m = resultado.match(/^- id (\S+) \| ([^|]+) \| com /m);
+  if (!m) throw new Error(`a consulta não devolveu horário: ${resultado}`);
+  return { id: m[1], rotulo: m[2].trim() };
 }
+
+/** A última mensagem de ferramenta do turno (o resultado que o modelo acabou de receber). */
+const ultimoResultado = (req: { messages: { role: string; content: string }[] }): string =>
+  [...req.messages].reverse().find((m) => m.role === 'tool')?.content ?? '';
 
 afterEach(async () => {
   await new Promise((r) => setTimeout(r, 800));
@@ -521,6 +521,9 @@ describe('[G] leituras para o kit: GET agente enriquecido, GET conta, PUT ia', (
       configuracao: { antecedenciaMinimaMinutos: 120, etapaAoAgendar: 'agendado' },
       profissionais: [{ userId: carlos!.id, nome: 'Dr. Carlos', email: 'carlos@clinicavidaplena.com' }],
     });
+    // A trava para marcar é opcional e nasce desligada.
+    expect(d.agenda.exigirReserva).toBe(false);
+    expect(d.spec.agenda.exigirReserva).toBe(false);
     expect(d.servicos).toEqual([
       { id: criado.body.data.productIds[0], nome: 'Consulta clínica', valorPadrao: 250, unidade: null, duracaoMinutos: 30, agendavel: true, ativo: true },
       { id: criado.body.data.productIds[1], nome: 'Avaliação', valorPadrao: null, unidade: null, duracaoMinutos: 20, agendavel: true, ativo: true },
@@ -615,24 +618,28 @@ describe('[G] leituras para o kit: GET agente enriquecido, GET conta, PUT ia', (
 describe('POST /agente/:id/simular (sombra, nada grava)', () => {
   it('uma conversa transfere por "humano", outra agenda via efeitos, o histórico acumula — e o banco fica limpo', async () => {
     const { token } = await superAdmin();
-    const { account, carlos } = await contaCliente();
+    const { account } = await contaCliente();
     const criado = await request(app).post(`${ROTA}/agente`).set(authHeader(token)).send({ accountId: account.id, spec: SPEC_CLINICA });
     expect(criado.status).toBe(201);
     const agentId = criado.body.data.agentId as string;
-    const produtoId = criado.body.data.productIds[0] as string;
-    const horarioId = horarioValidoPara(carlos!.id, produtoId);
 
+    // O id sai da consulta desta conversa — o modelo não tem como montar um.
+    let horarioId = '';
     chatMock.mockImplementation(async (req: { messages: { role: string; content: string }[] }) => {
       const ultima = [...req.messages].reverse().find((m) => m.role === 'user')?.content ?? '';
-      const jaRodouFerramenta = req.messages.some((m) => m.role === 'tool');
-      if (jaRodouFerramenta) {
+      const resultado = ultimoResultado(req);
+      if (resultado.startsWith('Marcado')) {
         return respostaChat(JSON.stringify({ mensagem_de_resposta: 'Marcado! Você recebe um lembrete.', rota: 'respondeu', resumo: 'agendou' }));
+      }
+      if (resultado.startsWith('Horários livres')) {
+        horarioId = primeiroHorarioDaConsulta(resultado).id;
+        return respostaChat('', [{ id: 't2', name: 'agendar', arguments: { id: horarioId } }]);
       }
       if (/humano/i.test(ultima)) {
         return respostaChat(JSON.stringify({ mensagem_de_resposta: '', rota: 'humano', resumo: 'pediu uma pessoa' }));
       }
       if (/confirmo/i.test(ultima)) {
-        return respostaChat('', [{ id: 't1', name: 'agendar', arguments: { id: horarioId } }]);
+        return respostaChat('', [{ id: 't1', name: 'consultar_horarios', arguments: { servico: 'Consulta clínica' } }]);
       }
       return respostaChat(JSON.stringify({ mensagem_de_resposta: `entendi: ${ultima}`, rota: 'respondeu', resumo: 'em andamento' }));
     });
@@ -661,7 +668,14 @@ describe('POST /agente/:id/simular (sombra, nada grava)', () => {
     const agenda = conversas[1];
     expect(agenda.agendou).toBe(true);
     // ETAPA G — o relatório traz os argumentos e o resultado de cada ferramenta.
+    // Sem `agenda.exigirReserva` o atalho continua: o texto antigo da consulta e `agendar` com id direto.
+    expect(horarioId).toMatch(/^[a-z2-7]{20}$/);
     expect(agenda.turnos[1].toolCalls).toEqual([
+      {
+        nome: 'consultar_horarios',
+        argumentos: { servico: 'Consulta clínica' },
+        resultadoResumo: expect.stringContaining('se ele já disser "sim" a um deles, chame agendar com o id direto'),
+      },
       { nome: 'agendar', argumentos: { id: horarioId }, resultadoResumo: expect.stringContaining('Marcado:') },
     ]);
     expect(agenda.turnos[1].efeitos.agendou).toMatchObject({ simulado: true, servico: 'Consulta clínica', profissional: 'Dr. Carlos' });
@@ -687,23 +701,30 @@ describe('POST /agente/:id/simular (sombra, nada grava)', () => {
 
   it('[G1] duas conversas reservam o MESMO horário e confirmam SEM id no turno seguinte: as duas agendam, em sequência, e calendar_events = 0', async () => {
     const { token } = await superAdmin();
-    const { account, carlos } = await contaCliente();
+    const { account } = await contaCliente();
     const criado = await request(app).post(`${ROTA}/agente`).set(authHeader(token)).send({ accountId: account.id, spec: SPEC_CLINICA });
     expect(criado.status, JSON.stringify(criado.body)).toBe(201);
     const agentId = criado.body.data.agentId as string;
-    const horarioId = horarioValidoPara(carlos!.id, criado.body.data.productIds[0] as string);
 
+    // Cada conversa consulta e reserva o PRIMEIRO horário da sua lista: é o mesmo
+    // horário nas duas, com ids diferentes (o id é preso à conversa).
+    const reservados: { id: string; rotulo: string }[] = [];
     chatMock.mockImplementation(async (req: { messages: { role: string; content: string }[] }) => {
       const ultima = [...req.messages].reverse().find((m) => m.role === 'user')?.content ?? '';
-      const ultimaFerramenta = [...req.messages].reverse().find((m) => m.role === 'tool')?.content ?? '';
+      const ultimaFerramenta = ultimoResultado(req);
       if (ultimaFerramenta.startsWith('Reservado')) {
         return respostaChat(JSON.stringify({ mensagem_de_resposta: 'Reservei. Confirma?', rota: 'respondeu', resumo: 'reservou' }));
       }
       if (ultimaFerramenta.startsWith('Marcado')) {
         return respostaChat(JSON.stringify({ mensagem_de_resposta: 'Marcado!', rota: 'respondeu', resumo: 'agendou' }));
       }
-      if (/confirmo/i.test(ultima)) return respostaChat('', [{ id: 't2', name: 'agendar', arguments: {} }]);
-      return respostaChat('', [{ id: 't1', name: 'reservar', arguments: { horario_id: horarioId } }]);
+      if (ultimaFerramenta.startsWith('Horários livres')) {
+        const horario = primeiroHorarioDaConsulta(ultimaFerramenta);
+        reservados.push(horario);
+        return respostaChat('', [{ id: 't2', name: 'reservar', arguments: { horario_id: horario.id } }]);
+      }
+      if (/confirmo/i.test(ultima)) return respostaChat('', [{ id: 't3', name: 'agendar', arguments: {} }]);
+      return respostaChat('', [{ id: 't1', name: 'consultar_horarios', arguments: { servico: 'Consulta clínica' } }]);
     });
 
     const res = await request(app)
@@ -719,12 +740,20 @@ describe('POST /agente/:id/simular (sombra, nada grava)', () => {
     const { resumo, conversas } = res.body.data;
     expect(resumo).toMatchObject({ conversas: 2, agendadas: 2, comErro: 0 });
 
-    for (const c of conversas) {
+    // O MESMO horário nas duas (a sombra de uma não ocupa a agenda da outra) — e um id por conversa.
+    expect(reservados).toHaveLength(2);
+    expect(reservados[0].rotulo).toBe(reservados[1].rotulo);
+    expect(reservados[0].id).not.toBe(reservados[1].id);
+
+    conversas.forEach((c: { agendou: boolean; turnos: { toolCalls: unknown[]; efeitos: { agendou: unknown } }[] }, i: number) => {
       expect(c.agendou).toBe(true);
-      expect(c.turnos[0].toolCalls).toEqual([{ nome: 'reservar', argumentos: { horario_id: horarioId }, resultadoResumo: expect.stringContaining('Reservado por') }]);
+      expect(c.turnos[0].toolCalls).toEqual([
+        { nome: 'consultar_horarios', argumentos: { servico: 'Consulta clínica' }, resultadoResumo: expect.stringContaining('Horários livres para Consulta clínica') },
+        { nome: 'reservar', argumentos: { horario_id: reservados[i].id }, resultadoResumo: expect.stringContaining(`Reservado por`) },
+      ]);
       expect(c.turnos[1].toolCalls).toEqual([{ nome: 'agendar', argumentos: {}, resultadoResumo: expect.stringContaining('Marcado:') }]);
       expect(c.turnos[1].efeitos.agendou).toMatchObject({ simulado: true, profissional: 'Dr. Carlos' });
-    }
+    });
 
     // No turno do "confirmo", o prompt lembrava a reserva — sem o modelo carregar a ref.
     // (O run muta o mesmo array `messages` entre as rodadas de ferramenta, então o
@@ -743,6 +772,133 @@ describe('POST /agente/:id/simular (sombra, nada grava)', () => {
 
     // Nada no banco: nem held, nem scheduled.
     expect(await prismaTest.calendarEvent.count()).toBe(0);
+  });
+
+  /*
+    02/12 — `agenda.exigirReserva` DE PONTA A PONTA, pelo caminho que o kit mede:
+    o spec liga o campo, o provisionamento grava no agente, o prompt e as
+    ferramentas perdem o atalho, e a simulação recusa marcar sem reserva (B.2) e
+    sem o valor dito depois de reservar (B.3). Depois de marcar, a conversa sabe
+    que marcou (C). Tudo em sombra: nada vai ao banco.
+  */
+  it('[travas] agenda.exigirReserva: o spec grava a trava no agente, e a simulação só marca com reserva + valor dito — depois, JÁ ESTÁ MARCADO', async () => {
+    const { token } = await superAdmin();
+    const { account, carlos } = await contaCliente();
+    const spec = { ...SPEC_CLINICA, agenda: { ...SPEC_CLINICA.agenda!, exigirReserva: true } };
+    const criado = await request(app).post(`${ROTA}/agente`).set(authHeader(token)).send({ accountId: account.id, spec });
+    expect(criado.status, JSON.stringify(criado.body)).toBe(201);
+    const agentId = criado.body.data.agentId as string;
+
+    // Gravado no agente — é o que as ferramentas leem em tempo de execução.
+    const agente = await prismaTest.aiAgent.findUnique({ where: { id: agentId } });
+    expect(agente!.agenda).toEqual({
+      ativo: true,
+      profissionalIds: [carlos!.id],
+      produtoIds: criado.body.data.productIds,
+      exigirReserva: true,
+    });
+    // O prompt gerado não ensina mais o atalho.
+    expect(agente!.systemPrompt).toContain('se o lead já apontou um horário (o primeiro, o mais cedo, uma hora exata), reserve esse sem listar opções');
+    expect(agente!.systemPrompt).toContain('`agendar` só marca o que foi reservado');
+    expect(agente!.systemPrompt).not.toContain('aceita o horário direto');
+    // E o kit lê o campo de volta.
+    const get = await request(app).get(`${ROTA}/agente/${agentId}`).set(authHeader(token));
+    expect(get.body.data.agenda.exigirReserva).toBe(true);
+    expect(get.body.data.spec.agenda.exigirReserva).toBe(true);
+
+    let horario = { id: '', rotulo: '' };
+    const fala = (texto: string) => respostaChat(JSON.stringify({ mensagem_de_resposta: texto, rota: 'respondeu', resumo: 'em andamento' }));
+    chatMock.mockImplementation(async (req: { messages: { role: string; content: string }[] }) => {
+      const ultima = [...req.messages].reverse().find((m) => m.role === 'user')?.content ?? '';
+      const resultado = ultimoResultado(req);
+      // Depois de uma ferramenta, dentro do turno:
+      if (resultado.startsWith('Horários livres')) {
+        // O modelo tenta o atalho antigo: marcar direto com o id da consulta.
+        horario = primeiroHorarioDaConsulta(resultado);
+        return respostaChat('', [{ id: 't2', name: 'agendar', arguments: { id: horario.id } }]);
+      }
+      if (resultado.startsWith('NÃO marquei: reserve')) {
+        return respostaChat('', [{ id: 't3', name: 'reservar', arguments: { horario_id: horario.id } }]);
+      }
+      if (resultado.startsWith('Reservado')) return fala('Reservei. Posso confirmar?'); // sem dizer o valor
+      if (resultado.startsWith('NÃO marquei: informe o valor')) return fala('A consulta clínica é R$ 250,00. Posso confirmar?');
+      if (resultado.startsWith('Marcado')) return fala('Marcado! Você recebe um lembrete.');
+      if (resultado.startsWith('JÁ ESTÁ MARCADO')) return fala('Está marcado, até lá!');
+      // Começo do turno:
+      if (ultima === 'quero marcar consulta') {
+        return respostaChat('', [{ id: 't1', name: 'consultar_horarios', arguments: { servico: 'Consulta clínica' } }]);
+      }
+      return respostaChat('', [{ id: 't4', name: 'agendar', arguments: {} }]);
+    });
+
+    const res = await request(app)
+      .post(`${ROTA}/agente/${agentId}/simular`)
+      .set(authHeader(token))
+      .send({ conversas: [{ nome: 'Marca com trava', mensagens: ['quero marcar consulta', 'sim, confirmo', 'confirmo sim', 'obrigada!'] }] });
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    const conversa = res.body.data.conversas[0] as {
+      erro: string | null;
+      agendou: boolean;
+      turnos: { toolCalls: { nome: string; argumentos: unknown; resultadoResumo: string }[]; efeitos: { agendou?: unknown }; resposta: string }[];
+    };
+    expect(conversa.erro).toBeNull();
+    expect(conversa.turnos.map((t) => t.toolCalls.map((c) => c.nome))).toEqual([
+      ['consultar_horarios', 'agendar', 'reservar'],
+      ['agendar'],
+      ['agendar'],
+      ['agendar'],
+    ]);
+
+    // Turno 1 — a consulta não oferece mais o atalho; `agendar {id}` sem reserva é recusado (B.2); a reserva pede o valor.
+    const [consulta, atalho, reserva] = conversa.turnos[0].toolCalls;
+    expect(consulta.resultadoResumo).toContain(
+      'Horários livres para Consulta clínica (30 min). Se o lead já apontou um horário (o primeiro, o mais cedo, uma hora exata), reserve esse sem listar opções. Senão, ofereça até 3. Se o lead escolher um, chame reservar com o id:'
+    );
+    expect(consulta.resultadoResumo).not.toContain('chame agendar');
+    expect(atalho.argumentos).toEqual({ id: horario.id });
+    expect(atalho.resultadoResumo).toBe('NÃO marquei: reserve o horário e confirme com o lead antes de marcar. Não diga ao lead que está marcado.');
+    expect(reserva.resultadoResumo).toContain(`Reservado por`);
+    expect(reserva.resultadoResumo).toContain(`${horario.rotulo} com Dr. Carlos (Consulta clínica). Diga ao lead o valor (R$ 250,00) e pergunte se confirma.`);
+    expect(conversa.turnos[0].efeitos.agendou).toBeUndefined();
+
+    // Turno 2 — o lead confirmou, mas o agente não disse o valor depois de reservar (B.3).
+    expect(conversa.turnos[1].toolCalls[0].resultadoResumo).toBe(
+      'NÃO marquei: informe o valor ao lead e peça a confirmação antes de marcar. O valor de Consulta clínica é R$ 250,00 — escreva assim, em reais. A reserva continua guardada; não diga ao lead que está marcado.'
+    );
+    expect(conversa.turnos[1].efeitos.agendou).toBeUndefined();
+    expect(conversa.turnos[1].resposta).toBe('A consulta clínica é R$ 250,00. Posso confirmar?');
+
+    // Turno 3 — agora o valor foi dito (a fala do turno 2 ficou anotada na sombra): marca.
+    expect(conversa.turnos[2].toolCalls[0].resultadoResumo).toContain(`Marcado: ${horario.rotulo} com Dr. Carlos — Consulta clínica.`);
+    expect(conversa.turnos[2].efeitos.agendou).toMatchObject({ simulado: true, servico: 'Consulta clínica', profissional: 'Dr. Carlos' });
+    expect(conversa.agendou).toBe(true);
+
+    // Turno 4 — o lead agradece e o modelo chama agendar de novo (C): não marca outra vez.
+    expect(conversa.turnos[3].toolCalls[0].resultadoResumo).toBe(
+      `JÁ ESTÁ MARCADO: ${horario.rotulo} com Dr. Carlos (Consulta clínica). Não marque de novo; confirme ao lead o dia e a hora. Se o lead pediu OUTRO horário, use remarcar.`
+    );
+    expect(conversa.turnos[3].efeitos.agendou).toBeUndefined();
+    // E o bloco AGORA desse turno já dizia que estava marcado.
+    const chamadas = chatMock.mock.calls.map((c) => c[0] as { system: string; messages: { role: string; content: string }[] });
+    const turnoDoObrigada = chamadas.find((c) => c.messages.some((m) => m.role === 'user' && m.content === 'obrigada!'));
+    expect(turnoDoObrigada?.system).toContain(
+      `CONSULTA MARCADA nesta conversa: ${horario.rotulo} com Dr. Carlos (Consulta clínica). Não marque de novo. Se o lead confirmar outra vez ou agradecer, só repita dia e hora.`
+    );
+    // No turno do primeiro "confirmo" a reserva ainda estava pendente — e não havia consulta marcada.
+    const turnoDoConfirmo = chamadas.find((c) => c.messages.some((m) => m.role === 'user' && m.content === 'sim, confirmo'));
+    expect(turnoDoConfirmo?.system).toContain('RESERVA PENDENTE nesta conversa');
+    expect(turnoDoConfirmo?.system).not.toContain('CONSULTA MARCADA');
+
+    // A ferramenta `agendar` que o modelo recebeu não tem mais o parâmetro id.
+    const ferramentas = (chatMock.mock.calls[0][0] as { tools: { name: string; description: string; parameters: { properties: Record<string, unknown> } }[] }).tools;
+    const agendar = ferramentas.find((t) => t.name === 'agendar')!;
+    expect(agendar.parameters.properties).toEqual({});
+    expect(agendar.description).toContain('sem reserva, não marca: reserve antes');
+
+    // Sombra: nada gravado.
+    expect(await prismaTest.calendarEvent.count()).toBe(0);
+    expect(await prismaTest.message.count()).toBe(0);
+    expect(await prismaTest.conversation.count()).toBe(0);
   });
 
   it('erro de um turno não derruba o lote; limites do corpo em português', async () => {

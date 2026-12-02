@@ -32,7 +32,7 @@ import {
 const ESFORCOS_DE_RACIOCINIO: readonly ReasoningEffort[] = ['minimal', 'low', 'medium', 'high'];
 import type { AiProviderName } from './ai/client-factory';
 import { exigirModeloValido } from './ai/modelos';
-import { agendaService, type ReservaPendente } from './agenda.service';
+import { agendaService, type ReservaPendente, type ConsultaMarcada } from './agenda.service';
 import { formatInTimeZone } from 'date-fns-tz';
 import {
   search,
@@ -71,6 +71,7 @@ import {
   type CatalogoDoAgente,
 } from './agenda/ferramentas';
 import { agoraPorExtenso } from './agenda/horarios';
+import { calendarioSombra } from './agenda/sombra';
 import { contextoDoDisparoParaAgente } from './disparo/contexto';
 
 export type AgentRole = 'classifier' | 'responder' | 'custom';
@@ -598,6 +599,10 @@ class AiAgentService {
     // que substitui a ref que o modelo tinha de carregar entre turnos — e
     // perdia. Best-effort: falhar aqui não derruba o atendimento.
     let reservaPendente: string | null = null;
+    // A CONSULTA JÁ MARCADA nesta conversa também. O resultado de `agendar`
+    // não chega ao turno seguinte (o histórico só leva as falas), e sem este
+    // estado o "confirmo sim" de quem já estava marcado virava segunda marcação.
+    let consultaMarcada: string | null = null;
     if (agenda) {
       try {
         const def = await definicoesDasFerramentasDeAgenda(input.accountId, agenda);
@@ -624,6 +629,20 @@ class AiAgentService {
             error: err instanceof Error ? err.message : String(err),
           });
         }
+        try {
+          const marcadas = await agendaService.consultasMarcadas({
+            accountId: input.accountId,
+            conversationId: input.conversationId ?? null,
+            chaveDeSombra: input.chaveDeSombra ?? null,
+            shadow: input.shadow === true,
+          });
+          consultaMarcada = formatConsultaMarcada(marcadas);
+        } catch (err) {
+          logger.warn('[ai-agent] não foi possível ler as consultas marcadas da conversa; seguindo sem', {
+            conversationId: input.conversationId,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
       }
     }
 
@@ -631,6 +650,7 @@ class AiAgentService {
       agent,
       agora,
       reservaPendente,
+      consultaMarcada,
       hits,
       camposDeMemoria,
       temFerramentaLembrar,
@@ -670,6 +690,16 @@ class AiAgentService {
     // nomes deles. Construída aqui (e não no catálogo estático) porque depende
     // de QUAIS agentes este coordenador pode consultar.
     const depth = input.depth ?? 0;
+    // SOMBRA: nada é enviado nem gravado, e a trava do valor da agenda
+    // (`agenda.exigirReserva`) precisa saber o que o agente disse ao lead
+    // depois de reservar. A fala do turno fica anotada no calendário em
+    // memória da conversa — só a de quem fala com o lead (depth 0), e só se a
+    // conversa já reservou algo (senão `registrarFala` não guarda nada).
+    const anotarFalaEmSombra = (fala: string): void => {
+      if (input.shadow !== true || depth !== 0) return;
+      const chave = input.chaveDeSombra ?? input.conversationId;
+      if (chave) calendarioSombra.registrarFala(chave, fala);
+    };
     const subIds = Array.isArray(agent.subAgentIds) ? (agent.subAgentIds as string[]) : [];
     let especialistas: { id: string; name: string; description: string | null }[] = [];
 
@@ -877,6 +907,7 @@ class AiAgentService {
 
     // Sem schema: o texto é a resposta.
     if (!schema) {
+      anotarFalaEmSombra(res.text);
       return {
         text: res.text,
         efeitos,
@@ -923,6 +954,11 @@ class AiAgentService {
         502
       );
     }
+
+    // O que vai ao lead é `mensagem_de_resposta` (a mesma leitura do bloco
+    // "Atender com IA"); sem esse campo, o texto inteiro.
+    const falaAoLead = (parsed as Record<string, unknown> | null)?.mensagem_de_resposta;
+    anotarFalaEmSombra(typeof falaAoLead === 'string' && falaAoLead.trim() ? falaAoLead : res.text);
 
     return {
       text: res.text,
@@ -1042,6 +1078,8 @@ class AiAgentService {
     agora?: string;
     /** A reserva em aberto desta conversa, já em frase. Entra no bloco AGORA. */
     reservaPendente?: string | null;
+    /** A consulta que esta conversa já marcou, já em frase. Entra no bloco AGORA. */
+    consultaMarcada?: string | null;
     hits: SearchHit[];
     /** Campos declarados deste agente. Vazio = prompt igual ao de antes. */
     camposDeMemoria?: CampoDeMemoria[];
@@ -1101,7 +1139,10 @@ class AiAgentService {
           '"semana que vem") parte daqui. Nunca invente data: se precisar de horário, consulte a agenda.' +
           // A reserva fica DENTRO do bloco AGORA: é estado do momento, e é
           // aqui que o modelo olha quando o lead diz "sim".
-          (p.reservaPendente ? `\n\n${p.reservaPendente}` : '')
+          (p.reservaPendente ? `\n\n${p.reservaPendente}` : '') +
+          // O que já foi MARCADO também: depois de `agendar`, é este estado
+          // que impede o "confirmo sim" de virar segunda marcação.
+          (p.consultaMarcada ? `\n\n${p.consultaMarcada}` : '')
       );
     }
 
@@ -1461,6 +1502,26 @@ export function formatReservaPendente(r: ReservaPendente, tz: string): string {
     `RESERVA PENDENTE nesta conversa: ${quem}, segura até às ${hora}. ` +
     'Se o lead confirmar, chame agendar (sem id) — não pergunte de novo qual horário. ' +
     'Se ele quiser outro horário, consulte e reserve de novo.'
+  );
+}
+
+/**
+ * A consulta que esta conversa JÁ marcou, como o modelo a lê no bloco AGORA.
+ * `null` = nada marcado. É estado, não histórico: some quando a consulta
+ * passa ou é cancelada.
+ */
+export function formatConsultaMarcada(
+  marcadas: Pick<ConsultaMarcada, 'rotulo' | 'profissional' | 'servico'>[]
+): string | null {
+  if (marcadas.length === 0) return null;
+  const quais = marcadas.map((m) => `${m.rotulo} com ${m.profissional} (${m.servico})`);
+  const cabecalho =
+    quais.length === 1
+      ? `CONSULTA MARCADA nesta conversa: ${quais[0]}.`
+      : `CONSULTAS MARCADAS nesta conversa: ${quais.join('; ')}.`;
+  return (
+    `${cabecalho} Não marque de novo. Se o lead confirmar outra vez ou agradecer, só repita dia e hora. ` +
+    'Se ele pedir para mudar ou desmarcar, use remarcar ou cancelar.'
   );
 }
 

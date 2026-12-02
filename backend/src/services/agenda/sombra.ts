@@ -15,6 +15,11 @@
  *
  * Nada aqui é persistente: TTL de duas horas e limpeza preguiçosa. Vazar
  * memória por 30 conversas de simulação não é risco; por 30 mil, seria.
+ *
+ * 02/12 — a conversa em sombra também guarda O QUE O AGENTE DISSE desde a
+ * reserva. Fora da sombra a trava do valor (`agenda.exigirReserva`) lê as
+ * mensagens gravadas pelo envio; em sombra nada é enviado nem gravado, e sem
+ * estas falas `agendar` nunca teria como saber que o valor foi informado.
  */
 
 export interface HorarioDaSombra {
@@ -31,15 +36,26 @@ export interface HorarioDaSombra {
 
 export interface ReservaDaSombra extends HorarioDaSombra {
   expiraEm: Date;
+  /** Quando a reserva fingida foi feita. */
+  criadaEm: Date;
 }
 
 interface EstadoDaConversa {
   pendente: ReservaDaSombra | null;
   marcada: HorarioDaSombra | null;
+  /**
+   * O que o agente disse ao lead desde a PRIMEIRA reserva do serviço em
+   * negociação. Trocar de horário no mesmo serviço não zera (o lead já ouviu
+   * o valor); reservar outro serviço, sim.
+   */
+  falas: { produtoId: string; textos: string[] } | null;
   tocadoEm: number;
 }
 
 const TTL_MS = 2 * 60 * 60_000;
+/** Teto de falas guardadas por conversa, e de caracteres por fala. */
+const MAXIMO_DE_FALAS = 30;
+const MAXIMO_POR_FALA = 4000;
 /** A partir daqui a limpeza preguiçosa roda a cada acesso. */
 const LIMIAR_DE_LIMPEZA = 500;
 
@@ -50,7 +66,7 @@ class CalendarioSombra {
     this.limparVencidos();
     let e = this.porChave.get(chave);
     if (!e) {
-      e = { pendente: null, marcada: null, tocadoEm: Date.now() };
+      e = { pendente: null, marcada: null, falas: null, tocadoEm: Date.now() };
       this.porChave.set(chave, e);
     }
     e.tocadoEm = Date.now();
@@ -59,7 +75,29 @@ class CalendarioSombra {
 
   /** Uma reserva por conversa: a nova substitui a anterior (o lead mudou de ideia). */
   reservar(chave: string, reserva: ReservaDaSombra): void {
-    this.estado(chave).pendente = reserva;
+    const e = this.estado(chave);
+    if (!e.falas || e.falas.produtoId !== reserva.produtoId) e.falas = { produtoId: reserva.produtoId, textos: [] };
+    e.pendente = reserva;
+  }
+
+  /**
+   * O agente falou com o lead (fim de um turno em sombra). Só guarda se a
+   * conversa já reservou algo — antes disso não há o que conferir, e a
+   * conversa que nunca toca na agenda não ocupa memória aqui.
+   */
+  registrarFala(chave: string, texto: string): void {
+    const e = this.porChave.get(chave);
+    const fala = String(texto ?? '').trim();
+    if (!e?.falas || !fala) return;
+    e.falas.textos.push(fala.slice(0, MAXIMO_POR_FALA));
+    if (e.falas.textos.length > MAXIMO_DE_FALAS) e.falas.textos.shift();
+    e.tocadoEm = Date.now();
+  }
+
+  /** O que o agente disse desde a primeira reserva deste serviço nesta conversa. */
+  falasDesdeAReserva(chave: string, produtoId: string): string[] {
+    const e = this.porChave.get(chave);
+    return e?.falas && e.falas.produtoId === produtoId ? [...e.falas.textos] : [];
   }
 
   pendente(chave: string): ReservaDaSombra | null {

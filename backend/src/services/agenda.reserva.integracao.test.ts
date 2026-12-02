@@ -23,7 +23,8 @@ vi.mock('./agenda-google.service', () => ({
 }));
 
 import { prismaTest } from '../test/setup';
-import { agendaService, decodificarHorario } from './agenda.service';
+import { agendaService } from './agenda.service';
+import { codificarHorario } from './agenda/horario-id';
 import { calendarioSombra } from './agenda/sombra';
 
 /** Dois PrismaClient e o TRUNCATE entre casos: mesma defesa dos outros testes de integração. */
@@ -97,7 +98,8 @@ describe('venda com agendamento em 3 turnos', () => {
     const conversa = await c.novaConversa();
 
     // Turno 1: o lead pediu "de tarde".
-    const { horarios, avisos } = await agendaService.consultarHorarios({ accountId: c.account.id, agenda: c.agenda, produtoId: c.produto.id, periodo: 'tarde' });
+    // (os ids saem presos à conversa: só ela reserva com eles)
+    const { horarios, avisos } = await agendaService.consultarHorarios({ accountId: c.account.id, agenda: c.agenda, produtoId: c.produto.id, periodo: 'tarde', conversationId: conversa.id });
     expect(avisos).toEqual([]);
     expect(horarios.length).toBeGreaterThan(0);
     expect(horarios.length).toBeLessThanOrEqual(8);
@@ -137,7 +139,7 @@ describe('venda com agendamento em 3 turnos', () => {
   it('agendar direto pelo id do horário (o lead já disse "sim" ao oferecido) — sem reservar antes', async () => {
     const c = await cenario();
     const conversa = await c.novaConversa();
-    const { horarios } = await agendaService.consultarHorarios({ accountId: c.account.id, agenda: c.agenda, produtoId: c.produto.id });
+    const { horarios } = await agendaService.consultarHorarios({ accountId: c.account.id, agenda: c.agenda, produtoId: c.produto.id, conversationId: conversa.id });
     const r = await agendaService.agendar({ accountId: c.account.id, agenda: c.agenda, ref: horarios[0].id, contactId: c.contato.id, conversationId: conversa.id, shadow: false });
     expect(r.ok).toBe(true);
     expect(await prismaTest.calendarEvent.count({ where: { accountId: c.account.id, status: 'scheduled' } })).toBe(1);
@@ -149,7 +151,7 @@ describe('venda com agendamento em 3 turnos', () => {
     const nada = await agendaService.agendar({ accountId: c.account.id, agenda: c.agenda, ref: null, contactId: c.contato.id, conversationId: conversa.id, shadow: false });
     expect(nada).toEqual({ ok: false, motivo: 'não há reserva pendente nesta conversa — consulte os horários, ofereça, e chame agendar com o id do horário escolhido' });
 
-    const { horarios } = await agendaService.consultarHorarios({ accountId: c.account.id, agenda: c.agenda, produtoId: c.produto.id });
+    const { horarios } = await agendaService.consultarHorarios({ accountId: c.account.id, agenda: c.agenda, produtoId: c.produto.id, conversationId: conversa.id });
     await agendaService.reservar({ accountId: c.account.id, agenda: c.agenda, horarioId: horarios[0].id, contactId: c.contato.id, conversationId: conversa.id, shadow: false });
     const inventada = await agendaService.agendar({ accountId: c.account.id, agenda: c.agenda, ref: 'terça às 15h', contactId: c.contato.id, conversationId: conversa.id, shadow: false });
     expect(inventada).toEqual({
@@ -167,10 +169,10 @@ describe('venda com agendamento em 3 turnos', () => {
 
   it('reserva VENCIDA: horário ainda livre marca (com aviso); horário tomado devolve "venceu às HH:MM"', async () => {
     const c = await cenario();
-    const { horarios } = await agendaService.consultarHorarios({ accountId: c.account.id, agenda: c.agenda, produtoId: c.produto.id });
 
     // Livre: marca, avisando.
     const convA = await c.novaConversa();
+    const { horarios } = await agendaService.consultarHorarios({ accountId: c.account.id, agenda: c.agenda, produtoId: c.produto.id, conversationId: convA.id });
     const resA = await agendaService.reservar({ accountId: c.account.id, agenda: c.agenda, horarioId: horarios[0].id, contactId: c.contato.id, conversationId: convA.id, shadow: false });
     if (!resA.ok) throw new Error(resA.motivo);
     await prismaTest.calendarEvent.update({ where: { id: resA.reservaId }, data: { holdExpiresAt: new Date(Date.now() - 10 * 60_000) } });
@@ -180,10 +182,19 @@ describe('venda com agendamento em 3 turnos', () => {
 
     // Tomado: outra pessoa marcou o mesmo horário enquanto a reserva estava vencida.
     const convB = await c.novaConversa();
-    const resB = await agendaService.reservar({ accountId: c.account.id, agenda: c.agenda, horarioId: horarios[1].id, contactId: c.contato.id, conversationId: convB.id, shadow: false });
+    // O id que a conversa A recebeu para o horário[1] não reserva na B…
+    const comIdDaA = await agendaService.reservar({ accountId: c.account.id, agenda: c.agenda, horarioId: horarios[1].id, contactId: c.contato.id, conversationId: convB.id, shadow: false });
+    expect(comIdDaA).toEqual({ ok: false, codigo: 'id_desconhecido', motivo: 'esse id não veio da última consulta' });
+    // …o que a B receberia para o mesmo horário, sim.
+    const idNaB = codificarHorario(
+      { profissionalId: c.prof.id, produtoId: c.produto.id, inicio: horarios[1].inicio },
+      { accountId: c.account.id, conversa: convB.id }
+    );
+    const resB = await agendaService.reservar({ accountId: c.account.id, agenda: c.agenda, horarioId: idNaB, contactId: c.contato.id, conversationId: convB.id, shadow: false });
     if (!resB.ok) throw new Error(resB.motivo);
     await prismaTest.calendarEvent.update({ where: { id: resB.reservaId }, data: { holdExpiresAt: new Date(Date.now() - 10 * 60_000) } });
-    const h = decodificarHorario(horarios[1].id)!;
+    // O horário já vem na consulta: o id é opaco e não é para ser aberto.
+    const h = { inicio: horarios[1].inicio };
     await comRetry(() =>
       prismaTest.calendarEvent.create({
         data: {
@@ -207,7 +218,7 @@ describe('venda com agendamento em 3 turnos', () => {
   it('reservar de novo na mesma conversa substitui a anterior (que fica cancelada)', async () => {
     const c = await cenario();
     const conversa = await c.novaConversa();
-    const { horarios } = await agendaService.consultarHorarios({ accountId: c.account.id, agenda: c.agenda, produtoId: c.produto.id });
+    const { horarios } = await agendaService.consultarHorarios({ accountId: c.account.id, agenda: c.agenda, produtoId: c.produto.id, conversationId: conversa.id });
     const a = await agendaService.reservar({ accountId: c.account.id, agenda: c.agenda, horarioId: horarios[0].id, contactId: c.contato.id, conversationId: conversa.id, shadow: false });
     const b = await agendaService.reservar({ accountId: c.account.id, agenda: c.agenda, horarioId: horarios[1].id, contactId: c.contato.id, conversationId: conversa.id, shadow: false });
     expect(a.ok && b.ok).toBe(true);

@@ -18,6 +18,7 @@ const prismaMock = vi.hoisted(() => {
     product: { findMany: vi.fn(), findFirst: vi.fn(), update: vi.fn() },
     user: { findMany: vi.fn(), findFirst: vi.fn() },
     contact: { findFirst: vi.fn() },
+    message: { findMany: vi.fn() },
     flowRun: { updateMany: vi.fn() },
     calendarEvent,
     $executeRaw: vi.fn(),
@@ -43,7 +44,8 @@ const googleMock = vi.hoisted(() => ({
 }));
 vi.mock('./agenda-google.service', () => ({ agendaGoogleService: googleMock }));
 
-import { agendaService, codificarHorario, decodificarHorario, espalharPorDia } from './agenda.service';
+import { agendaService, espalharPorDia } from './agenda.service';
+import { codificarHorario, type HorarioDecodificado } from './agenda/horario-id';
 import { calendarioSombra } from './agenda/sombra';
 
 const TZ = 'America/Sao_Paulo';
@@ -51,6 +53,12 @@ const TZ = 'America/Sao_Paulo';
 const AGORA = new Date('2026-09-30T13:00:00Z');
 const sp = (iso: string) => new Date(iso + '-03:00');
 const AGENDA = { profissionalIds: ['u-marina', 'u-ana'], produtoIds: ['p-botox'] };
+/**
+ * O id que `consultarHorarios` entregaria para este horário NESTA conversa
+ * (null = execução sem conversa). O id é assinado e preso à conversa: o de
+ * uma não vale na outra.
+ */
+const idDe = (h: HorarioDecodificado, conversa: string | null = null) => codificarHorario(h, { accountId: 'acc-1', conversa });
 
 const googleOk = { conectado: true, email: 'm@x', podeEscrever: true, precisaReconectar: false, motivo: null };
 const semGoogle = { conectado: false, email: null, podeEscrever: false, precisaReconectar: false, motivo: null };
@@ -75,6 +83,7 @@ function contaPadrao() {
   prismaMock.calendarEvent.findMany.mockResolvedValue([]);
   prismaMock.calendarEvent.findFirst.mockResolvedValue(null);
   prismaMock.contact.findFirst.mockResolvedValue({ nome: 'Carla', telefone: '+5511999999999' });
+  prismaMock.message.findMany.mockResolvedValue([]);
 }
 
 beforeEach(() => {
@@ -86,12 +95,28 @@ beforeEach(() => {
 });
 
 describe('ids de horário', () => {
-  it('codifica e decodifica sem perder nada; lixo vira null', () => {
-    const h = { profissionalId: 'u-marina', produtoId: 'p-botox', inicio: sp('2026-10-01T09:00:00') };
-    const id = codificarHorario(h);
-    expect(decodificarHorario(id)).toEqual(h);
-    expect(decodificarHorario('abc')).toBeNull();
-    expect(decodificarHorario('')).toBeNull();
+  // O formato do id (assinado, opaco, preso à conversa) tem teste próprio em
+  // agenda/horario-id.test.ts. Aqui: o que a CONSULTA entrega.
+  it('a consulta entrega ids presos à conversa em que os horários serão oferecidos', async () => {
+    const consultar = (extra: Record<string, unknown>) =>
+      agendaService.consultarHorarios({ accountId: 'acc-1', agenda: AGENDA, produtoId: 'p-botox', profissionalId: 'u-marina', dia: '2026-10-01', agora: AGORA, ...extra });
+    const h = { profissionalId: 'u-marina', produtoId: 'p-botox', inicio: sp('2026-10-01T10:00:00') };
+
+    const daConversa = (await consultar({ conversationId: 'conv-1' })).horarios.find((x) => x.rotulo.endsWith('10:00'))!;
+    expect(daConversa.id).toBe(idDe(h, 'conv-1'));
+    expect(daConversa.id).not.toBe(idDe(h, 'conv-2'));
+    expect(daConversa.id).toMatch(/^[a-z2-7]{20}$/);
+
+    // Sem conversa (tela de regras, teste de agente): o id não serve em conversa nenhuma.
+    const semConversa = (await consultar({})).horarios.find((x) => x.rotulo.endsWith('10:00'))!;
+    expect(semConversa.id).toBe(idDe(h, null));
+
+    // Em sombra, a conversa é a chave do calendário em memória.
+    const daSombra = (await consultar({ shadow: true, chaveDeSombra: 'sim:c1', conversationId: null })).horarios.find((x) => x.rotulo.endsWith('10:00'))!;
+    expect(daSombra.id).toBe(idDe(h, 'sim:c1'));
+    // Fora da sombra a chave não conta: vale a conversa.
+    const real = (await consultar({ shadow: false, chaveDeSombra: 'sim:c1', conversationId: 'conv-1' })).horarios.find((x) => x.rotulo.endsWith('10:00'))!;
+    expect(real.id).toBe(idDe(h, 'conv-1'));
   });
 
   it('espalharPorDia não entrega seis do mesmo dia', () => {
@@ -171,7 +196,8 @@ describe('consultarHorarios', () => {
 });
 
 describe('agendar', () => {
-  const horario = () => codificarHorario({ profissionalId: 'u-marina', produtoId: 'p-botox', inicio: sp('2026-10-01T10:00:00') });
+  const horario = (conversa: string | null = null) =>
+    idDe({ profissionalId: 'u-marina', produtoId: 'p-botox', inicio: sp('2026-10-01T10:00:00') }, conversa);
 
   it('Google primeiro, depois local com trava; devolve a reunião com a etapa das regras', async () => {
     googleMock.criarEvento.mockResolvedValue({ googleEventId: 'g-novo', htmlLink: null });
@@ -180,7 +206,7 @@ describe('agendar', () => {
     const r = await agendaService.agendar({
       accountId: 'acc-1',
       agenda: AGENDA,
-      ref: horario(),
+      ref: horario('conv-1'),
       contactId: 'c-1',
       conversationId: 'conv-1',
       shadow: false,
@@ -268,7 +294,7 @@ describe('agendar', () => {
   });
 
   it('profissional sem Google: só a agenda do CRM, sem aviso', async () => {
-    const h = codificarHorario({ profissionalId: 'u-ana', produtoId: 'p-botox', inicio: sp('2026-10-01T09:00:00') });
+    const h = idDe({ profissionalId: 'u-ana', produtoId: 'p-botox', inicio: sp('2026-10-01T09:00:00') });
     prismaMock.calendarEvent.create.mockResolvedValue({ id: 'ev-2' });
     const r = await agendaService.agendar({ accountId: 'acc-1', agenda: AGENDA, ref: h, contactId: 'c-1', conversationId: null, shadow: false, agora: AGORA });
     expect(r.ok).toBe(true);
@@ -292,7 +318,7 @@ describe('agendar', () => {
 describe('reservar', () => {
   it('grava a reserva com validade e devolve o id dela', async () => {
     prismaMock.calendarEvent.create.mockResolvedValue({ id: 'res-1' });
-    const h = codificarHorario({ profissionalId: 'u-marina', produtoId: 'p-botox', inicio: sp('2026-10-01T11:00:00') });
+    const h = idDe({ profissionalId: 'u-marina', produtoId: 'p-botox', inicio: sp('2026-10-01T11:00:00') }, 'conv-1');
     const r = await agendaService.reservar({ accountId: 'acc-1', agenda: AGENDA, horarioId: h, contactId: 'c-1', conversationId: 'conv-1', shadow: false, agora: AGORA });
     expect(r.ok).toBe(true);
     if (!r.ok) return;
@@ -303,7 +329,7 @@ describe('reservar', () => {
 
   it('a reserva anterior DESTA conversa é encerrada antes da nova (o lead mudou de ideia)', async () => {
     prismaMock.calendarEvent.create.mockResolvedValue({ id: 'res-2' });
-    const h = codificarHorario({ profissionalId: 'u-marina', produtoId: 'p-botox', inicio: sp('2026-10-01T11:00:00') });
+    const h = idDe({ profissionalId: 'u-marina', produtoId: 'p-botox', inicio: sp('2026-10-01T11:00:00') }, 'conv-1');
     const r = await agendaService.reservar({ accountId: 'acc-1', agenda: AGENDA, horarioId: h, contactId: 'c-1', conversationId: 'conv-1', shadow: false, agora: AGORA });
     expect(r.ok).toBe(true);
     const encerrou = prismaMock.calendarEvent.updateMany.mock.calls[0][0];
@@ -332,17 +358,29 @@ describe('reserva pendente da conversa', () => {
     profissionalUserId: 'u-marina',
     productId: 'p-botox',
     holdExpiresAt: new Date(AGORA.getTime() + 3 * 60_000),
+    createdAt: new Date(AGORA.getTime() - 2 * 60_000),
     profissional: { nome: 'Dra. Marina' },
     product: { nome: 'Botox' },
   });
+  // A busca pela reserva pendente filtra por conversa; a busca pelo ID de uma
+  // reserva também (a ref de reserva só vale na conversa dela) — então o
+  // dublê só devolve a reserva quando o id pedido, se houver, é o dela.
   const porConversa = (ev: Record<string, unknown> | null) =>
-    prismaMock.calendarEvent.findFirst.mockImplementation(async (q: { where: { conversationId?: string } }) => (q.where.conversationId ? ev : null));
+    prismaMock.calendarEvent.findFirst.mockImplementation(async (q: { where: { conversationId?: string; id?: string } }) =>
+      q.where.conversationId && (!q.where.id || q.where.id === ev?.id) ? ev : null
+    );
 
   it('reservaPendente lê a reserva held desta conversa — inclusive vencida há pouco', async () => {
     porConversa(reservaViva());
     const r = await agendaService.reservaPendente({ accountId: 'acc-1', conversationId: 'conv-1', shadow: false, agora: AGORA });
     expect(r).toMatchObject({ reservaId: RES_9, rotulo: 'quinta-feira, 01/10 às 10:00', profissional: 'Dra. Marina', servico: 'Botox', vencida: false });
-    expect(decodificarHorario(r!.horarioId)).toEqual({ profissionalId: 'u-marina', produtoId: 'p-botox', inicio: sp('2026-10-01T10:00:00') });
+    // Quem, o quê e quando — sem id de horário no meio (o id só existe para o modelo devolver).
+    expect(r).toMatchObject({
+      profissionalId: 'u-marina',
+      produtoId: 'p-botox',
+      inicio: sp('2026-10-01T10:00:00'),
+      criadaEm: new Date(AGORA.getTime() - 2 * 60_000),
+    });
     const where = prismaMock.calendarEvent.findFirst.mock.calls[0][0].where;
     expect(where).toMatchObject({ accountId: 'acc-1', conversationId: 'conv-1', status: 'held' });
     // Vencida até 24h atrás ainda conta.
@@ -406,13 +444,17 @@ describe('reserva pendente da conversa', () => {
     porConversa(reservaViva());
     googleMock.criarEvento.mockResolvedValue({ googleEventId: 'g-novo', htmlLink: null });
     prismaMock.calendarEvent.update.mockResolvedValue({ id: RES_9 });
-    const h = codificarHorario({ profissionalId: 'u-marina', produtoId: 'p-botox', inicio: sp('2026-10-01T10:00:00') });
+    const h = idDe({ profissionalId: 'u-marina', produtoId: 'p-botox', inicio: sp('2026-10-01T10:00:00') }, 'conv-1');
     const r = await agendaService.agendar({ accountId: 'acc-1', agenda: AGENDA, ref: h, contactId: 'c-1', conversationId: 'conv-1', shadow: false, agora: AGORA });
     expect(r.ok).toBe(true);
     expect(prismaMock.calendarEvent.update.mock.calls[0][0].where).toEqual({ id: RES_9 });
     expect(prismaMock.calendarEvent.create).not.toHaveBeenCalled();
-    // A validação ignorou a própria reserva ao procurar ocupação.
-    const whereOcupacoes = prismaMock.calendarEvent.findMany.mock.calls[0][0].where;
+    // A validação ignorou a própria reserva ao procurar ocupação. (A primeira
+    // leitura de eventos agora é a das consultas já marcadas da conversa; a
+    // das ocupações é a que filtra por profissional e traz o OR de status.)
+    const whereOcupacoes = prismaMock.calendarEvent.findMany.mock.calls
+      .map((c) => c[0].where as { OR?: unknown; id?: unknown })
+      .find((w) => w.OR)!;
     expect(whereOcupacoes.id).toEqual({ not: RES_9 });
   });
 
@@ -440,7 +482,8 @@ describe('reserva pendente da conversa', () => {
   ETAPA G — EM SOMBRA A RESERVA VIVE EM MEMÓRIA, POR CONVERSA.
 */
 describe('sombra com chave', () => {
-  const h = () => codificarHorario({ profissionalId: 'u-marina', produtoId: 'p-botox', inicio: sp('2026-10-01T10:00:00') });
+  // Em sombra o id vem preso à conversa simulada (a chave do calendário em memória).
+  const h = (chave: string | null = 'sim:c1') => idDe({ profissionalId: 'u-marina', produtoId: 'p-botox', inicio: sp('2026-10-01T10:00:00') }, chave);
 
   it('reservar num turno, agendar sem ref no seguinte — sem tocar no banco', async () => {
     const r1 = await agendaService.reservar({ accountId: 'acc-1', agenda: AGENDA, horarioId: h(), contactId: null, conversationId: null, shadow: true, chaveDeSombra: 'sim:c1', agora: AGORA });
@@ -463,8 +506,8 @@ describe('sombra com chave', () => {
   });
 
   it('duas conversas simuladas no MESMO horário não se bloqueiam', async () => {
-    const a = await agendaService.reservar({ accountId: 'acc-1', agenda: AGENDA, horarioId: h(), contactId: null, conversationId: null, shadow: true, chaveDeSombra: 'sim:a', agora: AGORA });
-    const b = await agendaService.reservar({ accountId: 'acc-1', agenda: AGENDA, horarioId: h(), contactId: null, conversationId: null, shadow: true, chaveDeSombra: 'sim:b', agora: AGORA });
+    const a = await agendaService.reservar({ accountId: 'acc-1', agenda: AGENDA, horarioId: h('sim:a'), contactId: null, conversationId: null, shadow: true, chaveDeSombra: 'sim:a', agora: AGORA });
+    const b = await agendaService.reservar({ accountId: 'acc-1', agenda: AGENDA, horarioId: h('sim:b'), contactId: null, conversationId: null, shadow: true, chaveDeSombra: 'sim:b', agora: AGORA });
     expect(a.ok && b.ok).toBe(true);
     const ma = await agendaService.agendar({ accountId: 'acc-1', agenda: AGENDA, ref: null, contactId: null, conversationId: null, shadow: true, chaveDeSombra: 'sim:a', agora: AGORA });
     const mb = await agendaService.agendar({ accountId: 'acc-1', agenda: AGENDA, ref: null, contactId: null, conversationId: null, shadow: true, chaveDeSombra: 'sim:b', agora: AGORA });
@@ -474,9 +517,503 @@ describe('sombra com chave', () => {
   });
 
   it('sem chave nem conversa a reserva fingida não sobrevive — agendar sem ref diz isso', async () => {
-    await agendaService.reservar({ accountId: 'acc-1', agenda: AGENDA, horarioId: h(), contactId: null, conversationId: null, shadow: true, agora: AGORA });
+    const semChave = await agendaService.reservar({ accountId: 'acc-1', agenda: AGENDA, horarioId: h(null), contactId: null, conversationId: null, shadow: true, agora: AGORA });
+    expect(semChave.ok).toBe(true);
     const r = await agendaService.agendar({ accountId: 'acc-1', agenda: AGENDA, ref: null, contactId: null, conversationId: null, shadow: true, agora: AGORA });
     expect(r.ok).toBe(false);
+  });
+
+  it('F.1 — remarcar em sombra troca a reunião fingida da conversa, sem banco e sem passar por agendar', async () => {
+    const chave = 'sim:c1';
+    const base = { accountId: 'acc-1', agenda: AGENDA, contactId: null, conversationId: null, shadow: true, chaveDeSombra: chave, agora: AGORA };
+    await agendaService.reservar({ ...base, horarioId: h() });
+    expect((await agendaService.agendar({ ...base, ref: null })).ok).toBe(true);
+
+    const novo = idDe({ profissionalId: 'u-marina', produtoId: 'p-botox', inicio: sp('2026-10-01T11:00:00') }, chave);
+    const r = await agendaService.remarcar({ ...base, horarioId: novo });
+    expect(r).toMatchObject({
+      ok: true,
+      anterior: 'quinta-feira, 01/10 às 10:00',
+      reuniao: { rotulo: 'quinta-feira, 01/10 às 11:00', profissional: 'Dra. Marina', servico: 'Botox', simulado: true, eventoId: `sim:${novo}`, googleEventId: null },
+    });
+    expect(calendarioSombra.marcada(chave)?.rotulo).toBe('quinta-feira, 01/10 às 11:00');
+
+    // Id alterado (ou de outra conversa simulada) não remarca — e a reunião fingida continua onde estava.
+    const deOutra = idDe({ profissionalId: 'u-marina', produtoId: 'p-botox', inicio: sp('2026-10-01T09:00:00') }, 'sim:outra');
+    expect(await agendaService.remarcar({ ...base, horarioId: deOutra })).toEqual({ ok: false, codigo: 'id_desconhecido', motivo: 'esse id não veio da última consulta' });
+    expect(calendarioSombra.marcada(chave)?.rotulo).toBe('quinta-feira, 01/10 às 11:00');
+
+    expect(prismaMock.$transaction).not.toHaveBeenCalled();
+    expect(prismaMock.calendarEvent.update).not.toHaveBeenCalled();
+    expect(prismaMock.calendarEvent.findFirst).not.toHaveBeenCalled();
+    expect(googleMock.atualizarEvento).not.toHaveBeenCalled();
+  });
+});
+
+/*
+  02/12 — A. SÓ VALE O ID QUE A CONSULTA ENTREGOU NESTA CONVERSA.
+
+  Medido: o modelo reescrevia o id (trocava a hora UTC pela local) e a
+  plataforma aceitava, porque o id alterado descrevia outro horário LIVRE. O
+  lead pediu 13h e ficou marcado às 10h.
+*/
+describe('A — id de horário só vale se foi oferecido', () => {
+  // 10:00 e 11:00 de quinta estão LIVRES para a Dra. Marina (contaPadrao).
+  const as10 = { profissionalId: 'u-marina', produtoId: 'p-botox', inicio: sp('2026-10-01T10:00:00') };
+  const as11 = { profissionalId: 'u-marina', produtoId: 'p-botox', inicio: sp('2026-10-01T11:00:00') };
+  const reservar = (horarioId: string, conversationId = 'conv-1') =>
+    agendaService.reservar({ accountId: 'acc-1', agenda: AGENDA, horarioId, contactId: 'c-1', conversationId, shadow: false, agora: AGORA });
+  const RECUSA = { ok: false, codigo: 'id_desconhecido', motivo: 'esse id não veio da última consulta' };
+
+  it('reservar: id com o horário alterado é recusado mesmo com o horário alterado LIVRE', async () => {
+    prismaMock.calendarEvent.create.mockResolvedValue({ id: 'res-1' });
+
+    // O formato antigo, legível, com a hora "corrigida" para 11:00 (que está livre).
+    const antigoAlterado = Buffer.from(`u-marina|p-botox|${as11.inicio.toISOString()}`, 'utf8').toString('base64url');
+    expect(await reservar(antigoAlterado)).toEqual(RECUSA);
+
+    // O id de verdade das 10:00 com um caractere trocado.
+    const bom = idDe(as10, 'conv-1');
+    const trocado = bom.slice(0, 12) + (bom[12] === 'a' ? 'b' : 'a') + bom.slice(13);
+    expect(await reservar(trocado)).toEqual(RECUSA);
+
+    // O id das 11:00 entregue a OUTRA conversa: horário livre, id válido lá — aqui, não.
+    expect(await reservar(idDe(as11, 'conv-2'))).toEqual(RECUSA);
+    // E o id sem conversa (tela de regras).
+    expect(await reservar(idDe(as11, null))).toEqual(RECUSA);
+
+    // Nada foi gravado nem consultado no Google.
+    expect(prismaMock.calendarEvent.create).not.toHaveBeenCalled();
+    expect(prismaMock.$transaction).not.toHaveBeenCalled();
+    expect(googleMock.listarOcupados).not.toHaveBeenCalled();
+
+    // Controle: o horário alterado estava mesmo livre — com o id que a consulta
+    // entrega para ESTA conversa, ele reserva.
+    expect((await reservar(idDe(as11, 'conv-1'))).ok).toBe(true);
+    expect(prismaMock.calendarEvent.create).toHaveBeenCalledTimes(1);
+  });
+
+  it('agendar com id alterado não marca; remarcar com id alterado não remarca', async () => {
+    const deOutraConversa = idDe(as11, 'conv-2');
+    const a = await agendaService.agendar({ accountId: 'acc-1', agenda: AGENDA, ref: deOutraConversa, contactId: 'c-1', conversationId: 'conv-1', shadow: false, agora: AGORA });
+    expect(a.ok).toBe(false);
+    expect((a as { motivo: string }).motivo).toContain('Não reconheci esse horário');
+    expect(prismaMock.calendarEvent.create).not.toHaveBeenCalled();
+    expect(googleMock.criarEvento).not.toHaveBeenCalled();
+
+    // Remarcar: a pessoa TEM reunião, e o id do novo horário não é desta conversa.
+    prismaMock.calendarEvent.findFirst.mockResolvedValue({
+      id: 'ev-1',
+      startTime: sp('2026-10-01T10:00:00'),
+      endTime: sp('2026-10-01T10:30:00'),
+      title: 'Botox — Carla',
+      status: 'scheduled',
+      profissionalUserId: 'u-marina',
+      googleEventId: null,
+      profissional: { id: 'u-marina', nome: 'Dra. Marina' },
+      product: { id: 'p-botox', nome: 'Botox' },
+    });
+    const r = await agendaService.remarcar({ accountId: 'acc-1', agenda: AGENDA, horarioId: deOutraConversa, contactId: 'c-1', conversationId: 'conv-1', shadow: false, agora: AGORA });
+    expect(r).toEqual(RECUSA);
+    expect(prismaMock.calendarEvent.update).not.toHaveBeenCalled();
+
+    // Com o id desta conversa, remarca.
+    prismaMock.calendarEvent.update.mockResolvedValue({ id: 'ev-1' });
+    prismaMock.calendarEvent.findFirst.mockImplementation(async (q: { where: { contactId?: string; id?: unknown } }) =>
+      // minhaReuniao (por contato) e estadoDaReuniao (por id) acham a reunião; a trava de conflito, não.
+      q.where.contactId || typeof q.where.id === 'string'
+        ? {
+            id: 'ev-1',
+            startTime: sp('2026-10-01T10:00:00'),
+            endTime: sp('2026-10-01T10:30:00'),
+            title: 'Botox — Carla',
+            status: 'scheduled',
+            profissionalUserId: 'u-marina',
+            googleEventId: null,
+            profissional: { id: 'u-marina', nome: 'Dra. Marina' },
+            product: { id: 'p-botox', nome: 'Botox' },
+          }
+        : null
+    );
+    const ok = await agendaService.remarcar({ accountId: 'acc-1', agenda: AGENDA, horarioId: idDe(as11, 'conv-1'), contactId: 'c-1', conversationId: 'conv-1', shadow: false, agora: AGORA });
+    expect(ok).toMatchObject({ ok: true, anterior: 'quinta-feira, 01/10 às 10:00', reuniao: { rotulo: 'quinta-feira, 01/10 às 11:00' } });
+  });
+});
+
+/*
+  02/12 — C. O ESTADO DEPOIS DE MARCAR.
+
+  O resultado de `agendar` não chega ao turno seguinte. O "confirmo sim" de
+  quem já estava marcado virava `agendar` de novo, a recusa mandava "consulte
+  e ofereça outro", e o agente obedecia: 13 de 33 execuções marcaram duas vezes.
+*/
+describe('C — a conversa que já marcou não marca de novo', () => {
+  const AGENDA_2 = { profissionalIds: ['u-marina', 'u-ana'], produtoIds: ['p-botox', 'p-limpeza'] };
+  const marcada = () => ({
+    id: 'ev-1',
+    title: 'Botox — Carla',
+    startTime: sp('2026-10-01T10:00:00'),
+    endTime: sp('2026-10-01T10:30:00'),
+    profissionalUserId: 'u-marina',
+    productId: 'p-botox',
+    profissional: { nome: 'Dra. Marina' },
+    product: { nome: 'Botox' },
+  });
+  /**
+   * A conversa `conv-1` tem a consulta marcada; as ocupações da agenda seguem
+   * vazias. Antes de recusar, o serviço relê o evento (`estadoDaReuniao`): com
+   * `googleEventId`, confere no Google.
+   */
+  const comConsultaMarcada = (googleEventId: string | null = null) => {
+    prismaMock.calendarEvent.findMany.mockImplementation(async (q: { where: { status?: string; conversationId?: string } }) =>
+      q.where.status === 'scheduled' && q.where.conversationId === 'conv-1' ? [marcada()] : []
+    );
+    prismaMock.calendarEvent.findFirst.mockImplementation(async (q: { where: { id?: unknown } }) =>
+      q.where.id === 'ev-1' ? { ...marcada(), status: 'scheduled', googleEventId } : null
+    );
+  };
+  const JA_MARCADO = {
+    ok: false,
+    codigo: 'ja_marcado',
+    motivo: 'já está marcado: quinta-feira, 01/10 às 10:00 com Dra. Marina (Botox)',
+    marcada: {
+      eventoId: 'ev-1',
+      profissionalId: 'u-marina',
+      produtoId: 'p-botox',
+      inicio: sp('2026-10-01T10:00:00'),
+      fim: sp('2026-10-01T10:30:00'),
+      rotulo: 'quinta-feira, 01/10 às 10:00',
+      profissional: 'Dra. Marina',
+      servico: 'Botox',
+    },
+  };
+
+  beforeEach(() => {
+    prismaMock.product.findMany.mockResolvedValue([
+      { id: 'p-botox', nome: 'Botox', duracaoMinutos: 30 },
+      { id: 'p-limpeza', nome: 'Limpeza', duracaoMinutos: 30 },
+    ]);
+  });
+
+  it('consultasMarcadas: as consultas FUTURAS que esta conversa marcou, e só elas', async () => {
+    comConsultaMarcada();
+    const r = await agendaService.consultasMarcadas({ accountId: 'acc-1', conversationId: 'conv-1', shadow: false, agora: AGORA });
+    expect(r).toEqual([JA_MARCADO.marcada]);
+    const q = prismaMock.calendarEvent.findMany.mock.calls[0][0];
+    expect(q.where).toEqual({
+      accountId: 'acc-1',
+      conversationId: 'conv-1',
+      status: 'scheduled',
+      profissionalUserId: { not: null },
+      // A consulta que já passou não impede a próxima.
+      endTime: { gt: AGORA },
+    });
+    expect(q.orderBy).toEqual({ startTime: 'asc' });
+
+    // Sem conversa não há estado; outra conversa não enxerga.
+    expect(await agendaService.consultasMarcadas({ accountId: 'acc-1', conversationId: null, shadow: false, agora: AGORA })).toEqual([]);
+    expect(await agendaService.consultasMarcadas({ accountId: 'acc-1', conversationId: 'conv-2', shadow: false, agora: AGORA })).toEqual([]);
+  });
+
+  it('agendar de novo (o "confirmo sim" depois de marcado): JÁ ESTÁ MARCADO, e nada é criado', async () => {
+    comConsultaMarcada();
+    const base = { accountId: 'acc-1', agenda: AGENDA_2, contactId: 'c-1', conversationId: 'conv-1', shadow: false, agora: AGORA };
+
+    // Sem id e sem reserva pendente — a sequência medida.
+    expect(await agendaService.agendar({ ...base, ref: null })).toEqual(JA_MARCADO);
+    // Com o id de outro horário livre do MESMO serviço.
+    const outroHorario = idDe({ profissionalId: 'u-marina', produtoId: 'p-botox', inicio: sp('2026-10-01T11:00:00') }, 'conv-1');
+    expect(await agendaService.agendar({ ...base, ref: outroHorario })).toEqual(JA_MARCADO);
+    // Com id que nem existe: o que importa é que já está marcado.
+    expect(await agendaService.agendar({ ...base, ref: 'quinta 10h' })).toEqual(JA_MARCADO);
+
+    expect(prismaMock.calendarEvent.create).not.toHaveBeenCalled();
+    expect(prismaMock.calendarEvent.update).not.toHaveBeenCalled();
+    expect(prismaMock.$transaction).not.toHaveBeenCalled();
+    expect(googleMock.criarEvento).not.toHaveBeenCalled();
+  });
+
+  it('reservar de novo o mesmo serviço também responde JÁ ESTÁ MARCADO; OUTRO serviço continua marcável', async () => {
+    comConsultaMarcada();
+    const base = { accountId: 'acc-1', agenda: AGENDA_2, contactId: 'c-1', conversationId: 'conv-1', shadow: false, agora: AGORA };
+
+    const mesmo = idDe({ profissionalId: 'u-marina', produtoId: 'p-botox', inicio: sp('2026-10-01T11:00:00') }, 'conv-1');
+    expect(await agendaService.reservar({ ...base, horarioId: mesmo })).toEqual(JA_MARCADO);
+    expect(prismaMock.calendarEvent.create).not.toHaveBeenCalled();
+
+    // Limpeza, na mesma conversa: é outra consulta, não a segunda marcação da mesma.
+    prismaMock.calendarEvent.create.mockResolvedValue({ id: 'res-2' });
+    const outro = idDe({ profissionalId: 'u-marina', produtoId: 'p-limpeza', inicio: sp('2026-10-01T11:00:00') }, 'conv-1');
+    const r = await agendaService.reservar({ ...base, horarioId: outro });
+    expect(r).toMatchObject({ ok: true, servico: 'Limpeza' });
+  });
+
+  /*
+    "Edição no Google vence": a profissional apaga ou move a consulta no
+    celular. Antes de dizer JÁ ESTÁ MARCADO o serviço confere lá — como
+    `minha_reuniao` e `cancelar` — para a consulta que não existe mais não
+    impedir o lead de marcar outra.
+  */
+  it('apagada no Google: não recusa — o CRM cancela o evento local e a conversa marca de novo', async () => {
+    comConsultaMarcada('g-1');
+    googleMock.obterEvento.mockResolvedValue(null);
+    googleMock.criarEvento.mockResolvedValue({ googleEventId: 'g-2' });
+    prismaMock.calendarEvent.create.mockResolvedValue({ id: 'ev-2' });
+    const novo = idDe({ profissionalId: 'u-marina', produtoId: 'p-botox', inicio: sp('2026-10-01T11:00:00') }, 'conv-1');
+
+    const r = await agendaService.agendar({ accountId: 'acc-1', agenda: AGENDA_2, ref: novo, contactId: 'c-1', conversationId: 'conv-1', shadow: false, agora: AGORA });
+
+    expect(r).toMatchObject({ ok: true, reuniao: { rotulo: 'quinta-feira, 01/10 às 11:00', servico: 'Botox' } });
+    expect(googleMock.obterEvento).toHaveBeenCalledWith('acc-1', 'u-marina', 'g-1');
+    // O CRM ficou sabendo do que o Google já sabia.
+    expect(prismaMock.calendarEvent.update.mock.calls[0][0]).toMatchObject({ where: { id: 'ev-1' }, data: { status: 'cancelled' } });
+  });
+
+  it('apagada no Google, e o lead só "confirma de novo": não há o que repetir — cai na recusa comum, sem JÁ ESTÁ MARCADO', async () => {
+    comConsultaMarcada('g-1');
+    googleMock.obterEvento.mockResolvedValue({ inicio: sp('2026-10-01T10:00:00'), fim: sp('2026-10-01T10:30:00'), status: 'cancelled' });
+    const r = await agendaService.agendar({ accountId: 'acc-1', agenda: AGENDA_2, ref: null, contactId: 'c-1', conversationId: 'conv-1', shadow: false, agora: AGORA });
+    expect(r).toMatchObject({ ok: false, motivo: expect.stringContaining('não há reserva pendente nesta conversa') });
+    expect((r as { codigo?: string }).codigo).toBeUndefined();
+  });
+
+  it('movida no Google: a recusa cita o horário NOVO; Google fora do ar: vale o que o CRM sabe', async () => {
+    comConsultaMarcada('g-1');
+    googleMock.obterEvento.mockResolvedValue({ inicio: sp('2026-10-01T11:30:00'), fim: sp('2026-10-01T12:00:00'), status: 'confirmed' });
+    const base = { accountId: 'acc-1', agenda: AGENDA_2, contactId: 'c-1', conversationId: 'conv-1', shadow: false, agora: AGORA };
+
+    const movida = await agendaService.agendar({ ...base, ref: null });
+    expect(movida).toMatchObject({
+      ok: false,
+      codigo: 'ja_marcado',
+      motivo: 'já está marcado: quinta-feira, 01/10 às 11:30 com Dra. Marina (Botox)',
+      marcada: { eventoId: 'ev-1', rotulo: 'quinta-feira, 01/10 às 11:30', inicio: sp('2026-10-01T11:30:00'), fim: sp('2026-10-01T12:00:00') },
+    });
+    expect(prismaMock.calendarEvent.update.mock.calls[0][0].data).toEqual({ startTime: sp('2026-10-01T11:30:00'), endTime: sp('2026-10-01T12:00:00') });
+
+    // Movida para um horário que já passou: não há mais consulta a proteger.
+    googleMock.obterEvento.mockResolvedValue({ inicio: sp('2026-09-29T10:00:00'), fim: sp('2026-09-29T10:30:00'), status: 'confirmed' });
+    expect(await agendaService.agendar({ ...base, ref: null })).toMatchObject({ ok: false, motivo: expect.stringContaining('não há reserva pendente') });
+
+    prismaMock.calendarEvent.update.mockClear();
+    googleMock.obterEvento.mockRejectedValue(new Error('503'));
+    expect(await agendaService.agendar({ ...base, ref: null })).toEqual(JA_MARCADO);
+    expect(await agendaService.reservar({ ...base, horarioId: idDe({ profissionalId: 'u-marina', produtoId: 'p-botox', inicio: sp('2026-10-01T11:00:00') }, 'conv-1') })).toEqual(JA_MARCADO);
+    expect(prismaMock.calendarEvent.update).not.toHaveBeenCalled();
+  });
+
+  it('sem Google (ou evento só do CRM) não há chamada externa: vale o evento local', async () => {
+    comConsultaMarcada(null);
+    expect(await agendaService.agendar({ accountId: 'acc-1', agenda: AGENDA_2, ref: null, contactId: 'c-1', conversationId: 'conv-1', shadow: false, agora: AGORA })).toEqual(JA_MARCADO);
+    expect(googleMock.obterEvento).not.toHaveBeenCalled();
+  });
+
+  it('outra conversa (outro lead) marca o mesmo serviço normalmente', async () => {
+    comConsultaMarcada();
+    prismaMock.calendarEvent.create.mockResolvedValue({ id: 'ev-2' });
+    const h = idDe({ profissionalId: 'u-ana', produtoId: 'p-botox', inicio: sp('2026-10-01T09:00:00') }, 'conv-2');
+    const r = await agendaService.agendar({ accountId: 'acc-1', agenda: AGENDA_2, ref: h, contactId: 'c-2', conversationId: 'conv-2', shadow: false, agora: AGORA });
+    expect(r.ok).toBe(true);
+  });
+
+  it('em sombra o estado sai do calendário em memória: marcou, o segundo agendar não marca de novo', async () => {
+    const chave = 'sim:c1';
+    const base = { accountId: 'acc-1', agenda: AGENDA_2, contactId: null, conversationId: null, shadow: true, chaveDeSombra: chave, agora: AGORA };
+    const h = idDe({ profissionalId: 'u-marina', produtoId: 'p-botox', inicio: sp('2026-10-01T10:00:00') }, chave);
+    await agendaService.reservar({ ...base, horarioId: h });
+    expect((await agendaService.agendar({ ...base, ref: null })).ok).toBe(true);
+
+    expect(await agendaService.consultasMarcadas({ accountId: 'acc-1', conversationId: null, chaveDeSombra: chave, shadow: true, agora: AGORA })).toMatchObject([
+      { eventoId: `sim:${h}`, rotulo: 'quinta-feira, 01/10 às 10:00', profissional: 'Dra. Marina', servico: 'Botox', produtoId: 'p-botox' },
+    ]);
+
+    const deNovo = await agendaService.agendar({ ...base, ref: null });
+    expect(deNovo).toMatchObject({ ok: false, codigo: 'ja_marcado', motivo: 'já está marcado: quinta-feira, 01/10 às 10:00 com Dra. Marina (Botox)' });
+    // No simulador o horário continuaria "livre": era aqui que a segunda marcação passava.
+    expect(await agendaService.agendar({ ...base, ref: h })).toMatchObject({ ok: false, codigo: 'ja_marcado' });
+    expect(await agendaService.reservar({ ...base, horarioId: h })).toMatchObject({ ok: false, codigo: 'ja_marcado' });
+
+    // Cancelou: o estado some e a conversa volta a poder marcar.
+    calendarioSombra.cancelar(chave);
+    expect(await agendaService.consultasMarcadas({ accountId: 'acc-1', conversationId: null, chaveDeSombra: chave, shadow: true, agora: AGORA })).toEqual([]);
+    expect((await agendaService.reservar({ ...base, horarioId: h })).ok).toBe(true);
+  });
+});
+
+/*
+  02/12 — B. TRAVA PARA MARCAR (`agenda.exigirReserva`).
+
+  O prompt proibia o atalho em dois lugares e o agente marcava por ele mesmo
+  assim — sem reserva, sem ter dito o valor. Com o campo ligado no agente, o
+  que era pedido em texto passa a ser conferido aqui.
+*/
+describe('B — exigirReserva: agendar só confirma a reserva pendente, e só com o valor dito', () => {
+  const COM_TRAVA = { ...AGENDA, exigirReserva: true };
+  const RES_9 = '99999999-9999-4999-8999-999999999999';
+  const reservadaEm = new Date(AGORA.getTime() - 2 * 60_000);
+  const reservaViva = () => ({
+    id: RES_9,
+    title: 'Reserva — Botox — Carla',
+    startTime: sp('2026-10-01T10:00:00'),
+    endTime: sp('2026-10-01T10:30:00'),
+    profissionalUserId: 'u-marina',
+    productId: 'p-botox',
+    holdExpiresAt: new Date(AGORA.getTime() + 3 * 60_000),
+    createdAt: reservadaEm,
+    profissional: { nome: 'Dra. Marina' },
+    product: { nome: 'Botox' },
+  });
+  const comReservaPendente = () =>
+    prismaMock.calendarEvent.findFirst.mockImplementation(async (q: { where: { conversationId?: string; id?: string } }) =>
+      q.where.conversationId && (!q.where.id || q.where.id === RES_9) ? reservaViva() : null
+    );
+  const comPreco = (valorPadrao: number | null) =>
+    prismaMock.product.findMany.mockResolvedValue([{ id: 'p-botox', nome: 'Botox', duracaoMinutos: 30, valorPadrao }]);
+  const agendar = (ref: string | null, agenda: typeof AGENDA & { exigirReserva?: boolean } = COM_TRAVA) =>
+    agendaService.agendar({ accountId: 'acc-1', agenda, ref, contactId: 'c-1', conversationId: 'conv-1', shadow: false, agora: AGORA });
+  const SEM_RESERVA = { ok: false, codigo: 'sem_reserva', motivo: 'reserve o horário e confirme com o lead antes de marcar' };
+
+  beforeEach(() => {
+    googleMock.criarEvento.mockResolvedValue({ googleEventId: 'g-novo', htmlLink: null });
+    prismaMock.calendarEvent.update.mockResolvedValue({ id: RES_9 });
+    prismaMock.calendarEvent.create.mockResolvedValue({ id: 'ev-1' });
+  });
+
+  it('agendar {id} SEM reserva pendente é recusado — o horário está livre e o id é bom, e mesmo assim nada é marcado', async () => {
+    comPreco(150);
+    const idBom = idDe({ profissionalId: 'u-marina', produtoId: 'p-botox', inicio: sp('2026-10-01T10:00:00') }, 'conv-1');
+
+    expect(await agendar(idBom)).toEqual(SEM_RESERVA);
+    expect(await agendar(null)).toEqual(SEM_RESERVA);
+    expect(await agendar('quinta 10h')).toEqual(SEM_RESERVA);
+
+    expect(prismaMock.calendarEvent.create).not.toHaveBeenCalled();
+    expect(prismaMock.$transaction).not.toHaveBeenCalled();
+    expect(googleMock.criarEvento).not.toHaveBeenCalled();
+
+    // Controle: SEM a trava o mesmo id marca direto (o comportamento de sempre).
+    expect((await agendar(idBom, AGENDA)).ok).toBe(true);
+  });
+
+  it('com reserva pendente, o id de OUTRO horário não marca: só a reserva é confirmada', async () => {
+    comPreco(0);
+    comReservaPendente();
+    const outro = idDe({ profissionalId: 'u-marina', produtoId: 'p-botox', inicio: sp('2026-10-01T11:00:00') }, 'conv-1');
+    expect(await agendar(outro)).toEqual(SEM_RESERVA);
+    expect(prismaMock.calendarEvent.update).not.toHaveBeenCalled();
+    expect(prismaMock.calendarEvent.create).not.toHaveBeenCalled();
+
+    // Sem id, pelo id da reserva e pelo id do horário reservado: é a pendente.
+    expect((await agendar(null)).ok).toBe(true);
+    expect((await agendar(RES_9)).ok).toBe(true);
+    const oReservado = idDe({ profissionalId: 'u-marina', produtoId: 'p-botox', inicio: sp('2026-10-01T10:00:00') }, 'conv-1');
+    expect((await agendar(oReservado)).ok).toBe(true);
+    expect(prismaMock.calendarEvent.update).toHaveBeenCalledTimes(3);
+    expect(prismaMock.calendarEvent.update.mock.calls.every((c) => c[0].where.id === RES_9)).toBe(true);
+  });
+
+  it('serviço COM valor: reserva feita mas o valor não foi dito ao lead → não marca; dito depois da reserva → marca', async () => {
+    comPreco(150);
+    comReservaPendente();
+
+    // Depois da reserva o agente só disse o horário.
+    prismaMock.message.findMany.mockResolvedValue([{ content: 'Reservei quinta-feira, 01/10 às 10:00 com a Dra. Marina. Posso confirmar?' }]);
+    expect(await agendar(null)).toEqual({
+      ok: false,
+      codigo: 'sem_valor',
+      motivo: 'informe o valor ao lead e peça a confirmação antes de marcar',
+      servico: 'Botox',
+      valor: 150,
+    });
+    expect(prismaMock.calendarEvent.update).not.toHaveBeenCalled();
+    expect(googleMock.criarEvento).not.toHaveBeenCalled();
+
+    // O que a trava lê: só o que NÓS dissemos ao lead, nesta conversa, depois da reserva, e que saiu.
+    const q = prismaMock.message.findMany.mock.calls[0][0];
+    expect(q.where).toEqual({
+      conversationId: 'conv-1',
+      conversation: { accountId: 'acc-1' },
+      senderType: { not: 'customer' },
+      isPrivate: false,
+      deletedAt: null,
+      contentType: { not: 'system_note' },
+      content: { not: null },
+      status: { not: 'failed' },
+      createdAt: { gt: reservadaEm },
+    });
+
+    // Agora o agente informou o valor e pediu a confirmação.
+    prismaMock.message.findMany.mockResolvedValue([
+      { content: 'Perfeito!' },
+      { content: 'O Botox é R$ 150,00. Posso confirmar quinta às 10:00?' },
+    ]);
+    const r = await agendar(null);
+    expect(r.ok).toBe(true);
+    expect(prismaMock.calendarEvent.update.mock.calls[0][0]).toMatchObject({ where: { id: RES_9 }, data: { status: 'scheduled' } });
+  });
+
+  it('"depois da reserva" começa na PRIMEIRA reserva do serviço na conversa: quem trocou de horário já ouviu o valor', async () => {
+    comPreco(150);
+    const primeiraReserva = new Date(AGORA.getTime() - 20 * 60_000);
+    prismaMock.calendarEvent.findFirst.mockImplementation(async (q: { where: { conversationId?: string; id?: string; productId?: unknown } }) => {
+      // A leitura da primeira reserva do serviço (trava do valor) é a única que
+      // filtra por UM produto (a da reserva pendente pede só "produto não nulo").
+      if (typeof q.where.productId === 'string') return { createdAt: primeiraReserva };
+      return q.where.conversationId && (!q.where.id || q.where.id === RES_9) ? reservaViva() : null;
+    });
+    prismaMock.message.findMany.mockResolvedValue([{ content: 'A avaliação com Botox fica R$ 150. Confirmo?' }]);
+
+    expect((await agendar(null)).ok).toBe(true);
+    expect(prismaMock.message.findMany.mock.calls[0][0].where.createdAt).toEqual({ gt: primeiraReserva });
+    // A janela da "primeira reserva" é a mesma da reserva vencida: 24h.
+    const primeira = prismaMock.calendarEvent.findFirst.mock.calls.map((c) => c[0]).find((q) => typeof q.where.productId === 'string')!;
+    expect(primeira.where).toMatchObject({ accountId: 'acc-1', conversationId: 'conv-1', productId: 'p-botox', status: { in: ['held', 'cancelled'] } });
+    expect(primeira.where.createdAt.gt.getTime()).toBe(AGORA.getTime() - 24 * 60 * 60_000);
+    expect(primeira.orderBy).toEqual({ createdAt: 'asc' });
+  });
+
+  it('serviço SEM valor (gratuito ou sob consulta): a reserva basta, e nenhuma mensagem é lida', async () => {
+    for (const preco of [0, null]) {
+      vi.mocked(prismaMock.calendarEvent.update).mockClear();
+      comPreco(preco);
+      comReservaPendente();
+      expect((await agendar(null)).ok).toBe(true);
+    }
+    expect(prismaMock.message.findMany).not.toHaveBeenCalled();
+  });
+
+  it('SEM a trava nada disso roda: com reserva e sem valor dito, marca como sempre', async () => {
+    comPreco(150);
+    comReservaPendente();
+    expect((await agendar(null, AGENDA)).ok).toBe(true);
+    expect(prismaMock.message.findMany).not.toHaveBeenCalled();
+  });
+
+  it('em sombra a prova é a fala que o run anotou na conversa simulada', async () => {
+    comPreco(150);
+    const chave = 'sim:c1';
+    const base = { accountId: 'acc-1', agenda: COM_TRAVA, contactId: null, conversationId: null, shadow: true, chaveDeSombra: chave, agora: AGORA };
+    const h = idDe({ profissionalId: 'u-marina', produtoId: 'p-botox', inicio: sp('2026-10-01T10:00:00') }, chave);
+
+    // Sem reserva: nem o atalho pelo id marca.
+    expect(await agendaService.agendar({ ...base, ref: h })).toEqual(SEM_RESERVA);
+
+    // O valor dito ANTES de reservar não conta.
+    calendarioSombra.registrarFala(chave, 'O Botox é R$ 150,00.');
+    const reserva = await agendaService.reservar({ ...base, horarioId: h });
+    expect(reserva).toMatchObject({ ok: true, valor: 150 });
+    expect(await agendaService.agendar({ ...base, ref: null })).toMatchObject({ ok: false, codigo: 'sem_valor', servico: 'Botox', valor: 150 });
+    expect(calendarioSombra.marcada(chave)).toBeNull();
+    // A reserva continua de pé para o "sim" de verdade.
+    expect(calendarioSombra.pendente(chave)).not.toBeNull();
+
+    calendarioSombra.registrarFala(chave, 'Reservei quinta às 10:00. O Botox é R$ 150,00. Posso confirmar?');
+    const r = await agendaService.agendar({ ...base, ref: null });
+    expect(r.ok).toBe(true);
+    expect(calendarioSombra.marcada(chave)?.rotulo).toBe('quinta-feira, 01/10 às 10:00');
+
+    expect(prismaMock.message.findMany).not.toHaveBeenCalled();
+    expect(prismaMock.$transaction).not.toHaveBeenCalled();
   });
 });
 

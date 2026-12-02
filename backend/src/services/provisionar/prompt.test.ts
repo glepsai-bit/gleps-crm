@@ -75,6 +75,35 @@ describe('montarPrompt — spec completo (clínica, papel recepcao)', () => {
     expect(prompt).toContain('só depois do sim explícito, `agendar`');
     expect(prompt).toContain('A reserva fica guardada na conversa');
     expect(prompt).toContain('menos de 2h de antecedência');
+    // Sem `agenda.exigirReserva` o roteiro é o de sempre, com o atalho do "sim" direto.
+    expect(prompt).toContain('→ ofereça até 3 opções com dia da semana e data → o lead escolhe → `reservar` → pergunte "confirmo?" →');
+    expect(prompt).toContain('Se ele já disse "sim" ao horário ofertado, `agendar` aceita o horário direto.');
+    expect(prompt).not.toContain('`agendar` só marca o que foi reservado');
+  });
+
+  /*
+    02/12 — `agenda.exigirReserva`. Com a trava, a ferramenta recusa marcar sem
+    reserva: o prompt não pode continuar ensinando o atalho (o modelo medido
+    seguia o texto e pulava a reserva em 1 de cada 3 conversas). O roteiro
+    também passa a reservar de uma vez o horário que o lead já apontou.
+  */
+  it('AGENDA com agenda.exigirReserva: sem o atalho do "sim" direto, com o valor antes do "confirmo?" e a oferta direta', () => {
+    const comTrava = montarPrompt(validarSpec({ ...SPEC_CLINICA, agenda: { ...SPEC_CLINICA.agenda!, exigirReserva: true } }));
+    expect(comTrava).toContain(
+      'Roteiro: entenda o serviço → `consultar_horarios` (peça o período que a pessoa prefere: manhã, tarde, um dia) → se o lead já apontou um horário (o primeiro, o mais cedo, uma hora exata), reserve esse sem listar opções; senão, ofereça até 3 opções com dia da semana e data e espere a escolha → `reservar` → diga o valor do serviço, se ele tiver valor, e pergunte "confirmo?" → só depois do sim explícito, `agendar`.'
+    );
+    expect(comTrava).toContain(
+      'A reserva fica guardada na conversa: quando o lead confirmar na mensagem seguinte, chame `agendar` (sem precisar repetir a referência). `agendar` só marca o que foi reservado: sem reserva — ou, em serviço com valor, sem você ter informado esse valor ao lead depois de reservar — a ferramenta recusa.'
+    );
+    expect(comTrava).not.toContain('aceita o horário direto');
+    expect(comTrava).not.toContain('Se ele já disse "sim"');
+    // O resto da seção não muda.
+    expect(comTrava).toContain('Nunca invente, calcule ou prometa horário');
+    expect(comTrava).toContain('Para remarcar ou cancelar: `minha_reuniao` primeiro');
+    expect(comTrava).toContain('menos de 2h de antecedência');
+    // E só a seção AGENDA muda: tirando ela, os dois prompts são iguais.
+    const semAgenda = (texto: string) => texto.split('\n\n---\n\n').filter((bloco) => !bloco.startsWith('AGENDA')).join('|');
+    expect(semAgenda(comTrava)).toBe(semAgenda(prompt));
   });
 
   it('REGRAS: nunca responder, sempre transferir, limites e links', () => {
@@ -88,6 +117,10 @@ describe('montarPrompt — spec completo (clínica, papel recepcao)', () => {
 
   it('TRANSFERÊNCIA: 1–2 frases de orientação enviadas antes; a mensagem fixa só se o agente não escrever; urgência → emergência', () => {
     expect(prompt).toContain('escreva em mensagem_de_resposta 1 ou 2 frases de orientação');
+    // 02/12 (D): "o que fazer enquanto espera" virava tarefa inventada para o lead
+    // ("pode ir separando seus documentos"). Quem espera só aguarda: a equipe responde na conversa.
+    expect(prompt).toContain('o motivo (sem detalhe técnico) e que a equipe responde por aqui; a pessoa só aguarda. Ex.:');
+    expect(prompt).not.toContain('o que fazer enquanto espera');
     expect(prompt).toContain('oriente a procurar atendimento de emergência ou pronto-socorro agora');
     expect(prompt).toContain('Esse texto é enviado à pessoa antes da transferência. Se você não escrever nada, o sistema manda: "Vou chamar alguém da equipe para te ajudar, um instante."');
     expect(prompt).not.toContain('não escreva despedida');

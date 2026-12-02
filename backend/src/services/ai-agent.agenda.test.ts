@@ -37,10 +37,12 @@ const agendaMock = vi.hoisted(() => ({
   remarcar: vi.fn(),
   cancelar: vi.fn(),
   reservaPendente: vi.fn(),
+  consultasMarcadas: vi.fn(),
 }));
 vi.mock('./agenda.service', () => ({ agendaService: agendaMock }));
 
-import { aiAgentService, TETO_DE_FERRAMENTAS, PRAZO_DO_TURNO_MS } from './ai-agent.service';
+import { aiAgentService, formatConsultaMarcada, TETO_DE_FERRAMENTAS, PRAZO_DO_TURNO_MS } from './ai-agent.service';
+import { calendarioSombra } from './agenda/sombra';
 
 const ACC = 'acc-1';
 
@@ -96,6 +98,8 @@ beforeEach(() => {
   prismaMock.account.findUnique.mockResolvedValue({ timezone: 'America/Sao_Paulo' });
   agendaMock.catalogoDoAgente.mockResolvedValue(catalogo());
   agendaMock.reservaPendente.mockResolvedValue(null);
+  agendaMock.consultasMarcadas.mockResolvedValue([]);
+  calendarioSombra.__limparTudo();
   exigirModeloMock.mockResolvedValue({ ok: true, model: 'x', verificado: true });
   chatMock.mockResolvedValue(respostaChat());
 });
@@ -209,7 +213,9 @@ describe('gravar a habilidade', () => {
 describe('a reserva pendente no bloco AGORA', () => {
   const pendente = (over: Record<string, unknown> = {}) => ({
     reservaId: 'res-1',
-    horarioId: 'h1',
+    profissionalId: 'u-carlos',
+    produtoId: 'p-consulta',
+    criadaEm: new Date('2026-10-14T13:37:00Z'),
     inicio: new Date('2026-10-14T18:00:00Z'),
     fim: new Date('2026-10-14T18:30:00Z'),
     rotulo: 'terça-feira, 14/10 às 15:00',
@@ -254,6 +260,182 @@ describe('a reserva pendente no bloco AGORA', () => {
     agendaMock.reservaPendente.mockRejectedValue(new Error('banco'));
     const r = await aiAgentService.run({ accountId: ACC, agentId: 'ag-1', userMessage: 'sim', conversationId: 'conv-1' });
     expect(r.text).toBe('ok');
+  });
+});
+
+/*
+  02/12 — C. A CONSULTA JÁ MARCADA ENTRA NO BLOCO AGORA.
+
+  O resultado de `agendar` não chega ao turno seguinte: o histórico só leva as
+  falas. O "confirmo sim" de quem já estava marcado virava `agendar` de novo —
+  13 de 33 execuções marcaram duas vezes. O estado passa a estar no prompt.
+*/
+describe('a consulta marcada no bloco AGORA', () => {
+  const marcada = (over: Record<string, unknown> = {}) => ({
+    eventoId: 'ev-1',
+    profissionalId: 'u-carlos',
+    produtoId: 'p-consulta',
+    inicio: new Date('2026-10-14T18:00:00Z'),
+    fim: new Date('2026-10-14T18:30:00Z'),
+    rotulo: 'terça-feira, 14/10 às 15:00',
+    profissional: 'Dr. Carlos',
+    servico: 'Consulta clínica',
+    ...over,
+  });
+  const TEXTO =
+    'CONSULTA MARCADA nesta conversa: terça-feira, 14/10 às 15:00 com Dr. Carlos (Consulta clínica). ' +
+    'Não marque de novo. Se o lead confirmar outra vez ou agradecer, só repita dia e hora. ' +
+    'Se ele pedir para mudar ou desmarcar, use remarcar ou cancelar.';
+
+  it('depois de agendar, o prompt diz o que está marcado e manda não marcar de novo', async () => {
+    prismaMock.aiAgent.findFirst.mockResolvedValue(agente({ agenda: AGENDA_LIGADA }));
+    agendaMock.consultasMarcadas.mockResolvedValue([marcada()]);
+    await aiAgentService.run({ accountId: ACC, agentId: 'ag-1', userMessage: 'confirmo sim', conversationId: 'conv-1' });
+    const system = systemEnviado();
+    expect(system).toContain(TEXTO);
+    // Dentro do bloco AGORA — é onde o modelo olha quando o lead diz "sim".
+    expect(system.indexOf('AGORA\n\nHoje é')).toBeGreaterThanOrEqual(0);
+    expect(system.indexOf(TEXTO)).toBeGreaterThan(system.indexOf('AGORA\n\nHoje é'));
+    expect(agendaMock.consultasMarcadas).toHaveBeenCalledWith({ accountId: ACC, conversationId: 'conv-1', chaveDeSombra: null, shadow: false });
+  });
+
+  it('em sombra o estado vem do calendário em memória da conversa simulada (a chave vai junto)', async () => {
+    prismaMock.aiAgent.findFirst.mockResolvedValue(agente({ agenda: AGENDA_LIGADA }));
+    agendaMock.consultasMarcadas.mockResolvedValue([marcada()]);
+    await aiAgentService.run({ accountId: ACC, agentId: 'ag-1', userMessage: 'confirmo sim', shadow: true, chaveDeSombra: 'sim:c1' });
+    expect(systemEnviado()).toContain(TEXTO);
+    expect(agendaMock.consultasMarcadas).toHaveBeenCalledWith({ accountId: ACC, conversationId: null, chaveDeSombra: 'sim:c1', shadow: true });
+  });
+
+  it('nada marcado: o bloco não aparece; sem conversa nem chave, nem consulta; agenda desligada, idem', async () => {
+    prismaMock.aiAgent.findFirst.mockResolvedValue(agente({ agenda: AGENDA_LIGADA }));
+    await aiAgentService.run({ accountId: ACC, agentId: 'ag-1', userMessage: 'oi', conversationId: 'conv-1' });
+    expect(systemEnviado()).not.toContain('CONSULTA MARCADA');
+    expect(agendaMock.consultasMarcadas).toHaveBeenCalledTimes(1);
+
+    await aiAgentService.run({ accountId: ACC, agentId: 'ag-1', userMessage: 'oi' });
+    expect(agendaMock.consultasMarcadas).toHaveBeenCalledTimes(1);
+
+    prismaMock.aiAgent.findFirst.mockResolvedValue(agente());
+    await aiAgentService.run({ accountId: ACC, agentId: 'ag-1', userMessage: 'oi', conversationId: 'conv-1' });
+    expect(agendaMock.consultasMarcadas).toHaveBeenCalledTimes(1);
+  });
+
+  it('reserva pendente (de outro serviço) e consulta marcada convivem no mesmo bloco', async () => {
+    prismaMock.aiAgent.findFirst.mockResolvedValue(agente({ agenda: AGENDA_LIGADA }));
+    agendaMock.consultasMarcadas.mockResolvedValue([marcada()]);
+    agendaMock.reservaPendente.mockResolvedValue({
+      reservaId: 'res-1',
+      profissionalId: 'u-carlos',
+      produtoId: 'p-limpeza',
+      inicio: new Date('2026-10-15T18:00:00Z'),
+      fim: new Date('2026-10-15T18:30:00Z'),
+      rotulo: 'quarta-feira, 15/10 às 15:00',
+      profissional: 'Dr. Carlos',
+      servico: 'Limpeza',
+      expiraEm: new Date('2026-10-14T13:42:00Z'),
+      vencida: false,
+      criadaEm: new Date('2026-10-14T13:37:00Z'),
+    });
+    await aiAgentService.run({ accountId: ACC, agentId: 'ag-1', userMessage: 'sim', conversationId: 'conv-1' });
+    const system = systemEnviado();
+    expect(system).toContain('RESERVA PENDENTE nesta conversa: quarta-feira, 15/10 às 15:00 com Dr. Carlos (Limpeza)');
+    expect(system).toContain(TEXTO);
+  });
+
+  it('a leitura falhou: o atendimento segue sem o bloco', async () => {
+    prismaMock.aiAgent.findFirst.mockResolvedValue(agente({ agenda: AGENDA_LIGADA }));
+    agendaMock.consultasMarcadas.mockRejectedValue(new Error('banco'));
+    const r = await aiAgentService.run({ accountId: ACC, agentId: 'ag-1', userMessage: 'sim', conversationId: 'conv-1' });
+    expect(r.text).toBe('ok');
+    expect(systemEnviado()).not.toContain('CONSULTA MARCADA');
+  });
+
+  it('formatConsultaMarcada: nenhuma, uma e mais de uma', () => {
+    expect(formatConsultaMarcada([])).toBeNull();
+    expect(formatConsultaMarcada([marcada()])).toBe(TEXTO);
+    expect(formatConsultaMarcada([marcada(), marcada({ rotulo: 'sexta-feira, 17/10 às 09:00', servico: 'Limpeza' })])).toBe(
+      'CONSULTAS MARCADAS nesta conversa: terça-feira, 14/10 às 15:00 com Dr. Carlos (Consulta clínica); sexta-feira, 17/10 às 09:00 com Dr. Carlos (Limpeza). ' +
+        'Não marque de novo. Se o lead confirmar outra vez ou agradecer, só repita dia e hora. ' +
+        'Se ele pedir para mudar ou desmarcar, use remarcar ou cancelar.'
+    );
+  });
+});
+
+/*
+  02/12 — B. EM SOMBRA, O QUE O AGENTE DISSE FICA ANOTADO NA CONVERSA SIMULADA.
+
+  A trava do valor (`agenda.exigirReserva`) lê, fora da sombra, as mensagens
+  gravadas pelo envio. Em sombra nada é enviado nem gravado: o `run` anota a
+  fala do turno no calendário em memória — só depois de haver reserva, e só a
+  de quem fala com o lead.
+*/
+describe('em sombra, a fala do turno fica anotada para a trava do valor', () => {
+  const reservaFingida = () => ({
+    horarioId: 'h1',
+    profissionalId: 'u-marina',
+    produtoId: 'p-botox',
+    inicio: new Date('2026-10-14T18:00:00Z'),
+    fim: new Date('2026-10-14T18:30:00Z'),
+    rotulo: 'terça-feira, 14/10 às 15:00',
+    profissional: 'Dra. Marina',
+    servico: 'Botox',
+    expiraEm: new Date(Date.now() + 5 * 60_000),
+    criadaEm: new Date(),
+  });
+  const falas = (chave: string) => calendarioSombra.falasDesdeAReserva(chave, 'p-botox');
+
+  it('sem schema, o texto; com schema, o campo mensagem_de_resposta — que é o que vai ao lead', async () => {
+    prismaMock.aiAgent.findFirst.mockResolvedValue(agente({ agenda: AGENDA_LIGADA }));
+    calendarioSombra.reservar('sim:c1', reservaFingida());
+
+    chatMock.mockResolvedValue(respostaChat({ text: 'Reservei terça às 15:00. O Botox é R$ 150,00. Posso confirmar?' }));
+    await aiAgentService.run({ accountId: ACC, agentId: 'ag-1', userMessage: 'pode ser', shadow: true, chaveDeSombra: 'sim:c1' });
+    expect(falas('sim:c1')).toEqual(['Reservei terça às 15:00. O Botox é R$ 150,00. Posso confirmar?']);
+
+    prismaMock.aiAgent.findFirst.mockResolvedValue(
+      agente({
+        agenda: AGENDA_LIGADA,
+        outputSchema: { type: 'object', properties: { mensagem_de_resposta: { type: 'string' }, rota: { type: 'string' } }, required: ['mensagem_de_resposta', 'rota'] },
+      })
+    );
+    chatMock.mockResolvedValue(respostaChat({ text: JSON.stringify({ mensagem_de_resposta: 'São R$ 150,00, tudo bem?', rota: 'continua' }) }));
+    await aiAgentService.run({ accountId: ACC, agentId: 'ag-1', userMessage: 'quanto é?', shadow: true, chaveDeSombra: 'sim:c1' });
+    expect(falas('sim:c1')).toEqual(['Reservei terça às 15:00. O Botox é R$ 150,00. Posso confirmar?', 'São R$ 150,00, tudo bem?']);
+  });
+
+  it('sem chave de sombra vale a conversa; fora da sombra nada é anotado (lá a prova é a mensagem gravada)', async () => {
+    prismaMock.aiAgent.findFirst.mockResolvedValue(agente({ agenda: AGENDA_LIGADA }));
+    calendarioSombra.reservar('conv-1', reservaFingida());
+    chatMock.mockResolvedValue(respostaChat({ text: 'O Botox é R$ 150,00.' }));
+
+    await aiAgentService.run({ accountId: ACC, agentId: 'ag-1', userMessage: 'oi', conversationId: 'conv-1' });
+    expect(falas('conv-1')).toEqual([]);
+
+    await aiAgentService.run({ accountId: ACC, agentId: 'ag-1', userMessage: 'oi', conversationId: 'conv-1', shadow: true });
+    expect(falas('conv-1')).toEqual(['O Botox é R$ 150,00.']);
+  });
+
+  it('conversa que ainda não reservou não guarda nada', async () => {
+    prismaMock.aiAgent.findFirst.mockResolvedValue(agente({ agenda: AGENDA_LIGADA }));
+    chatMock.mockResolvedValue(respostaChat({ text: 'O Botox é R$ 150,00.' }));
+    await aiAgentService.run({ accountId: ACC, agentId: 'ag-1', userMessage: 'quanto é?', shadow: true, chaveDeSombra: 'sim:c2' });
+    expect(falas('sim:c2')).toEqual([]);
+  });
+
+  it('a resposta do ESPECIALISTA vai ao coordenador, não ao lead: só a fala do coordenador é anotada', async () => {
+    prismaMock.aiAgent.findFirst
+      .mockResolvedValueOnce(agente({ id: 'coord-1', name: 'Coord', subAgentIds: ['esp-1'] }))
+      .mockResolvedValueOnce(agente({ id: 'esp-1', name: 'Agenda', agenda: AGENDA_LIGADA }));
+    prismaMock.aiAgent.findMany.mockResolvedValue([{ id: 'esp-1', name: 'Agenda', description: 'marca horários' }]);
+    calendarioSombra.reservar('sim:conv-1', reservaFingida());
+    chatMock
+      .mockResolvedValueOnce(respostaChat({ text: '', toolCalls: [{ id: 'c1', name: 'consultar_especialista', arguments: { especialista: 'Agenda', pergunta: 'quanto custa?' } }] }))
+      .mockResolvedValueOnce(respostaChat({ text: 'Custa R$ 150,00 (resposta interna).' }))
+      .mockResolvedValueOnce(respostaChat({ text: 'Fica R$ 150,00. Posso confirmar?' }));
+
+    await aiAgentService.run({ accountId: ACC, agentId: 'coord-1', userMessage: 'quanto é?', conversationId: 'conv-1', shadow: true, chaveDeSombra: 'sim:conv-1' });
+    expect(falas('sim:conv-1')).toEqual(['Fica R$ 150,00. Posso confirmar?']);
   });
 });
 

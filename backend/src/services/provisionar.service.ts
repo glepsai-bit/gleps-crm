@@ -271,7 +271,12 @@ class ProvisionarService {
     if (!agente || agente.specVersao === 0) throw new NotFoundError('Agente provisionado');
     const accountId = agente.accountId;
 
-    const agendaDoAgente = (agente.agenda ?? null) as { ativo?: boolean; profissionalIds?: string[]; produtoIds?: string[] } | null;
+    const agendaDoAgente = (agente.agenda ?? null) as {
+      ativo?: boolean;
+      profissionalIds?: string[];
+      produtoIds?: string[];
+      exigirReserva?: boolean;
+    } | null;
     const profissionalIds = agendaDoAgente?.profissionalIds ?? [];
 
     const [flow, configuracao, profissionais, usuarios, inboxes, temChave] = await Promise.all([
@@ -301,6 +306,8 @@ class ProvisionarService {
       flow: flow ? { id: flow.id, status: flow.status as FlowStatus, inboxIds: flow.inboxIds } : null,
       agenda: {
         ativo: agendaDoAgente?.ativo === true,
+        // A trava para marcar como está GRAVADA no agente (spec: `agenda.exigirReserva`).
+        exigirReserva: agendaDoAgente?.ativo === true && agendaDoAgente.exigirReserva === true,
         configuracao,
         profissionais: profissionais.map((u) => ({ userId: u.id, nome: u.nome, email: u.email })),
       },
@@ -909,7 +916,10 @@ class ProvisionarService {
     etapas: EtapasDoFluxo,
     productIds: string[],
     avisos: string[]
-  ): Promise<{ agendaDoAgente: { ativo: boolean; profissionalIds: string[]; produtoIds: string[] } | null; profissionais: Record<string, string | null> }> {
+  ): Promise<{
+    agendaDoAgente: { ativo: boolean; profissionalIds: string[]; produtoIds: string[]; exigirReserva?: boolean } | null;
+    profissionais: Record<string, string | null>;
+  }> {
     const profissionais: Record<string, string | null> = {};
     if (!spec.agenda.ativo) return { agendaDoAgente: null, profissionais };
 
@@ -959,7 +969,16 @@ class ProvisionarService {
     if (spec.agenda.horarios.length === 0) {
       avisos.push('Agenda sem horários de expediente: nenhum horário será oferecido até configurar `agenda.horarios`.');
     }
-    return { agendaDoAgente: { ativo: true, profissionalIds, produtoIds: productIds }, profissionais };
+    return {
+      agendaDoAgente: {
+        ativo: true,
+        profissionalIds,
+        produtoIds: productIds,
+        // Só entra quando ligada: o agente sem a trava guarda o objeto de sempre.
+        ...(spec.agenda.exigirReserva ? { exigirReserva: true } : {}),
+      },
+      profissionais,
+    };
   }
 
   // ---- 6. Fluxo ----

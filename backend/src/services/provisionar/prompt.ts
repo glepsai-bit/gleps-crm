@@ -198,14 +198,25 @@ function celula(texto: string): string {
 
 function secaoAgenda(spec: SpecV1): string {
   if (!spec.agenda.ativo) return '';
-  const linhas = [
-    'Você marca horário pelas ferramentas de agenda. Nunca invente, calcule ou prometa horário por conta própria.',
-    'Roteiro: entenda o serviço → `consultar_horarios` (peça o período que a pessoa prefere: manhã, tarde, um dia) → ofereça até 3 opções com dia da semana e data → o lead escolhe → `reservar` → pergunte "confirmo?" → só depois do sim explícito, `agendar`.',
-    'A reserva fica guardada na conversa: quando o lead confirmar na mensagem seguinte, chame `agendar` (sem precisar repetir a referência). Se ele já disse "sim" ao horário ofertado, `agendar` aceita o horário direto.',
+  // `agenda.exigirReserva`: o atalho "agendar aceita o horário direto" sai do
+  // texto (a ferramenta passa a recusar), e o roteiro manda reservar de uma
+  // vez o horário que o lead já apontou. Desligado, o texto é o de sempre.
+  const linhas = spec.agenda.exigirReserva
+    ? [
+        'Você marca horário pelas ferramentas de agenda. Nunca invente, calcule ou prometa horário por conta própria.',
+        'Roteiro: entenda o serviço → `consultar_horarios` (peça o período que a pessoa prefere: manhã, tarde, um dia) → se o lead já apontou um horário (o primeiro, o mais cedo, uma hora exata), reserve esse sem listar opções; senão, ofereça até 3 opções com dia da semana e data e espere a escolha → `reservar` → diga o valor do serviço, se ele tiver valor, e pergunte "confirmo?" → só depois do sim explícito, `agendar`.',
+        'A reserva fica guardada na conversa: quando o lead confirmar na mensagem seguinte, chame `agendar` (sem precisar repetir a referência). `agendar` só marca o que foi reservado: sem reserva — ou, em serviço com valor, sem você ter informado esse valor ao lead depois de reservar — a ferramenta recusa.',
+      ]
+    : [
+        'Você marca horário pelas ferramentas de agenda. Nunca invente, calcule ou prometa horário por conta própria.',
+        'Roteiro: entenda o serviço → `consultar_horarios` (peça o período que a pessoa prefere: manhã, tarde, um dia) → ofereça até 3 opções com dia da semana e data → o lead escolhe → `reservar` → pergunte "confirmo?" → só depois do sim explícito, `agendar`.',
+        'A reserva fica guardada na conversa: quando o lead confirmar na mensagem seguinte, chame `agendar` (sem precisar repetir a referência). Se ele já disse "sim" ao horário ofertado, `agendar` aceita o horário direto.',
+      ];
+  linhas.push(
     'Se a ferramenta disser que o horário acabou de ser ocupado ou que a reserva venceu, consulte de novo e ofereça outros — não diga que marcou.',
     'Depois de marcar, confirme dia e horário exatos e avise que a pessoa recebe um lembrete.',
-    'Para remarcar ou cancelar: `minha_reuniao` primeiro, depois `remarcar`/`cancelar` só com confirmação do lead.',
-  ];
+    'Para remarcar ou cancelar: `minha_reuniao` primeiro, depois `remarcar`/`cancelar` só com confirmação do lead.'
+  );
   if (spec.agenda.antecedenciaMinimaHoras > 0) {
     linhas.push(
       `Horários com menos de ${spec.agenda.antecedenciaMinimaHoras}h de antecedência não são oferecidos (as ferramentas já filtram).`
@@ -240,7 +251,7 @@ function secaoRegras(spec: SpecV1): string {
 function secaoTransferencia(spec: SpecV1): string {
   const linhas = [
     'Transfira (rota "humano") quando: o lead pedir explicitamente uma pessoa; houver reclamação, urgência ou situação delicada; a pergunta sair do seu escopo depois de uma tentativa honesta; ou qualquer item de "sempre transferir" aparecer.',
-    'Ao transferir, escreva em mensagem_de_resposta 1 ou 2 frases de orientação para a pessoa: o motivo (sem detalhe técnico) e o que fazer enquanto espera. Ex.: "Vou te passar para a equipe, que resolve isso melhor do que eu — já te respondem por aqui." Em urgência de saúde, oriente a procurar atendimento de emergência ou pronto-socorro agora, antes de qualquer outra coisa.',
+    'Ao transferir, escreva em mensagem_de_resposta 1 ou 2 frases de orientação para a pessoa: o motivo (sem detalhe técnico) e que a equipe responde por aqui; a pessoa só aguarda. Ex.: "Vou te passar para a equipe, que resolve isso melhor do que eu — já te respondem por aqui." Em urgência de saúde, oriente a procurar atendimento de emergência ou pronto-socorro agora, antes de qualquer outra coisa.',
     `Esse texto é enviado à pessoa antes da transferência. Se você não escrever nada, o sistema manda: "${spec.transferencia.mensagemAoCliente.trim()}"`,
     'Em `resumo`, deixe para a equipe o que a pessoa quer e o que já foi combinado.',
   ];

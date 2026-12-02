@@ -44,6 +44,10 @@ const agentCreateSchema = z.object({
       ativo: z.boolean(),
       profissionalIds: z.array(z.string().uuid()).max(50).optional(),
       produtoIds: z.array(z.string().uuid()).max(100).optional(),
+      // Trava para marcar (vem do spec do provisionamento). A tela não edita,
+      // mas devolve o que leu: sem o campo aqui, salvar o agente pela tela
+      // desligaria a trava em silêncio.
+      exigirReserva: z.boolean().optional(),
     })
     .optional()
     .nullable(),

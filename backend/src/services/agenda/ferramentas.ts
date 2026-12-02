@@ -13,6 +13,14 @@
  * perdia 13 de 15 agendamentos porque o modelo reservava num turno e, no
  * seguinte, não tinha mais a ref pra confirmar. Agora `agendar` sem id usa a
  * reserva da conversa, e o bloco AGORA do prompt lembra o modelo dela.
+ *
+ * 02/12 — TRAVAS. O que o texto do prompt pedia e não garantia passou a ser
+ * conferido aqui e no serviço:
+ * - o id de horário é assinado e preso à conversa: alterado, não reserva;
+ * - a conversa que já marcou não marca de novo ("JÁ ESTÁ MARCADO");
+ * - com `agenda.exigirReserva` (campo do spec), `agendar` só confirma a
+ *   reserva pendente, e só depois de o valor do serviço ter sido dito ao lead.
+ * Os textos com o campo DESLIGADO são os de sempre: valem para todas as contas.
  */
 
 import type { ChatToolDef } from '../ai/chat';
@@ -20,12 +28,40 @@ import { agendaService } from '../agenda.service';
 import { formatInTimeZone, fromZonedTime } from 'date-fns-tz';
 import { resolverDia, minutosDoDia, nomeDoPeriodo, type Periodo } from './horarios';
 import { calendarioSombra } from './sombra';
+import { formatarValor } from './valor';
 
 export interface AgendaDoAgente {
   ativo: boolean;
   profissionalIds: string[];
   produtoIds: string[];
+  /**
+   * Trava para marcar (spec: `agenda.exigirReserva`). Ligada: o atalho
+   * "agendar com o id direto" some dos textos; `agendar` só confirma a reserva
+   * pendente da conversa; e serviço com valor só é marcado depois de o agente
+   * ter dito o valor ao lead. Ausente = desligada (o comportamento de sempre).
+   */
+  exigirReserva?: boolean;
 }
+
+/** O que a recusa de id desconhecido manda o modelo fazer — igual em reservar e remarcar. */
+const ID_DESCONHECIDO = 'esse id não veio da última consulta. Consulte os horários de novo e use o id exatamente como veio.';
+
+/**
+ * A resposta de `reservar`/`agendar` quando a conversa JÁ tem a consulta
+ * marcada. Não é recusa para repassar ao lead: é o estado, e o que fazer com
+ * ele. "Consulte e ofereça outro" aqui era o que levava à segunda marcação.
+ */
+function textoDeJaMarcado(m: { rotulo: string; profissional: string; servico: string }): string {
+  return (
+    `JÁ ESTÁ MARCADO: ${m.rotulo} com ${m.profissional} (${m.servico}). ` +
+    'Não marque de novo; confirme ao lead o dia e a hora. ' +
+    'Se o lead pediu OUTRO horário, use remarcar.'
+  );
+}
+
+/** Como a oferta de horários é pedida ao modelo — E do pedido de 02/12, só com a trava ligada. */
+const OFERTA_DIRETA =
+  'Se o lead já apontou um horário (o primeiro, o mais cedo, uma hora exata), reserve esse sem listar opções. Senão, ofereça até 3';
 
 /** O que a execução das ferramentas precisa saber além dos argumentos. */
 export interface ContextoDeAgenda {
@@ -70,7 +106,13 @@ export function lerAgendaDoAgente(raw: unknown): AgendaDoAgente | null {
   if (o.ativo !== true) return null;
   const ids = (v: unknown) =>
     Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string' && x.length > 0) : [];
-  return { ativo: true, profissionalIds: ids(o.profissionalIds), produtoIds: ids(o.produtoIds) };
+  return {
+    ativo: true,
+    profissionalIds: ids(o.profissionalIds),
+    produtoIds: ids(o.produtoIds),
+    // Só entra quando ligada: agente sem o campo continua com o objeto de sempre.
+    ...(o.exigirReserva === true ? { exigirReserva: true } : {}),
+  };
 }
 
 /** Validação estrita do que a tela manda gravar. */
@@ -98,14 +140,26 @@ export function validarAgendaDoAgente(raw: unknown): { agenda: AgendaDoAgente | 
   if (o.ativo === true && produtoIds.length === 0) {
     erros.push('Com a agenda ligada, marque ao menos um serviço');
   }
+  if (o.exigirReserva !== undefined && typeof o.exigirReserva !== 'boolean') {
+    erros.push('agenda.exigirReserva precisa ser true ou false');
+  }
   if (erros.length > 0) return { agenda: null, erros };
-  return { agenda: { ativo: o.ativo as boolean, profissionalIds, produtoIds }, erros: [] };
+  return {
+    agenda: {
+      ativo: o.ativo as boolean,
+      profissionalIds,
+      produtoIds,
+      ...(o.exigirReserva === true ? { exigirReserva: true } : {}),
+    },
+    erros: [],
+  };
 }
 
 export interface CatalogoDoAgente {
   timezone: string;
   profissionais: { userId: string; nome: string }[];
-  servicos: { id: string; nome: string; duracaoMinutos: number }[];
+  /** `valorPadrao`: preço do serviço (0 ou ausente = sem preço). */
+  servicos: { id: string; nome: string; duracaoMinutos: number; valorPadrao?: number }[];
 }
 
 /**
@@ -134,6 +188,7 @@ export async function definicoesDasFerramentasDeAgenda(
   const nomesDeProfissional = catalogo.profissionais.map((p) => p.nome);
   const listaDeServicos = catalogo.servicos.map((s) => `${s.nome} (${s.duracaoMinutos} min)`).join(', ');
   const listaDeProfissionais = nomesDeProfissional.join(', ');
+  const exigirReserva = agenda.exigirReserva === true;
 
   const tools: ChatToolDef[] = [
     {
@@ -143,8 +198,11 @@ export async function definicoesDasFerramentasDeAgenda(
         'sugerir qualquer horário — nunca invente nem calcule horário por conta própria. Passe o que o ' +
         'lead pediu: o dia ("amanhã", "terça", "2026-10-20"), o período (manhã/tarde/noite) e/ou o horário ' +
         'desejado ("15:00") — a resposta vem espalhada pelo que foi pedido. Sem pedido, vêm opções dos períodos ' +
-        'que têm vaga (manhã, meio-dia, tarde, noite) dos próximos dias. Ofereça ao lead no máximo 3 dos horários devolvidos, sempre com dia da ' +
-        'semana e data. Pode chamar de novo com parâmetros diferentes se o lead mudar o pedido. ' +
+        'que têm vaga (manhã, meio-dia, tarde, noite) dos próximos dias. ' +
+        (exigirReserva
+          ? `${OFERTA_DIRETA} dos horários devolvidos, sempre com dia da semana e data. `
+          : 'Ofereça ao lead no máximo 3 dos horários devolvidos, sempre com dia da semana e data. ') +
+        'Pode chamar de novo com parâmetros diferentes se o lead mudar o pedido. ' +
         `Serviços: ${listaDeServicos}. Profissionais: ${listaDeProfissionais}.`,
       parameters: {
         type: 'object',
@@ -191,25 +249,38 @@ export async function definicoesDasFerramentasDeAgenda(
         required: ['horario_id'],
       },
     },
-    {
-      name: 'agendar',
-      description:
-        'Marca a reunião DE VERDADE na agenda de quem atende. Só chame depois de o lead confirmar ' +
-        'explicitamente (sim, confirmo, pode marcar). SEM id, marca a reserva pendente desta conversa ' +
-        '(a que você fez com reservar — está no bloco AGORA). Com o id de um horário de ' +
-        'consultar_horarios, reserva e marca numa chamada só — use quando o lead já disse "sim" ao ' +
-        'horário oferecido. Se a resposta disser que o horário acabou de ser ocupado, consulte de novo e ' +
-        'ofereça outros — não diga que marcou.',
-      parameters: {
-        type: 'object',
-        properties: {
-          id: {
-            type: 'string',
-            description: 'Opcional. Id do horário (de consultar_horarios) ou da reserva. Omitido = a reserva pendente desta conversa.',
+    exigirReserva
+      ? {
+          name: 'agendar',
+          // Com a trava, `agendar` não recebe id: não há horário direto para marcar.
+          description:
+            'Marca a reunião DE VERDADE na agenda de quem atende. Só chame depois de o lead confirmar ' +
+            'explicitamente (sim, confirmo, pode marcar). Marca a reserva pendente desta conversa ' +
+            '(a que você fez com reservar — está no bloco AGORA); sem reserva, não marca: reserve antes. ' +
+            'Se o serviço tem valor, o lead precisa ter recebido esse valor numa mensagem sua, depois da ' +
+            'reserva, antes de você marcar. Se a resposta disser que o horário acabou de ser ocupado, ' +
+            'consulte de novo e ofereça outros — não diga que marcou.',
+          parameters: { type: 'object', properties: {} },
+        }
+      : {
+          name: 'agendar',
+          description:
+            'Marca a reunião DE VERDADE na agenda de quem atende. Só chame depois de o lead confirmar ' +
+            'explicitamente (sim, confirmo, pode marcar). SEM id, marca a reserva pendente desta conversa ' +
+            '(a que você fez com reservar — está no bloco AGORA). Com o id de um horário de ' +
+            'consultar_horarios, reserva e marca numa chamada só — use quando o lead já disse "sim" ao ' +
+            'horário oferecido. Se a resposta disser que o horário acabou de ser ocupado, consulte de novo e ' +
+            'ofereça outros — não diga que marcou.',
+          parameters: {
+            type: 'object',
+            properties: {
+              id: {
+                type: 'string',
+                description: 'Opcional. Id do horário (de consultar_horarios) ou da reserva. Omitido = a reserva pendente desta conversa.',
+              },
+            },
           },
         },
-      },
-    },
     {
       name: 'minha_reuniao',
       description:
@@ -257,6 +328,7 @@ export async function executarFerramentaDeAgenda(
 ): Promise<string> {
   const texto = (v: unknown) => (typeof v === 'string' ? v.trim() : '');
   const chaveDeSombra = ctx.shadow ? (ctx.chaveDeSombra ?? ctx.conversationId) : null;
+  const exigirReserva = agenda.exigirReserva === true;
 
   switch (nome) {
     case 'consultar_horarios': {
@@ -292,6 +364,10 @@ export async function executarFerramentaDeAgenda(
         dia,
         horarioDesejado,
         de,
+        // Os ids saem presos a ESTA conversa: só ela consegue reservar com eles.
+        conversationId: ctx.conversationId,
+        chaveDeSombra,
+        shadow: ctx.shadow,
       });
 
       const pedido = [
@@ -312,7 +388,9 @@ export async function executarFerramentaDeAgenda(
       } else {
         linhas.push(
           `Horários livres para ${servico.nome} (${servico.duracaoMinutos} min)${pedido ? ` — pedido: ${pedido}` : ''}. ` +
-            'Ofereça até 3. Se o lead escolher um, chame reservar com o id; se ele já disser "sim" a um deles, chame agendar com o id direto:'
+            (exigirReserva
+              ? `${OFERTA_DIRETA}. Se o lead escolher um, chame reservar com o id:`
+              : 'Ofereça até 3. Se o lead escolher um, chame reservar com o id; se ele já disser "sim" a um deles, chame agendar com o id direto:')
         );
         for (const h of horarios) linhas.push(`- id ${h.id} | ${h.rotulo} | com ${h.profissional}`);
       }
@@ -330,12 +408,30 @@ export async function executarFerramentaDeAgenda(
         shadow: ctx.shadow,
         chaveDeSombra,
       });
-      if (!r.ok) return `Não reservei: ${r.motivo}. Consulte os horários de novo e ofereça outro.`;
+      if (!r.ok) {
+        if (r.codigo === 'id_desconhecido') return `NÃO reservei: ${ID_DESCONHECIDO}`;
+        if (r.codigo === 'ja_marcado' && r.marcada) return textoDeJaMarcado(r.marcada);
+        return `Não reservei: ${r.motivo}. Consulte os horários de novo e ofereça outro.`;
+      }
       const minutos = Math.max(1, Math.round((r.expiraEm.getTime() - Date.now()) / 60_000));
+      const reservado = `Reservado por ${minutos} min: ${r.rotulo} com ${r.profissional} (${r.servico}). `;
+      const simulado = r.simulado ? ' [simulação: nada foi gravado]' : '';
+      if (exigirReserva) {
+        // Com a trava, `agendar` confere se o valor foi dito: a reserva já avisa
+        // qual é, escrito do jeito que a conferência reconhece.
+        return (
+          reservado +
+          (r.valor > 0
+            ? `Diga ao lead o valor (${formatarValor(r.valor)}) e pergunte se confirma. `
+            : 'Pergunte ao lead se confirma. ') +
+          'A reserva fica guardada nesta conversa: quando ele confirmar, chame agendar.' +
+          simulado
+        );
+      }
       return (
-        `Reservado por ${minutos} min: ${r.rotulo} com ${r.profissional} (${r.servico}). ` +
+        reservado +
         'Pergunte ao lead se confirma. A reserva fica guardada nesta conversa: quando ele confirmar, chame agendar (sem id).' +
-        (r.simulado ? ' [simulação: nada foi gravado]' : '')
+        simulado
       );
     }
 
@@ -349,7 +445,20 @@ export async function executarFerramentaDeAgenda(
         shadow: ctx.shadow,
         chaveDeSombra,
       });
-      if (!r.ok) return `NÃO marquei: ${r.motivo}. Não diga ao lead que está marcado. Consulte os horários e ofereça outro.`;
+      if (!r.ok) {
+        if (r.codigo === 'ja_marcado' && r.marcada) return textoDeJaMarcado(r.marcada);
+        if (r.codigo === 'sem_reserva') {
+          return 'NÃO marquei: reserve o horário e confirme com o lead antes de marcar. Não diga ao lead que está marcado.';
+        }
+        if (r.codigo === 'sem_valor') {
+          return (
+            'NÃO marquei: informe o valor ao lead e peça a confirmação antes de marcar.' +
+            (r.servico && r.valor ? ` O valor de ${r.servico} é ${formatarValor(r.valor)} — escreva assim, em reais.` : '') +
+            ' A reserva continua guardada; não diga ao lead que está marcado.'
+          );
+        }
+        return `NÃO marquei: ${r.motivo}. Não diga ao lead que está marcado. Consulte os horários e ofereça outro.`;
+      }
       ctx.efeitos.agendou = r.reuniao;
       return (
         `Marcado: ${r.reuniao.rotulo} com ${r.reuniao.profissional} — ${r.reuniao.servico}. ` +
@@ -369,30 +478,21 @@ export async function executarFerramentaDeAgenda(
     }
 
     case 'remarcar': {
-      const daSombra = chaveDeSombra ? calendarioSombra.marcada(chaveDeSombra) : null;
-      if (daSombra) {
-        // Remarcar em sombra = marcar o novo horário fingido no lugar do antigo.
-        const r = await agendaService.agendar({
-          accountId: ctx.accountId,
-          agenda,
-          ref: texto(args.horario_id) || null,
-          contactId: ctx.contactId,
-          conversationId: ctx.conversationId,
-          shadow: true,
-          chaveDeSombra,
-        });
-        if (!r.ok) return `NÃO remarquei: ${r.motivo}. Não diga ao lead que mudou.`;
-        ctx.efeitos.remarcou = r.reuniao;
-        return `Remarcado: de ${daSombra.rotulo} para ${r.reuniao.rotulo} com ${r.reuniao.profissional}. Confirme o novo horário ao lead. [simulação: nada foi gravado]`;
-      }
+      // Em sombra, a reunião fingida da conversa é remarcada pelo próprio
+      // serviço (calendário em memória) — nada é gravado.
       const r = await agendaService.remarcar({
         accountId: ctx.accountId,
         agenda,
         horarioId: texto(args.horario_id),
         contactId: ctx.contactId,
+        conversationId: ctx.conversationId,
+        chaveDeSombra,
         shadow: ctx.shadow,
       });
-      if (!r.ok) return `NÃO remarquei: ${r.motivo}. Não diga ao lead que mudou.`;
+      if (!r.ok) {
+        if (r.codigo === 'id_desconhecido') return `NÃO remarquei: ${ID_DESCONHECIDO} Não diga ao lead que mudou.`;
+        return `NÃO remarquei: ${r.motivo}. Não diga ao lead que mudou.`;
+      }
       ctx.efeitos.remarcou = r.reuniao;
       return (
         `Remarcado: de ${r.anterior} para ${r.reuniao.rotulo} com ${r.reuniao.profissional}. Confirme o novo horário ao lead.` +

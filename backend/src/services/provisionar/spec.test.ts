@@ -36,6 +36,7 @@ describe('spec v1 — aceita e normaliza', () => {
   it('o mínimo passa e ganha os defaults (agenda off, funil padrão, transferência, follow-up off)', () => {
     const s = validarSpec(SPEC_MINIMO);
     expect(s.agenda.ativo).toBe(false);
+    expect(s.agenda.exigirReserva).toBe(false);
     expect(s.funil).toEqual({ etapaAoAtender: 'Em atendimento', etapaAoAgendar: 'Agendado', etapaAoTransferir: 'Com humano' });
     expect(s.transferencia.mensagemAoCliente).toContain('um instante');
     expect(s.followup.ativo).toBe(false);
@@ -51,6 +52,30 @@ describe('spec v1 — aceita e normaliza', () => {
     expect(s.servicos[1].valorPadrao).toBeNull(); // sem valor = "sob consulta" (não vira 0 = gratuito)
     expect(validarSpec({ ...SPEC_MINIMO, servicos: [{ nome: 'X', valorPadrao: 0 }, { nome: 'Y', valorPadrao: null }] }).servicos.map((v) => v.valorPadrao)).toEqual([0, null]);
     expect(s.triagem.camposMemoria[0].chave).toBe('motivo');
+  });
+
+  /*
+    02/12 — `agenda.exigirReserva`: a trava para marcar. Opcional e desligada
+    por padrão: nenhum spec que já existe muda de comportamento.
+  */
+  it('agenda.exigirReserva é opcional, nasce false e aceita true/false', () => {
+    expect(validarSpec(SPEC_CLINICA).agenda.exigirReserva).toBe(false);
+    expect(validarSpec(SPEC_SDR).agenda.exigirReserva).toBe(false);
+    const com = (valor: unknown) => ({ ...SPEC_CLINICA, agenda: { ...SPEC_CLINICA.agenda!, exigirReserva: valor } });
+    expect(validarSpec(com(true)).agenda.exigirReserva).toBe(true);
+    expect(validarSpec(com(false)).agenda.exigirReserva).toBe(false);
+    // O resto da agenda não muda por causa do campo.
+    const { exigirReserva: _ligada, ...resto } = validarSpec(com(true)).agenda;
+    const { exigirReserva: _desligada, ...original } = validarSpec(SPEC_CLINICA).agenda;
+    expect(resto).toEqual(original);
+
+    // Só booleano: "sim", 1 e null não ligam a trava por engano.
+    for (const errado of ['sim', 'true', 1, null]) {
+      expect(erros(com(errado)), String(errado)).toContainEqual({
+        caminho: 'agenda.exigirReserva',
+        mensagem: 'agenda.exigirReserva precisa ser true ou false',
+      });
+    }
   });
 
   it('etapasDoSpec tira repetição (case-insensitive) e vazio', () => {

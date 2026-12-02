@@ -11,6 +11,22 @@
 
 ## Changelog
 
+**02/12/2026 — travas e estado da agenda.** Spec continua **v1.1 e aditivo**: um campo novo,
+opcional e desligado por padrão. Detalhe e textos exatos na **seção 4.1**.
+- **Spec**: `agenda.exigirReserva` (boolean, padrão `false`) — a trava para marcar. Ligada:
+  `agendar` só confirma a reserva pendente da conversa e, em serviço com valor, só depois de o
+  agente ter dito o valor ao lead; o atalho "agendar com o id direto" some do prompt e das
+  ferramentas; a oferta passa a reservar de uma vez o horário que o lead já apontou.
+- **Para todas as contas** (sem campo): o **id de horário** é assinado, opaco e preso à
+  conversa — id alterado ou de outra conversa não reserva, mesmo descrevendo um horário livre;
+  depois de marcar, o bloco AGORA diz **CONSULTA MARCADA** e `agendar`/`reservar` respondem
+  **JÁ ESTÁ MARCADO** em vez de marcar de novo; a orientação de **transferência** deixou de
+  pedir "o que fazer enquanto espera" (a pessoa só aguarda).
+- **Simulação**: a conversa simulada precisa chamar `consultar_horarios` para ter id (não dá
+  mais para montar um); `minha_reuniao`, `remarcar` e `cancelar` enxergam a consulta marcada no
+  calendário em memória; a trava do valor lê as respostas do próprio agente na simulação.
+- `GET /agente/:id` devolve `agenda.exigirReserva` (o que está gravado no agente).
+
 **v1.1 — 14/10/2026 (ETAPA G, correções do piloto "Sofia").** Spec **aditivo**: todo
 campo novo tem default e um spec v1 continua aceito sem mudança (`"versao": 1` ou `1.1`).
 - **Segurança**: nenhuma leitura de conta (`GET /accounts`, `GET /accounts/:id`, `/auth/me`…)
@@ -145,7 +161,7 @@ curl -s -X POST $API/admin/provisionar/agente/$AGENT/publicar -H "Authorization:
 | 2 | Serviços (`products`) | por nome, sem distinguir maiúsculas | **Só os itens agendáveis** (`agendavel` ≠ false e com `duracaoMinutos`): `duracaoMinutos`, `valorPadrao`, `ativo: true`. Plano mensal, pacote e item sem duração ficam só no CATÁLOGO do prompt. Nunca duplica. |
 | 3 | Etapas do funil (`tags type=stage`) | por nome, no funil padrão da conta (cria "Funil Principal" + Fechado/Perdido se a conta não tiver funil) | cria as de `funil.*` que faltam, **antes** das fixas Fechado/Perdido. Etapa com o mesmo nome que já existe é **reaproveitada na posição em que está** (não é movida nem renomeada); só as novas entram antes de Fechado/Perdido. |
 | 4 | Agenda (se `agenda.ativo`) | — | `agenda_configuracao`: antecedência (`antecedenciaMinimaHoras` × 60) e `etapaAoAgendar` (slug da etapa). `agenda_profissionais`: um por e-mail que tenha usuário **ativo** na conta, com os `horarios` do spec. E-mail sem usuário → **aviso**, não erro. `agenda.fuso` diferente do fuso da conta → a conta muda de fuso (aviso). |
-| 5 | Agente (`ai_agents`) | por `agentId` do corpo, senão por `agente.nome` na conta | `role: responder`, `systemPrompt` por seções (seção 4), `provider`, `model` (**padrão `gpt-4.1`** na OpenAI; validado antes — seção 9), `raciocinio` (`reasoning_effort`, só modelos que aceitam), `temperature` (padrão 0,5), `tools: ["lembrar","buscar_conhecimento"]`, `outputSchema` com `rota ∈ {respondeu, humano}` + `resumo`, `memoryFields` = `triagem.camposMemoria` (escopo `memoria`), `agenda: { ativo, profissionalIds, produtoIds }` (ou `null` se não houver profissional/serviço agendável — aviso), `knowledgeBaseId`, `spec` (normalizado, v1.1), `spec_versao`. |
+| 5 | Agente (`ai_agents`) | por `agentId` do corpo, senão por `agente.nome` na conta | `role: responder`, `systemPrompt` por seções (seção 4), `provider`, `model` (**padrão `gpt-4.1`** na OpenAI; validado antes — seção 9), `raciocinio` (`reasoning_effort`, só modelos que aceitam), `temperature` (padrão 0,5), `tools: ["lembrar","buscar_conhecimento"]`, `outputSchema` com `rota ∈ {respondeu, humano}` + `resumo`, `memoryFields` = `triagem.camposMemoria` (escopo `memoria`), `agenda: { ativo, profissionalIds, produtoIds }` — mais `exigirReserva: true` quando o spec liga `agenda.exigirReserva` (a chave não é gravada quando desligada) — (ou `null` se não houver profissional/serviço agendável — aviso), `knowledgeBaseId`, `spec` (normalizado, v1.1), `spec_versao`. |
 | 6 | Fluxo `"Atendimento — <agente.nome>"` | pelo `flow_id` da última versão, senão pelo nome | grafo da seção 5. **Criado em `shadow`**; ao atualizar, **mantém id e status** (se estiver `draft`, aviso). `inboxIds` do spec ou `null` (= todas as inboxes da conta). |
 | 7 | Versão (`agent_spec_versions`) | — | `versao` = anterior + 1, o `spec` inteiro, `flow_id`, `criado_por`. |
 | 8 | Auditoria (`events`) | — | `agente.provisionado` \| `agente.atualizado` \| `agente.revertido` \| `agente.publicado`, `entityType: ai_agent`. |
@@ -200,7 +216,9 @@ o comportamento é o da v1.
     "fuso": "America/Sao_Paulo",                 // IANA; muda o fuso da CONTA se diferente
     "horarios": [{ "dias": [1,2,3,4,5], "inicio": "08:00", "fim": "18:00" }],   // ≤ 14 faixas; dias 0=dom … 6=sáb; HH:MM; fim > inicio
     "profissionais": [{ "email": "usuario-da-conta@x.com" }],                    // ≤ 50; precisa ser usuário ATIVO da conta
-    "antecedenciaMinimaHoras": 2                 // 0–168 (padrão 2)
+    "antecedenciaMinimaHoras": 2,                // 0–168 (padrão 2)
+    "exigirReserva": false                       // opcional (padrão false) — trava para marcar: só marca com reserva pendente e,
+                                                 // em serviço com valorPadrao > 0, depois de o agente dizer o valor (seção 4.1)
   },
   "triagem": {
     "perguntas": ["≤ 12, ≤ 200 cada"],
@@ -343,9 +361,9 @@ Seções fixas, nesta ordem, separadas por `---`. Seção sem conteúdo no spec 
 | **CATÁLOGO** | `servicos[]` (todos) | `- Nome — R$ X por <unidade> (duração Y min) — descrição`; sem valor → `valor sob consulta`, `valorPadrao: 0` → `gratuito`; regra: **nunca inventar "cada"/"por sessão" fora da unidade informada**; só itens com duração se agendam |
 | **COMO ATENDER** | `triagem.perguntas`, `triagem.camposMemoria` | responde a dúvida antes da triagem; uma pergunta por vez; `lembrar` com os campos; consultar a base; **PROIBIDO "vou confirmar com a equipe" sem transferir** — ou tem a informação, ou transfere dizendo o motivo |
 | **COMO VENDER** (só `papel: sdr`) | `vendas.*` | objetivo; roteiro numerado (ou padrão de 4 passos); gatilhos; objeções em tabela; fechamento; "nunca pressione" |
-| **AGENDA** (só com `agenda.ativo`) | `agenda.antecedenciaMinimaHoras` | roteiro `consultar_horarios (período) → reservar → "confirmo?" → agendar`; a reserva fica guardada na conversa (`agendar` sem ref, ou direto por horário); nunca inventar horário |
+| **AGENDA** (só com `agenda.ativo`) | `agenda.antecedenciaMinimaHoras`, `agenda.exigirReserva` | roteiro `consultar_horarios (período) → reservar → "confirmo?" → agendar`; a reserva fica guardada na conversa (`agendar` sem ref, ou direto por horário); nunca inventar horário. **Com `exigirReserva`**: o roteiro reserva de uma vez o horário que o lead já apontou (senão oferece até 3), manda dizer o valor antes do "confirmo?" e troca o atalho "direto por horário" por "`agendar` só marca o que foi reservado" (seção 4.1) |
 | **REGRAS** | `regras.*` | nunca responder / sempre transferir (rota `humano`) / limites / links permitidos |
-| **TRANSFERÊNCIA** | `transferencia.mensagemAoCliente` | quando transferir; **ao transferir, escreve 1–2 frases de orientação** (motivo + o que fazer; urgência → emergência) que são **enviadas antes**; a mensagem fixa só sai se não escrever nada; `resumo` para a equipe |
+| **TRANSFERÊNCIA** | `transferencia.mensagemAoCliente` | quando transferir; **ao transferir, escreve 1–2 frases de orientação** (o motivo e que a equipe responde por aqui — a pessoa só aguarda; urgência → emergência) que são **enviadas antes**; a mensagem fixa só sai se não escrever nada; `resumo` para a equipe |
 | **ESTILO** | fixo | português, sem emoji/markdown, ≤ 3 frases, uma pergunta, áudio não transcrito → pedir texto |
 | **FOLLOW-UP** (só com `followup.ativo`) | `followup.mensagens` ou `followup.mensagem` | a dica `{{objetivo_do_passo}}` da cadência + a mensagem de referência (por toque, se houver) |
 | **FORMATO DA RESPOSTA** | fixo | JSON `{ mensagem_de_resposta, rota: respondeu\|humano, resumo }` — com rota `humano`, `mensagem_de_resposta` é a orientação |
@@ -354,6 +372,28 @@ Em tempo de execução a plataforma acrescenta, por conta própria: data/hora de
 fuso da conta, "quem é esta pessoa" (cadastro + histórico), memórias, resumo do
 histórico, `SOBRE O NEGÓCIO` da base (`businessContext`), índice da base e trechos
 recuperados. O operador não escreve nada disso.
+
+### 4.1 Agenda em tempo de execução — id de horário, estado e travas (02/12/2026)
+
+O que as **ferramentas** garantem, diga o prompt o que disser. As duas primeiras regras valem
+para **todas as contas**; as três últimas só com `agenda.exigirReserva: true` no spec (com o
+campo desligado, todos os textos de ferramenta são os de antes).
+
+| Regra | Vale | O que o modelo recebe (texto exato) |
+|---|---|---|
+| **Id de horário só vale se foi oferecido.** O id de `consultar_horarios` é assinado e opaco (20 caracteres `a–z2–7`, sem data nem hora legível) e **preso à conversa**. `reservar`, `agendar` com id e `remarcar` só aceitam o id que uma consulta **desta conversa** devolveu. Id alterado, de outra conversa ou no formato antigo é recusado — mesmo descrevendo um horário livre. | todas | `NÃO reservei: esse id não veio da última consulta. Consulte os horários de novo e use o id exatamente como veio.` · em `remarcar`: `NÃO remarquei: esse id não veio da última consulta. Consulte os horários de novo e use o id exatamente como veio. Não diga ao lead que mudou.` |
+| **Estado depois de marcar.** Enquanto a consulta marcada por esta conversa não passou nem foi cancelada, o bloco AGORA do prompt diz que está marcada, e `agendar`/`reservar` do **mesmo serviço** não marcam de novo (nenhuma reunião nova é criada). Outro serviço segue podendo ser marcado; outro horário é `remarcar`; depois de `cancelar`, a conversa marca de novo. Antes de recusar, a ferramenta confere no Google (como `minha_reuniao` e `cancelar`): consulta apagada lá não impede marcar de novo, e movida, a recusa cita o horário novo. O bloco AGORA lê o registro do CRM, sem consultar o Google a cada mensagem. Vale também na simulação. | todas | Bloco AGORA: `CONSULTA MARCADA nesta conversa: <rótulo> com <profissional> (<serviço>). Não marque de novo. Se o lead confirmar outra vez ou agradecer, só repita dia e hora. Se ele pedir para mudar ou desmarcar, use remarcar ou cancelar.` · Ferramenta: `JÁ ESTÁ MARCADO: <rótulo> com <profissional> (<serviço>). Não marque de novo; confirme ao lead o dia e a hora. Se o lead pediu OUTRO horário, use remarcar.` |
+| **Trava para marcar.** `agendar` perde o parâmetro `id` e só confirma a **reserva pendente** da conversa. `agendar` com o id de um horário que não é o reservado também é recusado. | `exigirReserva` | `NÃO marquei: reserve o horário e confirme com o lead antes de marcar. Não diga ao lead que está marcado.` |
+| **Trava do valor.** Serviço com `valorPadrao` > 0: `agendar` só marca se alguma mensagem **do agente, enviada depois da reserva**, traz o valor escrito como dinheiro (`R$ 150`, `R$ 150,00`, `150 reais`; número solto ou por extenso não conta). Trocar de horário no mesmo serviço não exige repetir o valor. Serviço sem valor ou gratuito não tem essa trava. | `exigirReserva` | `reservar` passa a responder `Reservado por N min: <rótulo> com <profissional> (<serviço>). Diga ao lead o valor (R$ 150,00) e pergunte se confirma. A reserva fica guardada nesta conversa: quando ele confirmar, chame agendar.` · sem o valor dito: `NÃO marquei: informe o valor ao lead e peça a confirmação antes de marcar. O valor de <serviço> é R$ 150,00 — escreva assim, em reais. A reserva continua guardada; não diga ao lead que está marcado.` |
+| **Oferta direta.** A descrição e o resultado de `consultar_horarios` trocam "Ofereça até 3" e o atalho do "sim". | `exigirReserva` | Resultado: `Horários livres para <serviço> (N min). Se o lead já apontou um horário (o primeiro, o mais cedo, uma hora exata), reserve esse sem listar opções. Senão, ofereça até 3. Se o lead escolher um, chame reservar com o id:` |
+
+Para quem corrige relatórios de simulação: resultado que começa com `Reservado` = reservou;
+com `Marcado` = marcou (e o turno traz `efeitos.agendou`); com `NÃO` = recusa; `JÁ ESTÁ MARCADO`
+= **não** é marcação nova (o turno não traz `efeitos.agendou`).
+
+A trava é do **agente** (`ai_agents.agenda.exigirReserva`), gravada pelo provisionamento; não
+há botão na tela. Salvar o agente pela tela preserva o valor; desligar a agenda do agente pela
+tela e salvar apaga — re-provisionar o spec recoloca.
 
 ## 5. O fluxo "Atendimento — <agente>"
 
@@ -459,7 +499,7 @@ fuso da conta alterado; fluxo em rascunho.
 { "data": { "agentId": "…", "accountId": "…", "nome": "Bia", "versao": 3, "spec": { … },
   "prompt": "IDENTIDADE\n\nVocê é Bia, da recepção e do atendimento de …",
   "flow": { "id": "…", "status": "shadow", "inboxIds": null },
-  "agenda": { "ativo": true,
+  "agenda": { "ativo": true, "exigirReserva": false,
     "configuracao": { "antecedenciaMinimaMinutos": 120, "janelaMaximaDias": 30, "passoMinutos": 30, "holdMinutos": 5, "etapaAoAgendar": "agendado" },
     "profissionais": [ { "userId": "…", "nome": "Dr. Carlos", "email": "carlos@clinicavidaplena.com" } ] },
   "servicos": [ { "id": "product-uuid", "nome": "Consulta clínica", "valorPadrao": 250, "unidade": null, "duracaoMinutos": 30, "agendavel": true, "ativo": true },
@@ -472,6 +512,8 @@ fuso da conta alterado; fluxo em rascunho.
 `servicos` é o catálogo do spec: `id` é o Product (só agendável); `inboxes.conectada` = instância
 Evolution `open` (`estado`: open | connecting | close | unknown | null quando não é WhatsApp
 pareado). O `spec` devolvido é o **normalizado** (v1.1 com `tentativas`, `agendavel`, defaults).
+`agenda.exigirReserva` é a trava como está **gravada no agente** (é o que vale em tempo de execução);
+`spec.agenda.exigirReserva` é o que o spec pediu.
 
 ### 6.3 `PUT /admin/provisionar/agente/:agentId` — body `{ "spec": { … } }`
 Re-provisiona em modo atualizar (mantém ids, versão +1). Mesma resposta do POST.
@@ -495,7 +537,10 @@ histórico **da própria conversa simulada** (em memória). Nenhuma Conversation
 FlowRun ou CalendarEvent é criada; `consultar_horarios` lê a agenda real, mas `reservar`/`agendar`
 usam um **calendário em memória da simulação** (a reserva é fingida e consistente dentro da
 conversa; duas conversas no mesmo horário não se bloqueiam); `lembrar` não persiste (não há
-contato). Depois de uma rota `humano` a conversa para (em produção quem responde é a pessoa).
+contato). O id de horário é preso à conversa simulada: ela precisa chamar `consultar_horarios`
+para ter um (seção 4.1). Depois de marcar, `minha_reuniao`, `remarcar` e `cancelar` enxergam a
+consulta do calendário em memória, e o bloco AGORA traz "CONSULTA MARCADA" como em produção.
+Cada conversa simulada começa vazia: não dá para iniciar uma já com consulta marcada. Depois de uma rota `humano` a conversa para (em produção quem responde é a pessoa).
 Erro num turno encerra só aquela conversa. Cada turno traz `toolCalls: [{ nome, argumentos,
 resultadoResumo }]` (v1.1 — antes era só o nome) e `efeitos` (`agendou` continua reportado).
 ```sh

@@ -316,9 +316,18 @@ export const specSchema = z
           .max(168, 'antecedenciaMinimaHoras vai de 0 a 168')
           .optional()
           .default(2),
+        // TRAVA PARA MARCAR (02/12). Ligada: os textos deixam de citar o atalho
+        // "agendar com o id direto"; `agendar` só confirma a reserva pendente da
+        // conversa; e serviço com `valorPadrao` > 0 só é marcado depois de o
+        // agente ter dito esse valor ao lead numa mensagem posterior à reserva.
+        // Desligada (padrão): o comportamento de sempre.
+        exigirReserva: z
+          .boolean({ invalid_type_error: 'agenda.exigirReserva precisa ser true ou false' })
+          .optional()
+          .default(false),
       })
       .optional()
-      .default({ ativo: false, horarios: [], profissionais: [], antecedenciaMinimaHoras: 2 }),
+      .default({ ativo: false, horarios: [], profissionais: [], antecedenciaMinimaHoras: 2, exigirReserva: false }),
     triagem: z
       .object({
         perguntas: listaDeTextos(12, 200, 'pergunta de triagem'),
