@@ -10,6 +10,9 @@
  *       também;
  *   C — a segunda chamada de `agendar` na mesma conversa devolve "JÁ ESTÁ
  *       MARCADO" e não cria reunião;
+ *       (revisão) agente de DOIS serviços: a trava é por serviço, e `agendar`
+ *       sem alvo responde com as duas saídas; `remarcar` muda a consulta do
+ *       serviço do horário novo e, com `exigirReserva`, não troca de serviço;
  *   F.1 — em sombra, o ciclo inteiro (reservar → agendar → minha_reuniao →
  *       remarcar → cancelar) enxerga a reunião do calendário em memória.
  *
@@ -99,6 +102,10 @@ async function cenario() {
 }
 type Cenario = Awaited<ReturnType<typeof cenario>>;
 
+/** Um segundo serviço da mesma clínica, com outro valor — para os casos de agente que marca mais de um. */
+const servicoDeLimpeza = (c: Cenario) =>
+  comRetry(() => prismaTest.product.create({ data: { accountId: c.account.id, nome: 'Limpeza', valorPadrao: 180, duracaoMinutos: 30, ativo: true } }));
+
 /**
  * Um TURNO do agente nesta conversa: as ferramentas como o modelo as chama, e
  * a bolsa de efeitos que o fluxo lê (`agendou` é o que move o lead de etapa).
@@ -106,12 +113,13 @@ type Cenario = Awaited<ReturnType<typeof cenario>>;
 async function turno(
   c: Cenario,
   conversa: { id: string } | null,
-  opcoes: { exigirReserva?: boolean; shadow?: boolean; chaveDeSombra?: string | null } = {}
+  opcoes: { exigirReserva?: boolean; shadow?: boolean; chaveDeSombra?: string | null; produtoIds?: string[] } = {}
 ) {
   const agenda: AgendaDoAgente = {
     ativo: true,
     profissionalIds: [c.prof.id],
-    produtoIds: [c.produto.id],
+    // Por padrão o agente marca UM serviço (a Consulta), como a Sofia medida.
+    produtoIds: opcoes.produtoIds ?? [c.produto.id],
     ...(opcoes.exigirReserva ? { exigirReserva: true } : {}),
   };
   const { tools, catalogo } = await definicoesDasFerramentasDeAgenda(c.account.id, agenda);
@@ -152,8 +160,11 @@ const mensagem = (
   extra: { isPrivate?: boolean; status?: string } = {}
 ) => comRetry(() => prismaTest.message.create({ data: { conversationId, senderType, content, createdAt, ...extra } }));
 
-const JA_MARCADO = (rotulo: string) =>
-  `JÁ ESTÁ MARCADO: ${rotulo} com Dr. Carlos (Consulta). Não marque de novo; confirme ao lead o dia e a hora. Se o lead pediu OUTRO horário, use remarcar.`;
+const JA_MARCADO = (rotulo: string, servico = 'Consulta') =>
+  `JÁ ESTÁ MARCADO: ${rotulo} com Dr. Carlos (${servico}). Não marque de novo; confirme ao lead o dia e a hora. Se o lead quer MUDAR o horário desta consulta, use remarcar.`;
+/** `agendar` sem alvo em agente de mais de um serviço: a mesma resposta, com a saída para o outro serviço. */
+const JA_MARCADO_SEM_ALVO = (rotulo: string, servico = 'Consulta') =>
+  `${JA_MARCADO(rotulo, servico)} Se ele quer marcar OUTRO SERVIÇO, consulte os horários desse serviço e chame reservar.`;
 const ID_DESCONHECIDO = 'NÃO reservei: esse id não veio da última consulta. Consulte os horários de novo e use o id exatamente como veio.';
 const SEM_RESERVA = 'NÃO marquei: reserve o horário e confirme com o lead antes de marcar. Não diga ao lead que está marcado.';
 const SEM_VALOR =
@@ -396,6 +407,124 @@ describe('C — estado depois de marcar', () => {
     expect(await agendaService.consultasMarcadas({ accountId: c.account.id, conversationId: conversa.id, shadow: false })).toEqual([]);
     const maisTarde = lerOfertas(await t.chamar('consultar_horarios', { servico: 'Consulta' }));
     expect(await t.chamar('reservar', { horario_id: maisTarde[0].id })).toMatch(/^Reservado/);
+  });
+
+  it('agente de DOIS serviços: a trava é por serviço — `agendar` sem alvo dá as duas saídas e o outro serviço segue podendo ser marcado', async () => {
+    const c = await cenario();
+    const limpeza = await servicoDeLimpeza(c);
+    const conversa = await c.novaConversa();
+    const t = await turno(c, conversa, { produtoIds: [c.produto.id, limpeza.id] });
+
+    // Marca a Consulta.
+    const [consulta] = lerOfertas(await t.chamar('consultar_horarios', { servico: 'Consulta' }));
+    await t.chamar('reservar', { horario_id: consulta.id });
+    expect(await t.chamar('agendar')).toMatch(/^Marcado: /);
+
+    // "confirmo sim" de novo: sem reserva pendente e sem id não há como saber de
+    // qual serviço o agente fala. A resposta é o estado, com as DUAS saídas —
+    // "já está marcado" sobre a Consulta não pode encerrar a venda da Limpeza.
+    expect(await t.chamar('agendar')).toBe(JA_MARCADO_SEM_ALVO(consulta.rotulo));
+    expect(await eventos(c, 'scheduled')).toBe(1);
+
+    // O segundo serviço não é barrado pela consulta do primeiro.
+    const paraLimpeza = lerOfertas(await t.chamar('consultar_horarios', { servico: 'Limpeza' }));
+    // (o horário da consulta está ocupado: é a mesma profissional)
+    expect(paraLimpeza.map((o) => o.rotulo)).not.toContain(consulta.rotulo);
+    expect(await t.chamar('reservar', { horario_id: paraLimpeza[0].id })).toMatch(/^Reservado por 5 min: /);
+    const marcouLimpeza = await t.chamar('agendar');
+    expect(marcouLimpeza).toMatch(/^Marcado: /);
+    expect(marcouLimpeza).toContain(`${paraLimpeza[0].rotulo} com Dr. Carlos — Limpeza`);
+    expect(await eventos(c, 'scheduled')).toBe(2);
+
+    // Com alvo, a recusa é a do serviço do alvo, e sem a saída de "outro serviço".
+    const maisConsulta = lerOfertas(await t.chamar('consultar_horarios', { servico: 'Consulta' }));
+    const maisLimpeza = lerOfertas(await t.chamar('consultar_horarios', { servico: 'Limpeza' }));
+    expect(await t.chamar('reservar', { horario_id: maisConsulta[0].id })).toBe(JA_MARCADO(consulta.rotulo));
+    expect(await t.chamar('agendar', { id: maisLimpeza[0].id })).toBe(JA_MARCADO(paraLimpeza[0].rotulo, 'Limpeza'));
+    expect(await eventos(c, 'scheduled')).toBe(2);
+    expect(await eventos(c, 'held')).toBe(0);
+  });
+});
+
+describe('remarcar — a consulta do serviço do horário novo; com a trava, sem trocar de serviço', () => {
+  it('lead com DUAS consultas: remarcar com horário de Limpeza muda a Limpeza, não a consulta mais próxima', async () => {
+    const c = await cenario();
+    const limpeza = await servicoDeLimpeza(c);
+    const conversa = await c.novaConversa();
+    const t = await turno(c, conversa, { produtoIds: [c.produto.id, limpeza.id] });
+
+    // A Consulta é a mais próxima; a Limpeza vem depois.
+    const [consulta] = lerOfertas(await t.chamar('consultar_horarios', { servico: 'Consulta' }));
+    expect(await t.chamar('agendar', { id: consulta.id })).toMatch(/^Marcado: /);
+    const paraLimpeza = lerOfertas(await t.chamar('consultar_horarios', { servico: 'Limpeza' }));
+    expect(await t.chamar('agendar', { id: paraLimpeza[0].id })).toMatch(/^Marcado: /);
+    const antes = await prismaTest.calendarEvent.findMany({
+      where: { accountId: c.account.id, status: 'scheduled' },
+      orderBy: { startTime: 'asc' },
+    });
+    expect(antes.map((e) => e.productId)).toEqual([c.produto.id, limpeza.id]);
+
+    // O lead pede para mudar a limpeza: o agente consulta Limpeza e remarca com o id.
+    // (Antes mudava sempre a reunião mais próxima do contato — a Consulta — e a
+    // convertia em Limpeza.)
+    const novas = lerOfertas(await t.chamar('consultar_horarios', { servico: 'Limpeza' }));
+    expect(await t.chamar('remarcar', { horario_id: novas[0].id })).toBe(
+      `Remarcado: de ${paraLimpeza[0].rotulo} para ${novas[0].rotulo} com Dr. Carlos. Confirme o novo horário ao lead.`
+    );
+
+    const depois = await prismaTest.calendarEvent.findMany({ where: { accountId: c.account.id, status: 'scheduled' } });
+    expect(depois).toHaveLength(2);
+    const consultaDepois = depois.find((e) => e.id === antes[0].id)!;
+    const limpezaDepois = depois.find((e) => e.id === antes[1].id)!;
+    // A Consulta não saiu do lugar nem virou Limpeza; a Limpeza mudou de hora.
+    expect(consultaDepois).toMatchObject({ productId: c.produto.id, startTime: antes[0].startTime, endTime: antes[0].endTime });
+    expect(limpezaDepois.productId).toBe(limpeza.id);
+    expect(limpezaDepois.startTime.getTime()).toBeGreaterThan(antes[1].startTime.getTime());
+    // E o estado da conversa acompanha: as duas, a Limpeza no horário novo.
+    expect(await agendaService.consultasMarcadas({ accountId: c.account.id, conversationId: conversa.id, shadow: false })).toMatchObject([
+      { rotulo: consulta.rotulo, servico: 'Consulta' },
+      { rotulo: novas[0].rotulo, servico: 'Limpeza' },
+    ]);
+  });
+
+  it('com a trava, remarcar com horário de OUTRO serviço é recusado e nada muda; do mesmo serviço, remarca', async () => {
+    const c = await cenario();
+    const limpeza = await servicoDeLimpeza(c);
+    const conversa = await c.novaConversa();
+    const t = await turno(c, conversa, { exigirReserva: true, produtoIds: [c.produto.id, limpeza.id] });
+
+    // Marca a Consulta pelo caminho da trava: reserva, valor dito, confirmação.
+    const [consulta] = lerOfertas(await t.chamar('consultar_horarios', { servico: 'Consulta' }));
+    await t.chamar('reservar', { horario_id: consulta.id });
+    const reserva = await prismaTest.calendarEvent.findFirstOrThrow({ where: { accountId: c.account.id, status: 'held' } });
+    await mensagem(conversa.id, 'ai_bot', 'A consulta é R$ 250,00. Posso confirmar?', new Date(reserva.createdAt.getTime() + 1000));
+    expect(await t.chamar('agendar')).toMatch(/^Marcado: /);
+    const marcada = await prismaTest.calendarEvent.findUniqueOrThrow({ where: { id: reserva.id } });
+    expect(marcada.status).toBe('scheduled');
+
+    // O atalho que a trava fecha: "remarcar" para um horário de Limpeza trocaria
+    // o serviço sem reserva, sem o valor dito e sem o "confirmo?".
+    const paraLimpeza = lerOfertas(await t.chamar('consultar_horarios', { servico: 'Limpeza' }));
+    expect(await t.chamar('remarcar', { horario_id: paraLimpeza[0].id })).toBe(
+      'NÃO remarquei: a consulta marcada é de Consulta e esse horário é de Limpeza — remarcar só muda o dia e a hora. ' +
+        'Para mudar o horário da consulta, consulte os horários de Consulta. ' +
+        'Para marcar Limpeza, consulte os horários e chame reservar. Não diga ao lead que mudou.'
+    );
+    expect(t.efeitos.remarcou).toBeUndefined();
+    const intacta = await prismaTest.calendarEvent.findUniqueOrThrow({ where: { id: marcada.id } });
+    expect(intacta).toMatchObject({ status: 'scheduled', productId: c.produto.id, startTime: marcada.startTime, endTime: marcada.endTime });
+
+    // A Limpeza continua podendo ser marcada — pelo caminho da trava.
+    expect(await t.chamar('reservar', { horario_id: paraLimpeza[0].id })).toContain('Diga ao lead o valor (R$ 180,00) e pergunte se confirma.');
+
+    // Do mesmo serviço a trava não atrapalha: muda dia e hora, e a reserva da Limpeza segue de pé.
+    const novas = lerOfertas(await t.chamar('consultar_horarios', { servico: 'Consulta' }));
+    expect(await t.chamar('remarcar', { horario_id: novas[0].id })).toBe(
+      `Remarcado: de ${consulta.rotulo} para ${novas[0].rotulo} com Dr. Carlos. Confirme o novo horário ao lead.`
+    );
+    expect(t.efeitos.remarcou).toMatchObject({ rotulo: novas[0].rotulo });
+    expect(await eventos(c, 'scheduled')).toBe(1);
+    expect(await eventos(c, 'held')).toBe(1);
   });
 });
 

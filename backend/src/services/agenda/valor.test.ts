@@ -57,6 +57,34 @@ describe('mencionaValor', () => {
     expect(mencionaValor('R$ 150', Number.NaN)).toBe(false);
   });
 
+  it('aceita a marca de negrito ou itálico do WhatsApp entre o R$ e o número', () => {
+    for (const texto of ['A avaliação é *R$ 150,00*.', 'A avaliação é R$ *150,00*', 'Valor: R$ _150_', 'R$*150*']) {
+      expect(mencionaValor(texto, 150), texto).toBe(true);
+    }
+  });
+
+  it('não lê pela metade um número que continua: milhar à americana, "mil", "k", multiplicação', () => {
+    for (const texto of [
+      'O plano anual é R$ 150 mil',
+      'O plano anual é R$ 150 milhões',
+      'Faturamos R$ 150k',
+      'Fica R$ 150,000',
+      'Fica R$ 150.000',
+      'Fica R$ 150,000.00',
+      'São 2x150 reais',
+    ]) {
+      expect(mencionaValor(texto, 150), texto).toBe(false);
+    }
+    expect(valoresCitados('R$ 150 mil')).toEqual([]);
+    expect(valoresCitados('R$ 150.000')).toEqual([150000]);
+    // Formato americano não vira um valor errado (antes "R$ 1,500.00" era lido como 1,5).
+    expect(valoresCitados('R$ 1,500.00')).toEqual([]);
+    // "mil" só corta quando é a palavra: o que vem depois do valor não atrapalha.
+    expect(mencionaValor('R$ 150 Milena, pode ser?', 150)).toBe(true);
+    expect(mencionaValor('R$ 150. Posso confirmar?', 150)).toBe(true);
+    expect(mencionaValor('R$ 150, e dura 30 minutos', 150)).toBe(true);
+  });
+
   it('valoresCitados lê milhar e centavos em português', () => {
     expect(valoresCitados('R$ 1.234.567,89, R$ 80 e 35,5 reais')).toEqual([1234567.89, 80, 35.5]);
     expect(valoresCitados('sem valor nenhum às 10:30')).toEqual([]);

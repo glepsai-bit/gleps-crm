@@ -115,6 +115,11 @@ class CalendarioSombra {
     return this.estado(chave).marcada;
   }
 
+  /** A reunião marcada muda de horário. A reserva pendente da conversa não é dela: fica como está. */
+  remarcar(chave: string, reuniao: HorarioDaSombra): void {
+    this.estado(chave).marcada = reuniao;
+  }
+
   cancelar(chave: string): void {
     this.estado(chave).marcada = null;
   }

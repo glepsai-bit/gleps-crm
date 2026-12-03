@@ -16,12 +16,15 @@ opcional e desligado por padrão. Detalhe e textos exatos na **seção 4.1**.
 - **Spec**: `agenda.exigirReserva` (boolean, padrão `false`) — a trava para marcar. Ligada:
   `agendar` só confirma a reserva pendente da conversa e, em serviço com valor, só depois de o
   agente ter dito o valor ao lead; o atalho "agendar com o id direto" some do prompt e das
-  ferramentas; a oferta passa a reservar de uma vez o horário que o lead já apontou.
+  ferramentas; a oferta passa a reservar de uma vez o horário que o lead já apontou; e
+  `remarcar` não troca a consulta de serviço.
 - **Para todas as contas** (sem campo): o **id de horário** é assinado, opaco e preso à
   conversa — id alterado ou de outra conversa não reserva, mesmo descrevendo um horário livre;
   depois de marcar, o bloco AGORA diz **CONSULTA MARCADA** e `agendar`/`reservar` respondem
-  **JÁ ESTÁ MARCADO** em vez de marcar de novo; a orientação de **transferência** deixou de
-  pedir "o que fazer enquanto espera" (a pessoa só aguarda).
+  **JÁ ESTÁ MARCADO** em vez de marcar de novo (a trava é **por serviço**: outro serviço segue
+  podendo ser marcado); `remarcar` muda a consulta **do serviço do horário novo** (antes, sempre
+  a mais próxima do contato); a orientação de **transferência** deixou de pedir "o que fazer
+  enquanto espera" (a pessoa só aguarda).
 - **Simulação**: a conversa simulada precisa chamar `consultar_horarios` para ter id (não dá
   mais para montar um); `minha_reuniao`, `remarcar` e `cancelar` enxergam a consulta marcada no
   calendário em memória; a trava do valor lê as respostas do próprio agente na simulação.
@@ -375,16 +378,18 @@ recuperados. O operador não escreve nada disso.
 
 ### 4.1 Agenda em tempo de execução — id de horário, estado e travas (02/12/2026)
 
-O que as **ferramentas** garantem, diga o prompt o que disser. As duas primeiras regras valem
-para **todas as contas**; as três últimas só com `agenda.exigirReserva: true` no spec (com o
-campo desligado, todos os textos de ferramenta são os de antes).
+O que as **ferramentas** garantem, diga o prompt o que disser. As regras marcadas **todas**
+valem para todas as contas; as marcadas `exigirReserva`, só com `agenda.exigirReserva: true` no
+spec (com o campo desligado, os textos de ferramenta dessas linhas são os de antes).
 
 | Regra | Vale | O que o modelo recebe (texto exato) |
 |---|---|---|
 | **Id de horário só vale se foi oferecido.** O id de `consultar_horarios` é assinado e opaco (20 caracteres `a–z2–7`, sem data nem hora legível) e **preso à conversa**. `reservar`, `agendar` com id e `remarcar` só aceitam o id que uma consulta **desta conversa** devolveu. Id alterado, de outra conversa ou no formato antigo é recusado — mesmo descrevendo um horário livre. | todas | `NÃO reservei: esse id não veio da última consulta. Consulte os horários de novo e use o id exatamente como veio.` · em `remarcar`: `NÃO remarquei: esse id não veio da última consulta. Consulte os horários de novo e use o id exatamente como veio. Não diga ao lead que mudou.` |
-| **Estado depois de marcar.** Enquanto a consulta marcada por esta conversa não passou nem foi cancelada, o bloco AGORA do prompt diz que está marcada, e `agendar`/`reservar` do **mesmo serviço** não marcam de novo (nenhuma reunião nova é criada). Outro serviço segue podendo ser marcado; outro horário é `remarcar`; depois de `cancelar`, a conversa marca de novo. Antes de recusar, a ferramenta confere no Google (como `minha_reuniao` e `cancelar`): consulta apagada lá não impede marcar de novo, e movida, a recusa cita o horário novo. O bloco AGORA lê o registro do CRM, sem consultar o Google a cada mensagem. Vale também na simulação. | todas | Bloco AGORA: `CONSULTA MARCADA nesta conversa: <rótulo> com <profissional> (<serviço>). Não marque de novo. Se o lead confirmar outra vez ou agradecer, só repita dia e hora. Se ele pedir para mudar ou desmarcar, use remarcar ou cancelar.` · Ferramenta: `JÁ ESTÁ MARCADO: <rótulo> com <profissional> (<serviço>). Não marque de novo; confirme ao lead o dia e a hora. Se o lead pediu OUTRO horário, use remarcar.` |
+| **Estado depois de marcar.** Enquanto a consulta marcada por esta conversa não passou nem foi cancelada, o bloco AGORA do prompt diz que está marcada, e `agendar`/`reservar` do **mesmo serviço** não marcam de novo (nenhuma reunião nova é criada). A trava é **por serviço**: outro serviço segue podendo ser marcado; outro horário é `remarcar`; depois de `cancelar`, a conversa marca de novo. `agendar` chamado **sem alvo** (sem reserva pendente e sem id válido) responde com a consulta marcada da conversa — a mais próxima, se houver mais de uma; em agente que marca **mais de um serviço** (ou quando a consulta marcada é de um serviço que este agente não marca) a resposta traz também a saída para o outro serviço, e o bloco AGORA ganha a frase final. Antes de recusar, a ferramenta confere no Google (como `minha_reuniao` e `cancelar`): consulta apagada lá não impede marcar de novo, e movida, a recusa cita o horário novo. O bloco AGORA lê o registro do CRM, sem consultar o Google a cada mensagem, e lista até 5 consultas por vir (`CONSULTAS MARCADAS nesta conversa: A; B.`). Vale também na simulação. | todas | Bloco AGORA: `CONSULTA MARCADA nesta conversa: <rótulo> com <profissional> (<serviço>). Não marque de novo. Se o lead confirmar outra vez ou agradecer, só repita dia e hora. Se ele pedir para mudar ou desmarcar, use remarcar ou cancelar.` — agente de mais de um serviço, no fim: `Outro serviço, se o lead pedir, pode ser marcado normalmente.` · Ferramenta: `JÁ ESTÁ MARCADO: <rótulo> com <profissional> (<serviço>). Não marque de novo; confirme ao lead o dia e a hora. Se o lead quer MUDAR o horário desta consulta, use remarcar.` — `agendar` sem alvo em agente de mais de um serviço, no fim: `Se ele quer marcar OUTRO SERVIÇO, consulte os horários desse serviço e chame reservar.` |
+| **`remarcar` muda a consulta do serviço do horário novo.** O serviço do id diz qual consulta do contato muda: quem tem mais de uma por vir muda a do **mesmo serviço** do horário novo; sem nenhuma desse serviço, a mais próxima (como era antes para todos os casos). | todas | `Remarcado: de <rótulo antigo> para <rótulo novo> com <profissional>. Confirme o novo horário ao lead.` (texto de antes) |
 | **Trava para marcar.** `agendar` perde o parâmetro `id` e só confirma a **reserva pendente** da conversa. `agendar` com o id de um horário que não é o reservado também é recusado. | `exigirReserva` | `NÃO marquei: reserve o horário e confirme com o lead antes de marcar. Não diga ao lead que está marcado.` |
-| **Trava do valor.** Serviço com `valorPadrao` > 0: `agendar` só marca se alguma mensagem **do agente, enviada depois da reserva**, traz o valor escrito como dinheiro (`R$ 150`, `R$ 150,00`, `150 reais`; número solto ou por extenso não conta). Trocar de horário no mesmo serviço não exige repetir o valor. Serviço sem valor ou gratuito não tem essa trava. | `exigirReserva` | `reservar` passa a responder `Reservado por N min: <rótulo> com <profissional> (<serviço>). Diga ao lead o valor (R$ 150,00) e pergunte se confirma. A reserva fica guardada nesta conversa: quando ele confirmar, chame agendar.` · sem o valor dito: `NÃO marquei: informe o valor ao lead e peça a confirmação antes de marcar. O valor de <serviço> é R$ 150,00 — escreva assim, em reais. A reserva continua guardada; não diga ao lead que está marcado.` |
+| **Trava do valor.** Serviço com `valorPadrao` > 0: `agendar` só marca se alguma mensagem **do agente, enviada depois da reserva**, traz o valor escrito como dinheiro (`R$ 150`, `R$ 150,00`, `150 reais`, com ou sem o negrito do WhatsApp; número solto, por extenso, `R$ 150 mil` ou `2x150 reais` não contam). "Depois da reserva" começa na **primeira reserva deste serviço na conversa nas últimas 24 h**: quem ouviu o valor e trocou de horário não precisa ouvir de novo para marcar. Fora da simulação conta qualquer mensagem enviada ao lead na conversa (do agente ou da equipe; nota interna e mensagem que falhou não contam); na simulação, a resposta do agente. Serviço sem valor ou gratuito não tem essa trava. | `exigirReserva` | `reservar` passa a responder `Reservado por N min: <rótulo> com <profissional> (<serviço>). Diga ao lead o valor (R$ 150,00) e pergunte se confirma. A reserva fica guardada nesta conversa: quando ele confirmar, chame agendar.` · sem o valor dito: `NÃO marquei: informe o valor ao lead e peça a confirmação antes de marcar. O valor de <serviço> é R$ 150,00 — escreva assim, em reais. A reserva continua guardada; não diga ao lead que está marcado.` |
+| **`remarcar` não troca de serviço.** `remarcar` com horário de **outro serviço** é recusado e nada muda: trocar a consulta de serviço por ali seria marcar o outro serviço sem reserva, sem o valor dito e sem o "confirmo?". (Sem a trava, `remarcar` com horário de outro serviço converte a consulta para esse serviço, como sempre foi.) | `exigirReserva` | `NÃO remarquei: a consulta marcada é de <serviço marcado> e esse horário é de <serviço pedido> — remarcar só muda o dia e a hora. Para mudar o horário da consulta, consulte os horários de <serviço marcado>. Para marcar <serviço pedido>, consulte os horários e chame reservar. Não diga ao lead que mudou.` |
 | **Oferta direta.** A descrição e o resultado de `consultar_horarios` trocam "Ofereça até 3" e o atalho do "sim". | `exigirReserva` | Resultado: `Horários livres para <serviço> (N min). Se o lead já apontou um horário (o primeiro, o mais cedo, uma hora exata), reserve esse sem listar opções. Senão, ofereça até 3. Se o lead escolher um, chame reservar com o id:` |
 
 Para quem corrige relatórios de simulação: resultado que começa com `Reservado` = reservou;
@@ -394,6 +399,21 @@ com `Marcado` = marcou (e o turno traz `efeitos.agendou`); com `NÃO` = recusa; 
 A trava é do **agente** (`ai_agents.agenda.exigirReserva`), gravada pelo provisionamento; não
 há botão na tela. Salvar o agente pela tela preserva o valor; desligar a agenda do agente pela
 tela e salvar apaga — re-provisionar o spec recoloca.
+
+Limites conhecidos (02/12/2026):
+- **"Testar" na tela do agente, com a trava ligada, não chega a marcar.** O teste da tela roda
+  o agente de verdade e sem conversa: não há reserva pendente para `agendar` confirmar nem
+  mensagem enviada para a trava do valor ler. Agente com `exigirReserva` se testa por
+  `/simular` (seção 6.6), que tem a conversa simulada e não grava nada.
+- **O estado é por conversa; `minha_reuniao`, `remarcar` e `cancelar` são por contato.** Se a
+  consulta marcada pela conversa não está ligada ao contato (conversa sem contato, ou contato
+  trocado depois), `agendar` responde "JÁ ESTÁ MARCADO … use remarcar" e `remarcar` responde
+  que a pessoa não tem reunião marcada. Quem resolve é a equipe, na Agenda.
+- **A simulação guarda UMA consulta marcada por conversa simulada.** Marcar um segundo serviço
+  na mesma conversa simulada substitui a primeira no calendário em memória (em produção ficam
+  as duas).
+- **Sem a trava, `remarcar` com horário de outro serviço converte a consulta** — o
+  comportamento de antes; o título do evento continua com o nome do serviço antigo.
 
 ## 5. O fluxo "Atendimento — <agente>"
 

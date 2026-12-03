@@ -22,8 +22,16 @@ export function formatarValor(valor: number): string {
 
 /** Um número como se escreve em dinheiro: 150 · 150,00 · 1.500 · 1.500,00 · 150.00 */
 const NUMERO = String.raw`\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?|\d+(?:[.,]\d{1,2})?`;
-const COM_CIFRAO = new RegExp(String.raw`R\$\s*(${NUMERO})`, 'gi');
-const COM_REAIS = new RegExp(String.raw`(?<![\d.,])(${NUMERO})\s*(?:reais|real)\b`, 'gi');
+/**
+ * Onde o número ACABA. Sem isto o número era lido pela metade: "R$ 150,000"
+ * virava 150, e "R$ 150 mil" também — valor errado abrindo a trava. Um número
+ * que continua (mais dígitos, "mil", "milhões", "k") não é o valor do serviço.
+ */
+const FIM_DO_NUMERO = String.raw`(?![.,]?\d)(?!\s*(?:mil\b|milh|k\b))`;
+/** Entre o "R$" e o número pode vir a marca de negrito/itálico do WhatsApp: "R$ *150,00*". */
+const COM_CIFRAO = new RegExp(String.raw`R\$[\s*_~]*(${NUMERO})${FIM_DO_NUMERO}`, 'gi');
+/** "150 reais" — mas não o "150" de "2x150 reais" nem o fim de um número maior. */
+const COM_REAIS = new RegExp(String.raw`(?<![\d.,xX×])(${NUMERO})\s*(?:reais|real)\b`, 'gi');
 
 /** "1.500,00" → 1500 · "150,5" → 150.5 · "150.00" → 150 · "1.500" → 1500 */
 function lerNumero(texto: string): number {

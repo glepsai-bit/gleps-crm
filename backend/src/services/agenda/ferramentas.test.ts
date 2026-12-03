@@ -314,7 +314,7 @@ describe('agendar', () => {
     const saida = await executarFerramentaDeAgenda('agendar', {}, c, AGENDA, cat);
     expect(saida).toBe(
       'JÁ ESTÁ MARCADO: quinta-feira, 01/10 às 14:00 com Dra. Marina (Botox). ' +
-        'Não marque de novo; confirme ao lead o dia e a hora. Se o lead pediu OUTRO horário, use remarcar.'
+        'Não marque de novo; confirme ao lead o dia e a hora. Se o lead quer MUDAR o horário desta consulta, use remarcar.'
     );
     expect(saida).not.toContain('ofereça outro');
     // Não é marcação nova: o fluxo não vê `agendou` de novo.
@@ -323,6 +323,22 @@ describe('agendar', () => {
     // `reservar` na mesma situação responde igual.
     agendaMock.reservar.mockResolvedValue({ ok: false, codigo: 'ja_marcado', motivo: 'já está marcado: …', marcada });
     expect(await executarFerramentaDeAgenda('reservar', { horario_id: 'h2' }, c, AGENDA, cat)).toBe(saida);
+  });
+
+  it('C — `agendar` sem alvo em agente de mais de um serviço: o mesmo "JÁ ESTÁ MARCADO", mais a saída para o OUTRO serviço', async () => {
+    // O serviço marca `semAlvo` quando não dá para saber de qual serviço era a
+    // chamada. Sem a frase a mais, quem negocia o segundo serviço ouviria "já
+    // está marcado" sobre o primeiro — e pararia aí, ou remarcaria o primeiro.
+    const marcada = { eventoId: 'ev-1', profissionalId: 'u-marina', produtoId: 'p-botox', inicio: new Date(), fim: new Date(), rotulo: 'quinta-feira, 01/10 às 14:00', profissional: 'Dra. Marina', servico: 'Botox' };
+    agendaMock.agendar.mockResolvedValue({ ok: false, codigo: 'ja_marcado', motivo: 'já está marcado: …', marcada, semAlvo: true });
+    const c = ctx();
+    const { catalogo: cat } = await definicoesDasFerramentasDeAgenda('acc-1', AGENDA);
+    expect(await executarFerramentaDeAgenda('agendar', {}, c, AGENDA, cat)).toBe(
+      'JÁ ESTÁ MARCADO: quinta-feira, 01/10 às 14:00 com Dra. Marina (Botox). ' +
+        'Não marque de novo; confirme ao lead o dia e a hora. Se o lead quer MUDAR o horário desta consulta, use remarcar. ' +
+        'Se ele quer marcar OUTRO SERVIÇO, consulte os horários desse serviço e chame reservar.'
+    );
+    expect(c.efeitos.agendou).toBeUndefined();
   });
 
   it('B — com a trava: sem reserva pendente, e reserva sem o valor dito ao lead', async () => {
@@ -472,6 +488,25 @@ describe('reservar, minha_reuniao, remarcar, cancelar', () => {
     expect(agendaMock.minhaReuniao.mock.calls[0][3]).toBe(true);
     await executarFerramentaDeAgenda('minha_reuniao', {}, ctx({ shadow: true }), AGENDA, cat);
     expect(agendaMock.minhaReuniao.mock.calls[1][3]).toBe(false);
+  });
+
+  it('B — com a trava, remarcar não troca de serviço: a recusa diz os dois caminhos e não deixa efeito', async () => {
+    agendaMock.remarcar.mockResolvedValue({
+      ok: false,
+      codigo: 'outro_servico',
+      motivo: 'remarcar só muda o dia e a hora da consulta marcada, e esse horário é de outro serviço',
+      servico: 'Preenchimento',
+      servicoMarcado: 'Botox',
+    });
+    const c = ctx();
+    const { catalogo: cat } = await definicoesDasFerramentasDeAgenda('acc-1', COM_TRAVA);
+    expect(await executarFerramentaDeAgenda('remarcar', { horario_id: 'h2' }, c, COM_TRAVA, cat)).toBe(
+      'NÃO remarquei: a consulta marcada é de Botox e esse horário é de Preenchimento — remarcar só muda o dia e a hora. ' +
+        'Para mudar o horário da consulta, consulte os horários de Botox. ' +
+        'Para marcar Preenchimento, consulte os horários e chame reservar. Não diga ao lead que mudou.'
+    );
+    expect(agendaMock.remarcar.mock.calls[0][0].agenda).toMatchObject({ exigirReserva: true });
+    expect(c.efeitos.remarcou).toBeUndefined();
   });
 
   it('remarcar e cancelar deixam os efeitos e falam o que fizeram', async () => {

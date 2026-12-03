@@ -151,7 +151,7 @@ export interface ConsultaMarcada {
  * próprio para o modelo (ver agenda/ferramentas.ts). Sem código, vale o
  * `motivo` na frase genérica de sempre.
  */
-export type CodigoDeRecusa = 'id_desconhecido' | 'ja_marcado' | 'sem_reserva' | 'sem_valor';
+export type CodigoDeRecusa = 'id_desconhecido' | 'ja_marcado' | 'sem_reserva' | 'sem_valor' | 'outro_servico';
 
 export interface RecusaDaAgenda {
   ok: false;
@@ -159,9 +159,17 @@ export interface RecusaDaAgenda {
   codigo?: CodigoDeRecusa;
   /** `ja_marcado`: a consulta que já existe nesta conversa. */
   marcada?: ConsultaMarcada;
-  /** `sem_valor`: o serviço e o valor que faltou dizer ao lead. */
+  /**
+   * `ja_marcado` de um `agendar` SEM ALVO (sem reserva pendente, sem id que
+   * resolva) em que não dá para saber de qual serviço era a chamada: a
+   * resposta precisa dizer também o que fazer se o lead quer OUTRO serviço.
+   */
+  semAlvo?: boolean;
+  /** `sem_valor`: o serviço e o valor que faltou dizer ao lead. `outro_servico`: o serviço do horário pedido. */
   servico?: string;
   valor?: number;
+  /** `outro_servico`: o serviço da consulta que está marcada. */
+  servicoMarcado?: string;
 }
 
 /** O que o agente pode marcar — o campo `agenda` dele, como o serviço enxerga. */
@@ -249,8 +257,14 @@ function descreverConsulta(m: { rotulo: string; profissional: string; servico: s
   return `${m.rotulo} com ${m.profissional} (${m.servico})`;
 }
 
-function recusaPorJaMarcado(marcada: ConsultaMarcada): RecusaDaAgenda {
-  return { ok: false, codigo: 'ja_marcado', motivo: `já está marcado: ${descreverConsulta(marcada)}`, marcada };
+function recusaPorJaMarcado(marcada: ConsultaMarcada, semAlvo = false): RecusaDaAgenda {
+  return {
+    ok: false,
+    codigo: 'ja_marcado',
+    motivo: `já está marcado: ${descreverConsulta(marcada)}`,
+    marcada,
+    ...(semAlvo ? { semAlvo: true } : {}),
+  };
 }
 
 class AgendaService {
@@ -791,6 +805,11 @@ class AgendaService {
     /** Sombra: a chave do calendário em memória (a conversa simulada). */
     chaveDeSombra?: string | null;
     shadow: boolean;
+    /**
+     * Só as deste serviço. O filtro vai na consulta, antes do teto: a conversa
+     * com muitas consultas não esconde a do serviço que está para ser marcado.
+     */
+    produtoId?: string | null;
     agora?: Date;
   }): Promise<ConsultaMarcada[]> {
     const agora = params.agora ?? new Date();
@@ -799,6 +818,7 @@ class AgendaService {
       const chave = params.chaveDeSombra ?? params.conversationId;
       const m = chave ? calendarioSombra.marcada(chave) : null;
       if (!m || m.fim <= agora) return [];
+      if (params.produtoId && m.produtoId !== params.produtoId) return [];
       return [
         {
           eventoId: PREFIXO_SIMULADO + m.horarioId,
@@ -821,6 +841,7 @@ class AgendaService {
         status: 'scheduled',
         profissionalUserId: { not: null },
         endTime: { gt: agora },
+        ...(params.produtoId ? { productId: params.produtoId } : {}),
       },
       orderBy: { startTime: 'asc' },
       take: MAXIMO_DE_CONSULTAS_NO_ESTADO,
@@ -1038,6 +1059,7 @@ class AgendaService {
       conversationId: params.conversationId,
       chaveDeSombra: params.chaveDeSombra,
       shadow: params.shadow,
+      produtoId: h.produtoId,
       agora,
     });
     const jaMarcada = await this.marcadaDePe(
@@ -1159,13 +1181,6 @@ class AgendaService {
       shadow: params.shadow,
       agora,
     });
-    const marcadas = await this.consultasMarcadas({
-      accountId: params.accountId,
-      conversationId: params.conversationId,
-      chaveDeSombra,
-      shadow: params.shadow,
-      agora,
-    });
 
     if (ref.startsWith(PREFIXO_SIMULADO)) {
       h = decodificarHorario(ref.slice(PREFIXO_SIMULADO.length), vinculo, params.agenda);
@@ -1200,8 +1215,23 @@ class AgendaService {
       // confirmando de novo ("confirmo sim", "ok"). Dizer "consulte e ofereça
       // outro" aqui é o que fazia o agente marcar a segunda vez.
       if (!pendente) {
+        const marcadas = await this.consultasMarcadas({
+          accountId: params.accountId,
+          conversationId: params.conversationId,
+          chaveDeSombra,
+          shadow: params.shadow,
+          agora,
+        });
         const dePe = await this.marcadaDePe(params.accountId, marcadas, params.shadow, agora);
-        if (dePe) return recusaPorJaMarcado(dePe);
+        if (dePe) {
+          // Sem alvo não há como saber de qual serviço era a chamada. Só não há
+          // dúvida quando o agente marca UM serviço e é esse o que está
+          // marcado; nos outros casos a resposta diz também como marcar outro
+          // serviço — senão quem negocia o segundo serviço ouviria "já está
+          // marcado" sobre o primeiro e pararia aí.
+          const semDuvida = params.agenda.produtoIds.length === 1 && dePe.produtoId === params.agenda.produtoIds[0];
+          return recusaPorJaMarcado(dePe, !semDuvida);
+        }
       }
       if (!pendente && exigirReserva) return recusaPorFaltaDeReserva();
       if (ref) {
@@ -1220,6 +1250,14 @@ class AgendaService {
 
     // Esta conversa já marcou ESTE serviço e a consulta ainda vai acontecer:
     // não marca de novo. Mudar o horário é com `remarcar`.
+    const marcadas = await this.consultasMarcadas({
+      accountId: params.accountId,
+      conversationId: params.conversationId,
+      chaveDeSombra,
+      shadow: params.shadow,
+      produtoId: h.produtoId,
+      agora,
+    });
     const jaMarcada = await this.marcadaDePe(
       params.accountId,
       marcadas.filter((m) => m.produtoId === h!.produtoId),
@@ -1414,25 +1452,39 @@ class AgendaService {
    * Com `conferir`, pergunta ao Google antes de responder: a profissional
    * pode ter apagado no celular, e "sua reunião é quinta às 14h" sobre uma
    * reunião que não existe mais é o pior erro possível aqui.
+   *
+   * `preferirProdutoId`: quem tem mais de uma reunião por vir — vale primeiro
+   * a DESTE serviço, e só sem nenhuma dele a mais próxima. É o que `remarcar`
+   * usa: o horário novo é de um serviço, e é a consulta desse serviço que o
+   * lead quer mudar (antes mudava sempre a mais próxima, qualquer que fosse).
    */
-  async minhaReuniao(accountId: string, contactId: string | null, agora = new Date(), conferir = false) {
+  async minhaReuniao(
+    accountId: string,
+    contactId: string | null,
+    agora = new Date(),
+    conferir = false,
+    preferirProdutoId: string | null = null
+  ) {
     if (!contactId) return null;
-    const ev = await prisma.calendarEvent.findFirst({
-      where: {
-        accountId,
-        contactId,
-        status: 'scheduled',
-        profissionalUserId: { not: null },
-        // Reunião que começou há menos de 2h ainda é "a reunião" (o lead pode
-        // estar atrasado e perguntando).
-        endTime: { gt: new Date(agora.getTime() - 2 * 60 * MINUTO) },
-      },
-      orderBy: { startTime: 'asc' },
-      include: {
-        profissional: { select: { id: true, nome: true } },
-        product: { select: { id: true, nome: true } },
-      },
-    });
+    const proxima = (produtoId?: string) =>
+      prisma.calendarEvent.findFirst({
+        where: {
+          accountId,
+          contactId,
+          status: 'scheduled',
+          profissionalUserId: { not: null },
+          // Reunião que começou há menos de 2h ainda é "a reunião" (o lead pode
+          // estar atrasado e perguntando).
+          endTime: { gt: new Date(agora.getTime() - 2 * 60 * MINUTO) },
+          ...(produtoId ? { productId: produtoId } : {}),
+        },
+        orderBy: { startTime: 'asc' },
+        include: {
+          profissional: { select: { id: true, nome: true } },
+          product: { select: { id: true, nome: true } },
+        },
+      });
+    const ev = (preferirProdutoId ? await proxima(preferirProdutoId) : null) ?? (await proxima());
     if (!ev) return null;
     let inicio = ev.startTime;
     let fim = ev.endTime;
@@ -1450,9 +1502,27 @@ class AgendaService {
       rotulo: rotuloDoHorario(inicio, timezone),
       profissionalId: ev.profissionalUserId as string,
       profissional: ev.profissional?.nome ?? 'profissional',
+      produtoId: ev.productId,
       servico: ev.product?.nome ?? ev.title,
       googleEventId: ev.googleEventId,
       timezone,
+    };
+  }
+
+  /**
+   * `agenda.exigirReserva`: `remarcar` muda dia e hora, não o serviço. Trocar
+   * a consulta por outro serviço por aqui seria marcar esse serviço sem
+   * reserva, sem o valor dito e sem o "confirmo?" — o atalho que a trava fecha
+   * em `agendar`.
+   */
+  private async recusaPorOutroServico(accountId: string, produtoId: string, servicoMarcado: string): Promise<RecusaDaAgenda> {
+    const pedido = await prisma.product.findFirst({ where: { id: produtoId, accountId }, select: { nome: true } });
+    return {
+      ok: false,
+      codigo: 'outro_servico',
+      motivo: 'remarcar só muda o dia e a hora da consulta marcada, e esse horário é de outro serviço',
+      servico: pedido?.nome ?? 'outro serviço',
+      servicoMarcado,
     };
   }
 
@@ -1470,6 +1540,7 @@ class AgendaService {
   }): Promise<{ ok: true; reuniao: ReuniaoMarcada; anterior: string; avisos: string[] } | RecusaDaAgenda> {
     const agora = params.agora ?? new Date();
     const vinculo: VinculoDoHorario = { accountId: params.accountId, conversa: conversaDoVinculo(params) };
+    const exigirReserva = params.agenda.exigirReserva === true;
 
     // SOMBRA: a reunião "marcada" vive no calendário em memória da conversa.
     // Remarcar ali é pôr o novo horário fingido no lugar do antigo — direto,
@@ -1479,11 +1550,14 @@ class AgendaService {
     if (chaveDeSombra && daSombra) {
       const novo = decodificarHorario(params.horarioId, vinculo, params.agenda);
       if (!novo) return recusaPorIdDesconhecido();
+      if (exigirReserva && daSombra.produtoId !== novo.produtoId) {
+        return this.recusaPorOutroServico(params.accountId, novo.produtoId, daSombra.servico);
+      }
       const valido = await this.validarHorario(params.accountId, params.agenda, novo, agora);
       if (!valido.ok) return valido;
       const horarioId = codificarHorario(novo, vinculo);
       const rotulo = rotuloDoHorario(novo.inicio, valido.timezone);
-      calendarioSombra.confirmar(chaveDeSombra, {
+      calendarioSombra.remarcar(chaveDeSombra, {
         horarioId,
         profissionalId: valido.prof.userId,
         produtoId: valido.servico.id,
@@ -1513,11 +1587,17 @@ class AgendaService {
       };
     }
 
-    const atual = await this.minhaReuniao(params.accountId, params.contactId, agora, !params.shadow);
-    if (!atual) return { ok: false, motivo: 'esta pessoa não tem reunião marcada' };
-
+    // O id primeiro: é o serviço dele que diz QUAL reunião do contato mudar
+    // (quem tem duas por vir quer mudar a do serviço do horário novo, não a
+    // mais próxima). A ordem das recusas não muda: sem reunião, é isso que o
+    // modelo ouve, com id bom ou ruim.
     const h = decodificarHorario(params.horarioId, vinculo, params.agenda);
+    const atual = await this.minhaReuniao(params.accountId, params.contactId, agora, !params.shadow, h?.produtoId ?? null);
+    if (!atual) return { ok: false, motivo: 'esta pessoa não tem reunião marcada' };
     if (!h) return recusaPorIdDesconhecido();
+    if (exigirReserva && atual.produtoId && atual.produtoId !== h.produtoId) {
+      return this.recusaPorOutroServico(params.accountId, h.produtoId, atual.servico);
+    }
 
     const v = await this.validarHorario(params.accountId, params.agenda, h, agora, atual.eventoId);
     if (!v.ok) return v;

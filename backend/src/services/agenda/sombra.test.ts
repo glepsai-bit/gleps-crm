@@ -48,6 +48,18 @@ describe('calendarioSombra', () => {
   });
 });
 
+describe('calendarioSombra — remarcar', () => {
+  it('troca a reunião marcada e não mexe na reserva pendente da conversa (como fora da sombra)', () => {
+    calendarioSombra.confirmar('c1', horario('A'));
+    calendarioSombra.reservar('c1', reserva('B', 'p-2'));
+    calendarioSombra.remarcar('c1', horario('C'));
+    expect(calendarioSombra.marcada('c1')?.rotulo).toBe('C');
+    expect(calendarioSombra.pendente('c1')?.rotulo).toBe('B');
+    // Outra conversa segue sem nada.
+    expect(calendarioSombra.marcada('c2')).toBeNull();
+  });
+});
+
 /*
   02/12 — AS FALAS DESDE A RESERVA. Em sombra nada é enviado nem gravado, e a
   trava do valor (`agenda.exigirReserva`) precisa saber o que o agente disse ao

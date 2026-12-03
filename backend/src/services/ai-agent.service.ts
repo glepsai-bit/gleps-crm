@@ -636,7 +636,9 @@ class AiAgentService {
             chaveDeSombra: input.chaveDeSombra ?? null,
             shadow: input.shadow === true,
           });
-          consultaMarcada = formatConsultaMarcada(marcadas);
+          // Quantos serviços este agente marca de fato (o catálogo já filtrou os inativos).
+          const servicosDoAgente = catalogoDeAgenda?.servicos.length ?? agenda.produtoIds.length;
+          consultaMarcada = formatConsultaMarcada(marcadas, servicosDoAgente > 1);
         } catch (err) {
           logger.warn('[ai-agent] não foi possível ler as consultas marcadas da conversa; seguindo sem', {
             conversationId: input.conversationId,
@@ -1511,7 +1513,13 @@ export function formatReservaPendente(r: ReservaPendente, tz: string): string {
  * passa ou é cancelada.
  */
 export function formatConsultaMarcada(
-  marcadas: Pick<ConsultaMarcada, 'rotulo' | 'profissional' | 'servico'>[]
+  marcadas: Pick<ConsultaMarcada, 'rotulo' | 'profissional' | 'servico'>[],
+  /**
+   * O agente marca mais de um serviço. A trava de "já marcado" vale POR
+   * SERVIÇO, e o bloco precisa dizer isso — senão "não marque de novo" seria
+   * lido como "não marque mais nada" por quem pede um segundo serviço.
+   */
+  variosServicos = false
 ): string | null {
   if (marcadas.length === 0) return null;
   const quais = marcadas.map((m) => `${m.rotulo} com ${m.profissional} (${m.servico})`);
@@ -1521,7 +1529,8 @@ export function formatConsultaMarcada(
       : `CONSULTAS MARCADAS nesta conversa: ${quais.join('; ')}.`;
   return (
     `${cabecalho} Não marque de novo. Se o lead confirmar outra vez ou agradecer, só repita dia e hora. ` +
-    'Se ele pedir para mudar ou desmarcar, use remarcar ou cancelar.'
+    'Se ele pedir para mudar ou desmarcar, use remarcar ou cancelar.' +
+    (variosServicos ? ' Outro serviço, se o lead pedir, pode ser marcado normalmente.' : '')
   );
 }
 

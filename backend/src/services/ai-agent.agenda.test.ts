@@ -351,7 +351,32 @@ describe('a consulta marcada no bloco AGORA', () => {
     expect(systemEnviado()).not.toContain('CONSULTA MARCADA');
   });
 
+  it('agente que marca MAIS DE UM serviço: o bloco diz que a trava é por serviço — outro pode ser marcado', async () => {
+    // "Não marque de novo" sozinho seria lido como "não marque mais nada" por
+    // quem pede um segundo serviço. Com um serviço só o texto é o de sempre.
+    prismaMock.aiAgent.findFirst.mockResolvedValue(agente({ agenda: { ...AGENDA_LIGADA, produtoIds: ['p-botox', 'p-limpeza'] } }));
+    agendaMock.catalogoDoAgente.mockResolvedValue({
+      ...catalogo(),
+      servicos: [
+        { id: 'p-botox', nome: 'Botox', duracaoMinutos: 30 },
+        { id: 'p-limpeza', nome: 'Limpeza', duracaoMinutos: 30 },
+      ],
+    });
+    agendaMock.consultasMarcadas.mockResolvedValue([marcada()]);
+    await aiAgentService.run({ accountId: ACC, agentId: 'ag-1', userMessage: 'quero marcar também a limpeza', conversationId: 'conv-1' });
+    expect(systemEnviado()).toContain(`${TEXTO} Outro serviço, se o lead pedir, pode ser marcado normalmente.`);
+
+    // Dois ids no agente, mas só um serviço ATIVO no catálogo: vale o que ele marca de fato.
+    chatMock.mockClear();
+    agendaMock.catalogoDoAgente.mockResolvedValue(catalogo());
+    await aiAgentService.run({ accountId: ACC, agentId: 'ag-1', userMessage: 'confirmo sim', conversationId: 'conv-1' });
+    expect(systemEnviado()).toContain(TEXTO);
+    expect(systemEnviado()).not.toContain('Outro serviço');
+  });
+
   it('formatConsultaMarcada: nenhuma, uma e mais de uma', () => {
+    expect(formatConsultaMarcada([marcada()], true)).toBe(`${TEXTO} Outro serviço, se o lead pedir, pode ser marcado normalmente.`);
+    expect(formatConsultaMarcada([], true)).toBeNull();
     expect(formatConsultaMarcada([])).toBeNull();
     expect(formatConsultaMarcada([marcada()])).toBe(TEXTO);
     expect(formatConsultaMarcada([marcada(), marcada({ rotulo: 'sexta-feira, 17/10 às 09:00', servico: 'Limpeza' })])).toBe(

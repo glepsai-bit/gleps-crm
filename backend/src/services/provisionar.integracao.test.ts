@@ -874,15 +874,22 @@ describe('POST /agente/:id/simular (sombra, nada grava)', () => {
     expect(conversa.agendou).toBe(true);
 
     // Turno 4 — o lead agradece e o modelo chama agendar de novo (C): não marca outra vez.
+    // A Bia marca DOIS serviços (Consulta clínica e Avaliação) e `agendar` veio sem
+    // alvo: a resposta é o estado, com a saída para o outro serviço.
     expect(conversa.turnos[3].toolCalls[0].resultadoResumo).toBe(
-      `JÁ ESTÁ MARCADO: ${horario.rotulo} com Dr. Carlos (Consulta clínica). Não marque de novo; confirme ao lead o dia e a hora. Se o lead pediu OUTRO horário, use remarcar.`
+      `JÁ ESTÁ MARCADO: ${horario.rotulo} com Dr. Carlos (Consulta clínica). Não marque de novo; confirme ao lead o dia e a hora. ` +
+        'Se o lead quer MUDAR o horário desta consulta, use remarcar. ' +
+        'Se ele quer marcar OUTRO SERVIÇO, consulte os horários desse serviço e chame reservar.'
     );
     expect(conversa.turnos[3].efeitos.agendou).toBeUndefined();
     // E o bloco AGORA desse turno já dizia que estava marcado.
     const chamadas = chatMock.mock.calls.map((c) => c[0] as { system: string; messages: { role: string; content: string }[] });
     const turnoDoObrigada = chamadas.find((c) => c.messages.some((m) => m.role === 'user' && m.content === 'obrigada!'));
     expect(turnoDoObrigada?.system).toContain(
-      `CONSULTA MARCADA nesta conversa: ${horario.rotulo} com Dr. Carlos (Consulta clínica). Não marque de novo. Se o lead confirmar outra vez ou agradecer, só repita dia e hora.`
+      `CONSULTA MARCADA nesta conversa: ${horario.rotulo} com Dr. Carlos (Consulta clínica). Não marque de novo. Se o lead confirmar outra vez ou agradecer, só repita dia e hora. ` +
+        'Se ele pedir para mudar ou desmarcar, use remarcar ou cancelar. ' +
+        // Agente de mais de um serviço: o bloco diz que a trava é por serviço.
+        'Outro serviço, se o lead pedir, pode ser marcado normalmente.'
     );
     // No turno do primeiro "confirmo" a reserva ainda estava pendente — e não havia consulta marcada.
     const turnoDoConfirmo = chamadas.find((c) => c.messages.some((m) => m.role === 'user' && m.content === 'sim, confirmo'));

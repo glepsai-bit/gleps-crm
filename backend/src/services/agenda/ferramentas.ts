@@ -50,12 +50,18 @@ const ID_DESCONHECIDO = 'esse id não veio da última consulta. Consulte os hor�
  * A resposta de `reservar`/`agendar` quando a conversa JÁ tem a consulta
  * marcada. Não é recusa para repassar ao lead: é o estado, e o que fazer com
  * ele. "Consulte e ofereça outro" aqui era o que levava à segunda marcação.
+ *
+ * `semAlvo`: `agendar` foi chamado sem nada para marcar e o agente tem mais
+ * de um serviço — pode ser o lead confirmando de novo, pode ser o agente no
+ * meio da venda de OUTRO serviço. A resposta dá as duas saídas, para que
+ * "já está marcado" sobre o primeiro serviço não encerre a venda do segundo.
  */
-function textoDeJaMarcado(m: { rotulo: string; profissional: string; servico: string }): string {
+function textoDeJaMarcado(m: { rotulo: string; profissional: string; servico: string }, semAlvo = false): string {
   return (
     `JÁ ESTÁ MARCADO: ${m.rotulo} com ${m.profissional} (${m.servico}). ` +
     'Não marque de novo; confirme ao lead o dia e a hora. ' +
-    'Se o lead pediu OUTRO horário, use remarcar.'
+    'Se o lead quer MUDAR o horário desta consulta, use remarcar.' +
+    (semAlvo ? ' Se ele quer marcar OUTRO SERVIÇO, consulte os horários desse serviço e chame reservar.' : '')
   );
 }
 
@@ -446,7 +452,7 @@ export async function executarFerramentaDeAgenda(
         chaveDeSombra,
       });
       if (!r.ok) {
-        if (r.codigo === 'ja_marcado' && r.marcada) return textoDeJaMarcado(r.marcada);
+        if (r.codigo === 'ja_marcado' && r.marcada) return textoDeJaMarcado(r.marcada, r.semAlvo === true);
         if (r.codigo === 'sem_reserva') {
           return 'NÃO marquei: reserve o horário e confirme com o lead antes de marcar. Não diga ao lead que está marcado.';
         }
@@ -491,6 +497,16 @@ export async function executarFerramentaDeAgenda(
       });
       if (!r.ok) {
         if (r.codigo === 'id_desconhecido') return `NÃO remarquei: ${ID_DESCONHECIDO} Não diga ao lead que mudou.`;
+        if (r.codigo === 'outro_servico') {
+          // Só com `agenda.exigirReserva`: remarcar não troca de serviço.
+          const marcado = r.servicoMarcado ?? 'o serviço marcado';
+          const pedido = r.servico ?? 'outro serviço';
+          return (
+            `NÃO remarquei: a consulta marcada é de ${marcado} e esse horário é de ${pedido} — remarcar só muda o dia e a hora. ` +
+            `Para mudar o horário da consulta, consulte os horários de ${marcado}. ` +
+            `Para marcar ${pedido}, consulte os horários e chame reservar. Não diga ao lead que mudou.`
+          );
+        }
         return `NÃO remarquei: ${r.motivo}. Não diga ao lead que mudou.`;
       }
       ctx.efeitos.remarcou = r.reuniao;
