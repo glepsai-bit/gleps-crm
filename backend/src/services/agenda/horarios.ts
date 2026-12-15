@@ -191,6 +191,8 @@ export interface OpcoesDeSelecao {
   periodo?: Periodo | null;
   /** Em minutos do dia ("15:00" = 900): os mais próximos vencem, por dia. */
   horarioDesejadoMinutos?: number | null;
+  /** "O mais cedo": os PRIMEIROS de cada dia (do período, se houver), não espalhados. */
+  maisCedo?: boolean;
   /** Quantos por dia. Padrão 3. */
   porDia?: number;
   /**
@@ -236,6 +238,8 @@ export function selecionarHorarios<T extends { inicio: Date }>(horarios: T[], o:
       escolhidos = [...lista]
         .sort((a, b) => Math.abs(minutosDe(a) - alvo) - Math.abs(minutosDe(b) - alvo) || a.inicio.getTime() - b.inicio.getTime())
         .slice(0, porDia);
+    } else if (o.maisCedo) {
+      escolhidos = lista.slice(0, porDia);
     } else if (o.quotaPorPeriodo) {
       escolhidos = [];
       for (const [periodo, n] of Object.entries(o.quotaPorPeriodo) as [Periodo, number][]) {

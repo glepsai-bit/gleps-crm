@@ -579,6 +579,8 @@ class AgendaService {
     dia?: string | null;
     /** "15:00": os mais próximos vencem. */
     horarioDesejado?: string | null;
+    /** "O mais cedo": os primeiros livres (do período, se houver), em vez de espalhados. */
+    maisCedo?: boolean;
     de?: Date | null;
     limite?: number;
     /**
@@ -679,8 +681,15 @@ class AgendaService {
           diasMaximos: soUmDia ? 1 : DIAS_SEM_PEDIDO,
         });
       }
-      if (periodo || soUmDia) {
-        return selecionarHorarios(todos, { tz, limite, periodo, porDia: soUmDia ? limite : 3, diasMaximos: soUmDia ? 1 : DIAS_SEM_PEDIDO });
+      if (periodo || soUmDia || params.maisCedo) {
+        return selecionarHorarios(todos, {
+          tz,
+          limite,
+          periodo,
+          maisCedo: params.maisCedo === true,
+          porDia: soUmDia ? limite : 3,
+          diasMaximos: soUmDia ? 1 : DIAS_SEM_PEDIDO,
+        });
       }
       return selecionarHorarios(todos, {
         tz,

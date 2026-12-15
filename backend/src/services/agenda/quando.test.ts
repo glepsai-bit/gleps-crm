@@ -77,6 +77,20 @@ describe('período e hora', () => {
     expect(q('na hora do almoço')).toMatchObject({ periodo: null, horario: '12:00' });
   });
 
+  it('retorno 15/12 item 7: período dito vence "cedo"; "o mais cedo"/"o primeiro" = o primeiro livre do período', () => {
+    expect(q('quinta-feira à tarde, o mais cedo que tiver')).toEqual({ dia: '2026-12-17', aPartirDe: null, periodo: 'tarde', horario: null, maisCedo: true });
+    expect(q('quinta à tarde, o mais cedo')).toMatchObject({ dia: '2026-12-17', periodo: 'tarde', horario: null, maisCedo: true });
+    expect(q('sexta de manhã, o primeiro')).toMatchObject({ dia: '2026-12-18', periodo: 'manha', horario: null, maisCedo: true });
+    expect(q('o mais cedo possível')).toEqual({ dia: null, aPartirDe: null, periodo: null, horario: null, maisCedo: true });
+    expect(q('amanhã à noite, o primeiro horário')).toMatchObject({ dia: '2026-12-17', periodo: 'noite', horario: null, maisCedo: true });
+    expect(q('quinta à tarde cedo')).toMatchObject({ periodo: 'tarde', horario: null, maisCedo: true });
+    // hora dita vence "o mais cedo"; "cedo" sozinho continua manhã às 8
+    expect(q('quinta o mais cedo, umas 15h')).toMatchObject({ periodo: null, horario: '15:00' });
+    expect(q('quinta o mais cedo, umas 15h')?.maisCedo).toBeUndefined();
+    expect(q('cedo')?.maisCedo).toBeUndefined();
+    expect(q('a primeira opção')).toBeNull();
+  });
+
   it('hora explícita: 15h, 15:30, 15h30, às 15, meio-dia, "3 da tarde"', () => {
     expect(q('às 15h')?.horario).toBe('15:00');
     expect(q('15:30')?.horario).toBe('15:30');

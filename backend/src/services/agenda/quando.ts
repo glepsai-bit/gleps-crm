@@ -17,7 +17,10 @@
  *   que vem" = a quinta da semana seguinte (semana de segunda a domingo);
  * - "dia 21" = o próximo dia 21 (este mês, se ainda não passou; senão o seguinte);
  * - períodos: manhã, tarde, noite; "depois do almoço" = tarde a partir das 13h;
- *   "cedo" = manhã, perto das 8h; "fim da tarde" = tarde, perto das 17h.
+ *   "cedo" = manhã, perto das 8h; "fim da tarde" = tarde, perto das 17h;
+ * - "o mais cedo", "o primeiro", "o quanto antes": `maisCedo` = o primeiro horário livre. Período
+ *   dito vence "cedo" ("quinta à tarde, o mais cedo" = o primeiro da TARDE, não manhã 8h); sem
+ *   período, o primeiro do dia.
  */
 
 import { formatInTimeZone } from 'date-fns-tz';
@@ -33,6 +36,8 @@ export interface QuandoInterpretado {
   periodo: PeriodoPedido | null;
   /** HH:MM */
   horario: string | null;
+  /** "o mais cedo", "o primeiro": o primeiro horário livre (do período, se houver), não os espalhados. */
+  maisCedo?: boolean;
 }
 
 const MESES = ['janeiro', 'fevereiro', 'marco', 'abril', 'maio', 'junho', 'julho', 'agosto', 'setembro', 'outubro', 'novembro', 'dezembro'];
@@ -159,6 +164,17 @@ interface Periodo_ {
   minutos: number | null;
 }
 
+/** "o mais cedo", "o primeiro (horário)", "o quanto antes", "primeira hora": quer o primeiro livre. */
+const MAIS_CEDO = /\b(?:(?:o|a|bem)\s+)?mais cedo\b|\b(?:o|a)\s+primeir[oa](?!\s+(?:vez|consulta|dia|semana|opcao))\b|\bprimeiro horario\b|\bprimeira hora\b|\bquanto antes\b|\bassim que (?:der|tiver|possivel)\b/;
+
+/** Período dito com todas as letras: manhã, tarde, noite (não "cedo", não "fim do dia"). */
+function periodoExplicito(t: string): PeriodoPedido | null {
+  if (/(?<!boa )\bnoite\b|\bnoitinha\b|\bnoturno\b/.test(t)) return 'noite';
+  if (/(?<!mais )(?<!muito )(?<!boa )\btarde\b|\btardinha\b|\b(?:depois d[oa]|pos|apos o?)\s*almoco\b/.test(t)) return 'tarde';
+  if (/\bmanha\b/.test(t)) return 'manha';
+  return null;
+}
+
 function periodoCitado(t: string): Periodo_ {
   const tem = (re: RegExp) => re.test(t);
   if (tem(/\b(?:depois d[oa]|pos|apos o?)\s*almoco\b/)) return { periodo: 'tarde', minutos: 13 * 60 };
@@ -167,7 +183,13 @@ function periodoCitado(t: string): Periodo_ {
   if (tem(/\b(?:fim|final) d[ao] tarde\b|\bfim de tarde\b|\btardinha\b/)) return { periodo: 'tarde', minutos: 17 * 60 };
   if (tem(/\b(?:inicio|comeco) d[ao] tarde\b|\bprimeiro horario da tarde\b/)) return { periodo: 'tarde', minutos: 13 * 60 };
   if (tem(/\b(?:fim|final) d[ao] manha\b/)) return { periodo: 'manha', minutos: 11 * 60 };
-  if (tem(/\b(?:inicio|comeco) d[ao] manha\b|\bcedo\b|\bcedinho\b|\bprimeira hora\b/)) return { periodo: 'manha', minutos: 8 * 60 };
+  // "cedo" só vira manhã quando nenhum outro período foi dito ("tarde, o mais cedo" é tarde).
+  if (tem(/\b(?:inicio|comeco) d[ao] manha\b/)) return { periodo: 'manha', minutos: 8 * 60 };
+  if (tem(/\bcedo\b|\bcedinho\b|\bprimeira hora\b/) && !periodoExplicito(t)) {
+    // "o mais cedo possível" sem período = o primeiro do dia, não "manhã às 8".
+    if (MAIS_CEDO.test(t) && !/\bcedinho\b|\bprimeira hora\b/.test(t)) return { periodo: null, minutos: null };
+    return { periodo: 'manha', minutos: 8 * 60 };
+  }
   if (tem(/\b(?:fim|final) do dia\b|\bultimo horario\b/)) return { periodo: null, minutos: 18 * 60 };
   if (tem(/(?<!boa )\bnoite\b|\bnoitinha\b|\bnoturno\b/)) return { periodo: 'noite', minutos: null };
   if (tem(/\bmanha\b/)) return { periodo: 'manha', minutos: null };
@@ -191,8 +213,11 @@ function interpretarSegmento(t: string, hoje: string): QuandoInterpretado | null
 
   const { periodo: periodoTxt, minutos: minutosDoPeriodo } = periodoCitado(t);
   const explicita = horaCitada(t, periodoTxt);
+  // "o mais cedo"/"o primeiro" sem hora dita: o primeiro livre — nada de "perto das 8" ou "perto das 13".
+  // "à tarde, cedo" também: com período dito, "cedo" é o começo DESSE período.
+  const maisCedo = explicita === null && (MAIS_CEDO.test(t) || (/\bced(?:o|inho)\b/.test(t) && periodoExplicito(t) !== null));
   let periodo = periodoTxt;
-  let minutos = explicita ?? minutosDoPeriodo;
+  let minutos = explicita ?? (maisCedo ? null : minutosDoPeriodo);
   if (explicita !== null && periodo !== null) {
     const deFato = periodoDeMinutos(explicita);
     if (deFato !== periodo && deFato !== 'meio_dia') periodo = null;
@@ -208,8 +233,10 @@ function interpretarSegmento(t: string, hoje: string): QuandoInterpretado | null
     }
   }
 
-  if (!ultimoDia && !aPartirDe && !periodo && minutos === null) return null;
-  return { dia: ultimoDia, aPartirDe, periodo, horario: minutos === null ? null : hhmm(minutos) };
+  if (!ultimoDia && !aPartirDe && !periodo && minutos === null && !maisCedo) return null;
+  const r: QuandoInterpretado = { dia: ultimoDia, aPartirDe, periodo, horario: minutos === null ? null : hhmm(minutos) };
+  if (maisCedo) r.maisCedo = true;
+  return r;
 }
 
 /**
@@ -231,12 +258,14 @@ export function interpretarQuando(texto: string, agora: Date, tz: string): Quand
       // O que a correção não repete (ex.: o período) continua valendo do que veio antes.
       const antes = interpretarSegmento(t.slice(0, ultimo.index ?? 0), hoje);
       if (!antes) return corrigido;
-      return {
+      const r: QuandoInterpretado = {
         dia: corrigido.dia ?? (corrigido.aPartirDe ? null : antes.dia),
         aPartirDe: corrigido.aPartirDe ?? (corrigido.dia ? null : antes.aPartirDe),
         periodo: corrigido.periodo ?? antes.periodo,
         horario: corrigido.horario ?? (corrigido.periodo ? null : antes.horario),
       };
+      if (corrigido.horario === null && (corrigido.maisCedo || (antes.maisCedo && !corrigido.periodo))) r.maisCedo = true;
+      return r;
     }
   }
   return interpretarSegmento(t, hoje);

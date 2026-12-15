@@ -428,6 +428,7 @@ export async function executarFerramentaDeAgenda(
         periodo,
         dia,
         horarioDesejado,
+        maisCedo: !horarioDesejado && quando?.maisCedo === true,
         de,
         // Os ids saem presos a ESTA conversa: só ela consegue reservar com eles.
         conversationId: ctx.conversationId,
@@ -439,6 +440,7 @@ export async function executarFerramentaDeAgenda(
         dia ? `dia ${dia}` : null,
         periodo ? nomeDoPeriodo(periodo) : null,
         horarioDesejado ? `perto das ${horarioDesejado}` : null,
+        !horarioDesejado && quando?.maisCedo ? 'o mais cedo' : null,
       ]
         .filter(Boolean)
         .join(', ');

@@ -21,6 +21,22 @@ server {
     add_header X-Content-Type-Options "nosniff" always;
     add_header X-XSS-Protection "1; mode=block" always;
 
+    # Provisionamento (super admin): a simulação SÍNCRONA roda a conversa inteira
+    # dentro da requisição — 3 conversas de 12 turnos com modelo de raciocínio
+    # passam dos 120s do /api e voltavam 504 (retorno de 15/12, item 8). Só estas
+    # rotas ganham 15 min; o resto da API segue em 120s.
+    location /api/admin/provisionar/ {
+        proxy_pass http://${BACKEND_UPSTREAM};
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_connect_timeout 10s;
+        proxy_read_timeout 900s;
+        proxy_send_timeout 900s;
+    }
+
     # Proxy API requests to backend
     # BACKEND_UPSTREAM é configurável via env (default: backend:3000)
     location /api {

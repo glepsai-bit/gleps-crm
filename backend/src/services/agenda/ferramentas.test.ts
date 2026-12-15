@@ -839,6 +839,20 @@ describe('E2.7 — consultar_horarios com `quando`', () => {
     expect(meioDia.saida).toContain('12:00 fora do expediente');
   });
 
+  it('retorno 15/12 item 7: "quinta à tarde, o mais cedo" consulta a TARDE pedindo os primeiros, e o resumo diz isso', async () => {
+    const consultar = await preparar();
+    const { saida, chamada } = await consultar({ quando: 'quinta-feira à tarde, o mais cedo que tiver', quantidade: 1 });
+    expect(chamada).toMatchObject({ dia: '2026-12-17', periodo: 'tarde', horarioDesejado: null, maisCedo: true });
+    expect(saida).toContain('dia 2026-12-17, tarde, o mais cedo');
+    expect(saida).not.toMatch(/manhã|perto das 08:00/);
+    const manha = await consultar({ quando: 'sexta de manhã, o primeiro' });
+    expect(manha.chamada).toMatchObject({ dia: '2026-12-18', periodo: 'manha', horarioDesejado: null, maisCedo: true });
+    const semPeriodo = await consultar({ quando: 'o mais cedo possível' });
+    expect(semPeriodo.chamada).toMatchObject({ periodo: null, horarioDesejado: null, maisCedo: true });
+    const comHora = await consultar({ quando: 'quinta às 15h' });
+    expect(comHora.chamada).toMatchObject({ horarioDesejado: '15:00', maisCedo: false });
+  });
+
   it('o que não entende volta como frase, sem consultar; sem `quando` o comportamento é o de antes', async () => {
     const consultar = await preparar();
     const { saida, chamada } = await consultar({ quando: 'quando der' });

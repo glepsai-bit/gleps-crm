@@ -177,6 +177,13 @@ describe('selecionarHorarios', () => {
     expect(porDia.size).toBe(3);
   });
 
+  it('maisCedo: os PRIMEIROS do período em cada dia, não espalhados', () => {
+    const r = selecionarHorarios(todos, { tz: TZ, limite: 3, periodo: 'tarde', maisCedo: true, porDia: 3, diasMaximos: 1 });
+    expect(r.map(hora)).toEqual(['13:00', '13:30', '14:00']);
+    const semPeriodo = selecionarHorarios(todos, { tz: TZ, limite: 1, maisCedo: true, porDia: 1, diasMaximos: 1 });
+    expect(semPeriodo.map(hora)).toEqual(['08:00']);
+  });
+
   it('"manhã" exclui o meio-dia', () => {
     const r = selecionarHorarios(todos, { tz: TZ, limite: 20, periodo: 'manha', porDia: 20 });
     expect(r.every((h) => Number(hora(h).slice(0, 2)) < 12)).toBe(true);
