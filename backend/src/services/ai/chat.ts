@@ -86,8 +86,10 @@ export interface ChatRequest {
    * 'none' = as ferramentas continuam declaradas (o histórico tem tool_use,
    * e a Anthropic exige a definição), mas o modelo NÃO pode chamá-las: é a
    * rodada final quando o teto de ferramentas estourou.
+   * `{ nome }` = o modelo TEM que chamar essa ferramenta (o verificador usa no refazer de
+   * `marcado_sem_agendar` com reserva pendente: o lead confirmou, falta só `agendar`).
    */
-  toolChoice?: 'auto' | 'none';
+  toolChoice?: 'auto' | 'none' | { nome: string };
   /** Força o motor desta chamada (agente/simulação); omitido = flag da conta/global (ai/motor.ts). Só OpenAI tem Responses. */
   motor?: MotorDeChamada;
   timeoutMs?: number;
@@ -136,8 +138,29 @@ function montarUsage(caps: Capacidades, uso: { entrada: number; entradaCache: nu
 const PISO_COMPLETION_RACIOCINIO = 8192;
 const FATOR_COMPLETION_RACIOCINIO = 4;
 
-/** O `reasoning_effort` que o modelo aceita, ou undefined (não manda o campo). */
-function esforcoDeRaciocinio(caps: Capacidades, pedido: ReasoningEffort | null | undefined): ReasoningEffort | undefined {
+/**
+ * O `reasoning_effort` que o modelo aceita, ou undefined (não manda o campo).
+ *
+ * Chat Completions + ferramentas em modelo que só raciocina com ferramentas pela Responses
+ * (`raciocinioComFerramentas !== 'chat'`, ex.: gpt-5.4-mini, gpt-6-luna): vai `none` EXPLÍCITO.
+ * Omitir não basta — o padrão do provedor nesses modelos não é `none`, e a OpenAI devolve 400
+ * ("Function tools with reasoning_effort are not supported ... set reasoning_effort to 'none'").
+ */
+export function esforcoDeRaciocinio(
+  caps: Capacidades,
+  pedido: ReasoningEffort | null | undefined,
+  comFerramentas = false
+): ReasoningEffort | undefined {
+  // Só modelo da tabela: fora dela o padrão seguro lista 'none', mas o modelo pode nem raciocinar.
+  if (comFerramentas && caps.cadastrado && caps.raciocinioComFerramentas !== 'chat' && caps.niveisRaciocinio.includes('none')) {
+    if (pedido && pedido !== 'none') {
+      logger.warn('[ai/chat] modelo não raciocina com ferramentas no Chat Completions — indo com none', {
+        model: caps.model,
+        pedido,
+      });
+    }
+    return 'none';
+  }
   if (!pedido) return undefined;
   if (!caps.niveisRaciocinio.includes(pedido)) {
     logger.warn('[ai/chat] nível de raciocínio fora da tabela do modelo — campo omitido', {
@@ -213,7 +236,7 @@ async function chatOpenAI(
     body.max_tokens = req.maxTokens ?? 1024;
   }
   if (caps.aceitaTemperature && req.temperature !== undefined) body.temperature = req.temperature;
-  const esforco = esforcoDeRaciocinio(caps, req.reasoningEffort);
+  const esforco = esforcoDeRaciocinio(caps, req.reasoningEffort, !!req.tools?.length);
   // O SDK ainda tipa só até 'high'; a tabela (modelos_ia) é a fonte dos níveis aceitos.
   if (esforco) body.reasoning_effort = esforco as OpenAI.Chat.ChatCompletionCreateParams['reasoning_effort'];
   if (req.verbosity && caps.aceitaVerbosity) {
@@ -225,6 +248,7 @@ async function chatOpenAI(
       function: { name: t.name, description: t.description, parameters: t.parameters },
     }));
     if (req.toolChoice === 'none') body.tool_choice = 'none';
+    else if (typeof req.toolChoice === 'object') body.tool_choice = { type: 'function', function: { name: req.toolChoice.nome } };
   }
   if (req.jsonSchema) {
     body.response_format = {
@@ -258,7 +282,8 @@ async function chatOpenAI(
       ...body,
       max_completion_tokens: (body.max_completion_tokens ?? PISO_COMPLETION_RACIOCINIO) * 2,
     };
-    const esforcoBaixo = caps.niveisRaciocinio.includes('low') ? ('low' as const) : undefined;
+    // Com o `none` forçado (ferramentas fora do Chat Completions), 'low' seria o mesmo 400.
+    const esforcoBaixo = esforco !== 'none' && caps.niveisRaciocinio.includes('low') ? ('low' as const) : undefined;
     if (esforcoBaixo) segunda.reasoning_effort = esforcoBaixo;
     res = await client.chat.completions.create(segunda);
     choice = res.choices[0];
@@ -351,6 +376,7 @@ async function chatAnthropic(
       input_schema: t.parameters as Anthropic.Tool.InputSchema,
     }));
     if (req.toolChoice === 'none') body.tool_choice = { type: 'none' };
+    else if (typeof req.toolChoice === 'object') body.tool_choice = { type: 'tool', name: req.toolChoice.nome };
   }
   if (req.jsonSchema) {
     body.output_config = {

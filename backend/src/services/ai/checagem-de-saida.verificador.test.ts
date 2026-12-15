@@ -49,6 +49,21 @@ describe('E3.2 — efeito anunciado sem ferramenta com sucesso', () => {
     expect(nomes('Ficou agendado, confirmado para sexta.')).toEqual(['marcado_sem_agendar']);
   });
 
+  it('retorno 15/12 ("Remarcar" sem consulta): frase negada não é anúncio de efeito', () => {
+    expect(nomes('Não encontrei nenhuma consulta marcada para você na quinta.')).toEqual([]);
+    expect(nomes('Olha, não encontrei nenhuma consulta marcada no seu nome.')).toEqual([]);
+    expect(nomes('Por aqui não há consulta marcada para quinta.')).toEqual([]);
+    expect(nomes('Você não tem nenhum horário agendado com a gente.')).toEqual([]);
+    expect(nomes('Nenhuma consulta foi cancelada.')).toEqual([]);
+    expect(nomes('Não achei agendamento em seu nome; a consulta de quinta não aparece como marcada.')).toEqual([]);
+  });
+
+  it('"não" que não nega o efeito continua sendo anúncio', () => {
+    expect(nomes('Não se preocupe, sua consulta está marcada para quinta.')).toEqual(['marcado_sem_agendar']);
+    expect(nomes('Não, está tudo certo: consulta marcada para quinta às 10h.')).toEqual(['marcado_sem_agendar']);
+    expect(nomes('Não precisa fazer nada, já está agendado.')).toEqual(['marcado_sem_agendar']);
+  });
+
   it('devolve o trecho (a frase) e a nota do backlog para a marcação', () => {
     const [a] = verificarFala('Oi! Sua consulta está marcada para sexta às 10h. Até lá.', ctx(), regras());
     expect(a.trecho).toBe('Sua consulta está marcada para sexta às 10h.');

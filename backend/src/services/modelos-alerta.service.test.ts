@@ -94,6 +94,21 @@ describe('verificarModelos', () => {
     expect((await verificarModelos(HOJE)).alertas).toBe(0);
   });
 
+  it('retorno 15/12: data vencida dá alerta mesmo se a consulta ao provedor falhar (Sofia em gpt-5-mini)', async () => {
+    prismaMock.flow.findMany.mockResolvedValue([{ accountId: 'c1', graph: grafo('a1') }]);
+    prismaMock.aiAgent.findMany.mockResolvedValue([agente('a1', 'gpt-5-mini')]);
+    capMock.capacidadesDe.mockResolvedValue({ descontinuaEm: new Date('2026-12-11') });
+    modelosMock.validarModelo.mockRejectedValue(new Error('provedor fora'));
+    expect((await verificarModelos(HOJE)).alertas).toBe(1);
+    expect(prismaMock.alertaModelo.upsert.mock.calls[0][0].create).toMatchObject({ model: 'gpt-5-mini', situacao: 'indisponivel' });
+
+    // "sai em breve" também não depende do provedor responder.
+    prismaMock.alertaModelo.upsert.mockClear();
+    capMock.capacidadesDe.mockResolvedValue({ descontinuaEm: new Date('2027-01-05') });
+    expect((await verificarModelos(HOJE)).alertas).toBe(1);
+    expect(prismaMock.alertaModelo.upsert.mock.calls[0][0].create.situacao).toBe('sai_em_breve');
+  });
+
   it('modelo null usa o padrão do provedor', async () => {
     prismaMock.flow.findMany.mockResolvedValue([{ accountId: 'c1', graph: grafo('a1') }]);
     prismaMock.aiAgent.findMany.mockResolvedValue([agente('a1', null)]);
@@ -122,6 +137,18 @@ describe('rodarJobDeModelos (lease)', () => {
     prismaMock.$executeRaw.mockResolvedValueOnce(1).mockResolvedValueOnce(0);
     expect(await rodarJobDeModelos(HOJE)).toEqual({ pulado: true });
     expect(prismaMock.flow.findMany).not.toHaveBeenCalled();
+  });
+  it('no boot a vez do dia não bloqueia: só não repete o que outra réplica rodou há menos de 10 min', async () => {
+    prismaMock.$executeRaw.mockResolvedValueOnce(1).mockResolvedValueOnce(1);
+    prismaMock.flow.findMany.mockResolvedValue([]);
+    expect(await rodarJobDeModelos(HOJE, { boot: true })).toMatchObject({ agentes: 0 });
+    const sql = (prismaMock.$executeRaw.mock.calls[1][0] as TemplateStringsArray).join('?');
+    expect(sql).toContain("interval '10 minutes'");
+    // Fora do boot continua a regra diária.
+    prismaMock.$executeRaw.mockClear();
+    prismaMock.$executeRaw.mockResolvedValueOnce(1).mockResolvedValueOnce(0);
+    expect(await rodarJobDeModelos(HOJE)).toEqual({ pulado: true });
+    expect((prismaMock.$executeRaw.mock.calls[1][0] as TemplateStringsArray).join('?')).not.toContain('10 minutes');
   });
   it('quem pega a vez roda', async () => {
     prismaMock.$executeRaw.mockResolvedValueOnce(1).mockResolvedValueOnce(1);

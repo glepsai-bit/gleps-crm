@@ -354,12 +354,20 @@ const DIZ_RESERVADO = /\b(?:reservad[oa]s?|reservei|reservamos)\b/;
 const DIZ_REMARCADO = /\b(?:remarcad[oa]s?|remarquei|remarcamos)\b/;
 const DIZ_CANCELADO = /\b(?:cancelad[oa]s?|cancelei|cancelamos)\b/;
 
-/** Negação logo antes ("ainda não está marcada", "sem reservar"): a frase não anuncia efeito. */
-const NEGACAO_DO_EFEITO = /\b(?:nao|ainda nao|nunca|sem|nem)\b/;
+/** Negação logo antes ("ainda não está marcada", "sem reservar", "nenhuma consulta marcada"): a frase não anuncia efeito. */
+const NEGACAO_DO_EFEITO = /\b(?:nao|ainda nao|nunca|sem|nem|nenhum|nenhuma|nao encontrei|nao achei|nao ha|nao tem)\b/;
 const NEGACAO_HIPOTESE = /\b(?:para ser|para ficar|caso|se )\b/;
+/**
+ * Frase que COMEÇA negando ("Não encontrei nenhuma consulta marcada para você na quinta.") é negada
+ * inteira, mesmo com a negação longe do "marcada" (retorno 15/12, conversa "Remarcar"). Fica de fora
+ * o "não" que não nega o efeito: "Não, ...", "Não se preocupe", "Não precisa ..." — "Não se preocupe,
+ * sua consulta está marcada" continua sendo anúncio.
+ */
+const FRASE_NEGADA = /^(?:nao|nunca|nenhum|nenhuma|ainda nao)\b(?!\s*,)(?!\s+(?:se preocupe|precisa|esquece|esqueca))/;
 
 /** O trecho da fala (já normalizada) onde o padrão aparece sem negação logo antes; `null` = não diz. */
 function dizSemNegacao(fraseNormalizada: string, padrao: RegExp): boolean {
+  if (FRASE_NEGADA.test(fraseNormalizada.trimStart())) return false;
   const global = new RegExp(padrao.source, 'g');
   for (const m of fraseNormalizada.matchAll(global)) {
     const inicio = m.index ?? 0;

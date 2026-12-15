@@ -172,10 +172,15 @@ describe('raciocínio x modelo (E1.3)', () => {
     await expect(pedir('gpt-5.4-mini', 'low', { usaFerramentas: false })).resolves.toBeDefined();
   });
 
-  it('gpt-5.2 e gpt-6-luna aceitam low com ferramentas; gpt-6-luna aceita max', async () => {
+  it('gpt-5.2 aceita low com ferramentas no chat; gpt-6* só pela Responses (retorno 15/12)', async () => {
     await expect(pedir('gpt-5.2', 'low')).resolves.toBeDefined();
-    await expect(pedir('gpt-6-luna', 'low')).resolves.toBeDefined();
-    await expect(pedir('gpt-6.1-terra', 'max')).resolves.toBeDefined();
+    const err = await pedir('gpt-6-luna', 'low').catch((e) => e);
+    expect(err.statusCode).toBe(400);
+    expect(err.details).toMatchObject({ campo: 'agente.raciocinio', raciocinioComFerramentas: 'responses' });
+    await expect(pedir('gpt-6-luna', 'none')).resolves.toBeDefined();
+    await expect(pedir('gpt-6-luna', null)).resolves.toBeDefined();
+    await expect(pedir('gpt-6-luna', 'low', { motor: 'responses' })).resolves.toBeDefined();
+    await expect(pedir('gpt-6.1-terra', 'max', { motor: 'responses' })).resolves.toBeDefined();
   });
 
   it('nível que o modelo não tem é 400 com a lista (sem conversão minimal -> low); modelo que não raciocina recusa o campo', async () => {

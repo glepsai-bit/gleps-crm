@@ -182,6 +182,7 @@ export async function chatResponses(
       strict: schemaEhEstrito(t.parameters),
     }));
     if (req.toolChoice === 'none') body.tool_choice = 'none';
+    else if (typeof req.toolChoice === 'object') body.tool_choice = { type: 'function', name: req.toolChoice.nome };
   }
   if (req.jsonSchema) {
     body.text = { format: { type: 'json_schema', name: req.jsonSchema.name, schema: req.jsonSchema.schema, strict: schemaEhEstrito(req.jsonSchema.schema) } };

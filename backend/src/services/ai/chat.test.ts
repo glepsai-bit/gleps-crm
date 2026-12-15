@@ -92,6 +92,9 @@ describe('OpenAI — modelos de raciocínio', () => {
     const luna = await capacidadesDe('gpt-6-luna', 'openai');
     expect(luna).toMatchObject({ aceitaTemperature: false, parametroLimite: 'max_completion_tokens', precoEntrada: 0.1, precoSaida: 0.5 });
     expect(luna.niveisRaciocinio).toEqual(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+    // Retorno 15/12: a OpenAI só aceita ferramentas + raciocínio no gpt-6* pela Responses.
+    expect(luna.raciocinioComFerramentas).toBe('responses');
+    expect(await capacidadesDe('gpt-6.1-terra', 'openai')).toMatchObject({ raciocinioComFerramentas: 'responses' });
     expect(await capacidadesDe('gpt-6.1-terra', 'openai')).toMatchObject({ precoEntrada: 1, precoSaida: 5, cadastrado: true });
     // carimbo de versão casa com o nome base; sufixo que não é versão NÃO casa
     expect(await capacidadesDe('gpt-5-mini-2025-08-07', 'openai')).toMatchObject({ precoEntrada: 0.25, cadastrado: true });
@@ -278,6 +281,33 @@ describe('OpenAI — modelos de raciocínio', () => {
     expect(corpo().tool_choice).toBe('none');
     expect(corpo().tools).toHaveLength(1);
   });
+
+  const UMA_TOOL = [{ name: 'agendar', description: 'x', parameters: { type: 'object', properties: {} } }];
+
+  it('retorno 15/12: gpt-6-luna COM ferramentas no Chat Completions vai com reasoning_effort "none" explícito (pedido low ou sem pedido)', async () => {
+    for (const pedido of ['low', null] as const) {
+      openaiCreate.mockReset();
+      openaiCreate.mockResolvedValue(respostaOpenAI('gpt-6-luna'));
+      await chat({ accountId: ACCOUNT, provider: 'openai', model: 'gpt-6-luna', tools: UMA_TOOL, reasoningEffort: pedido, messages: [{ role: 'user', content: 'oi' }] });
+      expect(corpo().reasoning_effort).toBe('none');
+    }
+  });
+
+  it('gpt-5.2 (raciocina com ferramentas no chat) mantém o nível pedido; modelo fora da tabela sem pedido não recebe o campo', async () => {
+    openaiCreate.mockResolvedValue(respostaOpenAI('gpt-5.2'));
+    await chat({ accountId: ACCOUNT, provider: 'openai', model: 'gpt-5.2', tools: UMA_TOOL, reasoningEffort: 'low', messages: [{ role: 'user', content: 'oi' }] });
+    expect(corpo().reasoning_effort).toBe('low');
+    openaiCreate.mockReset();
+    openaiCreate.mockResolvedValue(respostaOpenAI('gpt-9-inventado'));
+    await chat({ accountId: ACCOUNT, provider: 'openai', model: 'gpt-9-inventado', tools: UMA_TOOL, messages: [{ role: 'user', content: 'oi' }] });
+    expect(corpo().reasoning_effort).toBeUndefined();
+  });
+
+  it('toolChoice { nome } força a ferramenta: tool_choice function', async () => {
+    openaiCreate.mockResolvedValue(respostaOpenAI('gpt-4.1'));
+    await chat({ accountId: ACCOUNT, provider: 'openai', model: 'gpt-4.1', tools: UMA_TOOL, toolChoice: { nome: 'agendar' }, messages: [{ role: 'user', content: 'oi' }] });
+    expect(corpo().tool_choice).toEqual({ type: 'function', function: { name: 'agendar' } });
+  });
 });
 
 describe('custo (tabela modelos_ia)', () => {
@@ -289,7 +319,9 @@ describe('custo (tabela modelos_ia)', () => {
     expect(c.saida).toBeCloseTo(4.5, 8);
     expect(c.total).toBeCloseTo(5.325, 8);
     expect(custoDe(await capacidadesDe('gpt-9-inventado', 'openai'), { entrada: 10, entradaCache: 0, saida: 10 })).toBeNull();
-    expect(custoDe(await capacidadesDe('gpt-5.4-nano', 'openai'), { entrada: 10, entradaCache: 0, saida: 10 })).toBeNull();
+    // gpt-5.4-nano ganhou preço (0082): 0,20 / 0,02 / 1,25 por 1M.
+    const nano = custoDe(await capacidadesDe('gpt-5.4-nano', 'openai'), { entrada: 1_000_000, entradaCache: 1_000_000, saida: 1_000_000 })!;
+    expect(nano.total).toBeCloseTo(1.47, 8);
   });
 
   it('o prefixo precisa de FRONTEIRA: o mini não é cobrado como o grande; gpt-5.1-mini não é o gpt-5', async () => {

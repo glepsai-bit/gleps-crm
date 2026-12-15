@@ -151,9 +151,9 @@ async function bootstrap() {
   // dia é uma linha em motor_leases (23 h): só uma réplica roda, uma vez por dia.
   // A primeira checagem sai 90 s após o boot, para o deploy já mostrar o alerta.
   {
-    const rodarModelos = async () => {
+    const rodarModelos = async (boot = false) => {
       try {
-        const r = await rodarJobDeModelos();
+        const r = await rodarJobDeModelos(new Date(), { boot });
         if (!('pulado' in r)) {
           logger.info(`🧭 Alerta de modelos: ${r.agentes} agentes, ${r.alertas} em alerta, ${r.novos} novos`);
         }
@@ -161,8 +161,8 @@ async function bootstrap() {
         logger.error('Alerta de modelos cron error:', err);
       }
     };
-    setTimeout(rodarModelos, 90 * 1000);
-    setInterval(rodarModelos, 60 * 60 * 1000);
+    setTimeout(() => void rodarModelos(true), 90 * 1000);
+    setInterval(() => void rodarModelos(), 60 * 60 * 1000);
     logger.info('🧭 Alerta de modelos cron started (diário, checagem horária)');
   }
 

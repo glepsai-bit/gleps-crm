@@ -131,6 +131,12 @@ const AVISO_DE_TETO =
  * mais ferramenta nem rodada com ferramentas: a rodada final vai SEM ferramentas, com folga
  * pra terminar antes do nó.
  */
+
+/** Devolução do refazer quando o lead confirmou a reserva pendente: falta só `agendar` (retorno 15/12). */
+export const DEVOLUCAO_AGENDAR_CONFIRMADO =
+  'Você disse que marcou, mas agendar não foi chamado. O lead já confirmou o horário reservado: chame agendar agora ' +
+  'e responda com o resultado da ferramenta. Não pergunte de novo se pode marcar.';
+
 export const PRAZO_DO_TURNO_MS = 100_000;
 const AVISO_DE_PRAZO =
   'O tempo desta mensagem acabou. Não use mais ferramentas: responda ao lead agora com o que já tem; ' +
@@ -999,7 +1005,7 @@ class AiAgentService {
     const execucoes: ExecucaoDeFerramenta[] = [];
     const efeitos: Record<string, unknown> = {};
 
-    const callModel = async (opts: { semFerramentas?: boolean } = {}) => {
+    const callModel = async (opts: { semFerramentas?: boolean; forcarFerramenta?: string } = {}) => {
       const res = await chat({
         accountId: input.accountId,
         provider: agent.provider as AiProviderName,
@@ -1007,7 +1013,7 @@ class AiAgentService {
         system,
         messages,
         tools: toolsParaOModelo.length > 0 ? toolsParaOModelo : undefined,
-        toolChoice: opts.semFerramentas ? 'none' : undefined,
+        toolChoice: opts.semFerramentas ? 'none' : opts.forcarFerramenta ? { nome: opts.forcarFerramenta } : undefined,
         jsonSchema: schema ? { name: 'resposta_do_agente', schema } : undefined,
         temperature: Number(agent.temperature),
         maxTokens: agent.maxTokens,
@@ -1253,8 +1259,20 @@ class AiAgentService {
     ): Promise<{ res: Awaited<ReturnType<typeof callModel>>; estruturado: Record<string, unknown> | null; fala: string } | null> => {
       const comFerramentas = av.achados.some((a) => REGRAS_COM_FERRAMENTA.includes(a.regra));
       const inteira = comFerramentas || av.semMotivo !== null || !schema;
+      // Retorno 15/12 (gpt-4.1, 8 de 54): o lead confirmou a reserva pendente, o modelo escreveu
+      // "Marcado" sem chamar `agendar`, e o refazer só reescrevia "Posso marcar?" — laço. Com reserva
+      // pendente de turno anterior, intenção de agendar e nada de agenda tentado neste turno, o
+      // refazer roda com `agendar` OBRIGATÓRIO (tool_choice), e a devolução pede a ferramenta.
+      const forcarAgendar =
+        av.achados.some((a) => a.regra === 'marcado_sem_agendar') &&
+        haReservaPendente &&
+        toolsParaOModelo.some((t) => t.name === 'agendar') &&
+        !allToolCalls.some((c) => c.name === 'agendar' || c.name === 'reservar') &&
+        (estruturadoAtual?.intencao === undefined || estruturadoAtual?.intencao === 'agendar');
       const devolucao = devolucaoJunta([
-        ...av.achados.filter((a) => !a.semRefazer).map((a) => a.devolucao),
+        ...av.achados
+          .filter((a) => !a.semRefazer)
+          .map((a) => (forcarAgendar && a.regra === 'marcado_sem_agendar' ? DEVOLUCAO_AGENDAR_CONFIRMADO : a.devolucao)),
         ...(av.semMotivo ? [av.semMotivo.devolucao] : []),
       ]);
       logger.warn('[verificador] resposta quebrou regra; refazendo o turno uma vez', {
@@ -1263,11 +1281,12 @@ class AiAgentService {
         regras: [...av.achados.map((a) => a.regra), ...(av.semMotivo ? ['humano_sem_motivo'] : [])],
         trechos: av.achados.map((a) => a.trecho),
         comFerramentas,
+        forcarAgendar,
       });
       messages.push({ role: 'assistant', content: respostaAnterior });
       messages.push({ role: 'user', content: devolucao });
       try {
-        let nova = await callModel({ semFerramentas: !comFerramentas });
+        let nova = await callModel({ semFerramentas: !comFerramentas, forcarFerramenta: forcarAgendar ? 'agendar' : undefined });
         if (comFerramentas) nova = await laco(nova);
         if (!schema) {
           const t = nova.text.trim();

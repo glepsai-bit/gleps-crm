@@ -47,10 +47,10 @@ VALUES
   ('o4-mini',          'openai', false, 'max_completion_tokens', ARRAY['low','medium','high'], 'chat', false, 1.1, 0.275, 4.4, NULL),
   -- OpenAI: ferramentas com raciocínio só pela API Responses (Chat Completions recusa; 'none' passa)
   ('gpt-5.4-mini',     'openai', false, 'max_completion_tokens', ARRAY['none','low','medium','high','xhigh'], 'responses', true, 0.75, 0.075, 4.5, NULL),
-  ('gpt-5.4-nano',     'openai', false, 'max_completion_tokens', ARRAY['none','low','medium','high','xhigh'], 'responses', true, NULL, NULL, NULL, DATE '2027-04-01'),
-  -- Família GPT-6
-  ('gpt-6-luna',       'openai', false, 'max_completion_tokens', ARRAY['none','minimal','low','medium','high','xhigh','max'], 'chat', true, 0.1, 0.01, 0.5, NULL),
-  ('gpt-6.1-terra',    'openai', false, 'max_completion_tokens', ARRAY['none','minimal','low','medium','high','xhigh','max'], 'chat', true, 1, 0.05, 5, NULL),
+  ('gpt-5.4-nano',     'openai', false, 'max_completion_tokens', ARRAY['none','low','medium','high','xhigh'], 'responses', true, 0.2, 0.02, 1.25, DATE '2027-04-01'),
+  -- Família GPT-6 (ferramentas + raciocínio só pela Responses; no Chat Completions só com 'none')
+  ('gpt-6-luna',       'openai', false, 'max_completion_tokens', ARRAY['none','minimal','low','medium','high','xhigh','max'], 'responses', true, 0.1, 0.01, 0.5, NULL),
+  ('gpt-6.1-terra',    'openai', false, 'max_completion_tokens', ARRAY['none','minimal','low','medium','high','xhigh','max'], 'responses', true, 1, 0.05, 5, NULL),
   -- Anthropic (cache de leitura = 10% da entrada)
   ('claude-opus-5',     'anthropic', false, 'max_tokens', ARRAY[]::TEXT[], 'nao', false, 5, 0.5, 25, NULL),
   ('claude-opus-4-8',   'anthropic', false, 'max_tokens', ARRAY[]::TEXT[], 'nao', false, 5, 0.5, 25, NULL),

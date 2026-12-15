@@ -135,16 +135,25 @@ export async function situacaoDoModelo(
   const descontinua = caps?.descontinuaEm ? new Date(caps.descontinuaEm as unknown as string | Date) : null;
   const data = descontinua && !Number.isNaN(descontinua.getTime()) ? descontinua : null;
 
-  // O provedor deixou de listar o modelo = indisponível, qualquer que seja a data.
-  const v = await validarModelo({ accountId: agente.accountId, provider, model });
-  if (!v.ok && v.codigo === 'MODELO_INEXISTENTE') return { model, situacao: 'indisponivel', data };
+  // A data da tabela decide primeiro e não depende de rede (retorno 15/12: a Sofia em gpt-5-mini,
+  // desligado em 11/12, sem alerta). A consulta ao provedor só complementa.
+  const pelaData: { model: string; situacao: SituacaoDoAlerta; data: Date | null } | null =
+    data && diasAte(data, hoje) <= 0
+      ? { model, situacao: 'indisponivel', data }
+      : data && diasAte(data, hoje) <= DIAS_DE_AVISO
+        ? { model, situacao: 'sai_em_breve', data }
+        : null;
+  if (pelaData?.situacao === 'indisponivel') return pelaData;
 
-  if (data) {
-    const dias = diasAte(data, hoje);
-    if (dias <= 0) return { model, situacao: 'indisponivel', data };
-    if (dias <= DIAS_DE_AVISO) return { model, situacao: 'sai_em_breve', data };
+  // O provedor deixou de listar o modelo = indisponível, qualquer que seja a data.
+  try {
+    const v = await validarModelo({ accountId: agente.accountId, provider, model });
+    if (!v.ok && v.codigo === 'MODELO_INEXISTENTE') return { model, situacao: 'indisponivel', data };
+  } catch (err) {
+    // Sem resposta do provedor, vale o que a data diz — não some com o alerta.
+    if (!pelaData) throw err;
   }
-  return null;
+  return pelaData;
 }
 
 async function avisarAdmins(accountId: string, titulo: string, corpo: string, tag: string): Promise<void> {
@@ -258,16 +267,27 @@ export async function verificarModelos(hoje: Date = new Date()): Promise<Resulta
  * pulam. Só vale o dia se a rodada terminar — falhou, devolve a vez para a
  * próxima checagem horária tentar de novo.
  */
-export async function rodarJobDeModelos(hoje: Date = new Date()): Promise<ResultadoDoJob | { pulado: true }> {
+export async function rodarJobDeModelos(
+  hoje: Date = new Date(),
+  opts: { boot?: boolean } = {}
+): Promise<ResultadoDoJob | { pulado: true }> {
   await prisma.$executeRaw`
     INSERT INTO motor_leases (nome, ate) VALUES (${NOME_DO_LEASE}, now() - interval '1 second')
     ON CONFLICT (nome) DO NOTHING
   `;
-  const pegou = await prisma.$executeRaw`
-    UPDATE motor_leases
-       SET ate = now() + ${VALIDADE_DA_VEZ}::interval, dono = ${String(process.pid)}
-     WHERE nome = ${NOME_DO_LEASE} AND ate < now()
-  `;
+  // No boot (deploy novo, tabela de modelos possivelmente nova) a varredura roda mesmo que a vez
+  // do dia já tenha sido usada — só não repete se outra réplica rodou há menos de 10 min.
+  const pegou = opts.boot
+    ? await prisma.$executeRaw`
+        UPDATE motor_leases
+           SET ate = now() + ${VALIDADE_DA_VEZ}::interval, dono = ${String(process.pid)}
+         WHERE nome = ${NOME_DO_LEASE} AND ate < now() + ${VALIDADE_DA_VEZ}::interval - interval '10 minutes'
+      `
+    : await prisma.$executeRaw`
+        UPDATE motor_leases
+           SET ate = now() + ${VALIDADE_DA_VEZ}::interval, dono = ${String(process.pid)}
+         WHERE nome = ${NOME_DO_LEASE} AND ate < now()
+      `;
   if (pegou === 0) return { pulado: true };
 
   try {

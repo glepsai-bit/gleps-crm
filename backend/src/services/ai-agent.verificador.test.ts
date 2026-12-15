@@ -39,7 +39,7 @@ const agendaMock = vi.hoisted(() => ({
 }));
 vi.mock('./agenda.service', () => ({ agendaService: agendaMock }));
 
-import { aiAgentService } from './ai-agent.service';
+import { aiAgentService, DEVOLUCAO_AGENDAR_CONFIRMADO } from './ai-agent.service';
 import { calendarioSombra } from './agenda/sombra';
 import { schemaDeSaida } from './provisionar/prompt';
 
@@ -98,7 +98,7 @@ const respostaChat = (text: string, toolCalls: unknown[] = []) => ({
   finishReason: toolCalls.length ? 'tool_calls' : 'stop',
 });
 
-type Chamada = { messages: { role: string; content: string }[]; toolChoice?: string; tools?: unknown[] };
+type Chamada = { messages: { role: string; content: string }[]; toolChoice?: string | { nome: string }; tools?: unknown[] };
 const chamada = (n: number) => chatMock.mock.calls[n][0] as Chamada;
 
 const rodar = (over: Record<string, unknown> = {}) =>
@@ -184,6 +184,46 @@ describe('E3.2 — efeito anunciado sem ferramenta com sucesso', () => {
     ]);
     // O custo das três idas entra no turno.
     expect(r.usage.inputTokens).toBe(30);
+  });
+
+  it('retorno 15/12: lead confirma a reserva pendente e o modelo diz "Marcado" sem agendar — o refazer FORÇA agendar', async () => {
+    agendaMock.reservaPendente.mockResolvedValue(pendente());
+    agendaMock.agendar.mockResolvedValue({
+      ok: true,
+      reuniao: { eventoId: 'ev-1', rotulo: 'quinta-feira, 14h', profissional: 'Dra. Marina', servico: 'Botox', etapa: null },
+      avisos: [],
+    });
+    chatMock
+      .mockResolvedValueOnce(respostaChat(saida({ mensagem_de_resposta: 'Marcado: quinta às 14h com a Dra. Marina.' })))
+      .mockResolvedValueOnce(respostaChat('', [{ id: 't1', name: 'agendar', arguments: {} }]))
+      .mockResolvedValueOnce(respostaChat(saida({ mensagem_de_resposta: 'Marcado para quinta às 14h. Você recebe um lembrete.' })));
+
+    const r = await rodar({ userMessage: 'sim, pode confirmar esse horário' });
+
+    expect(chamada(0).toolChoice).toBeUndefined();
+    expect(chamada(1).toolChoice).toEqual({ nome: 'agendar' });
+    // Depois da ferramenta, a ida seguinte volta ao normal (o modelo escreve a resposta).
+    expect(chamada(2).toolChoice).toBeUndefined();
+    expect(chamada(2).messages.some((m) => m.role === 'user' && m.content === DEVOLUCAO_AGENDAR_CONFIRMADO)).toBe(true);
+    expect(agendaMock.agendar).toHaveBeenCalledTimes(1);
+    expect(r.efeitos.agendou).toMatchObject({ eventoId: 'ev-1' });
+    expect(r.verificador).toEqual([{ regra: 'marcado_sem_agendar', trecho: 'Marcado: quinta às 14h com a Dra. Marina.', acao: 'refez' }]);
+  });
+
+  it('sem reserva pendente, ou intenção que não é agendar, o refazer NÃO força ferramenta', async () => {
+    chatMock
+      .mockResolvedValueOnce(respostaChat(saida({ mensagem_de_resposta: 'Sua consulta está marcada para quinta.' })))
+      .mockResolvedValueOnce(respostaChat(saida({ mensagem_de_resposta: 'Qual horário fica melhor?' })));
+    await rodar();
+    expect(chamada(1).toolChoice).toBeUndefined();
+
+    chatMock.mockReset();
+    agendaMock.reservaPendente.mockResolvedValue(pendente());
+    chatMock
+      .mockResolvedValueOnce(respostaChat(saida({ intencao: 'duvida', mensagem_de_resposta: 'Sua consulta está marcada para quinta.' })))
+      .mockResolvedValueOnce(respostaChat(saida({ intencao: 'duvida', mensagem_de_resposta: 'Segue reservada a quinta. Posso marcar?' })));
+    await rodar({ userMessage: 'quanto tempo dura?' });
+    expect(chamada(1).toolChoice).toBeUndefined();
   });
 
   it('2ª falha: a mensagem não sai; humano com motivo interno verificador e a mensagem fixa do spec — e SÓ uma regeneração', async () => {
