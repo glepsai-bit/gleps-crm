@@ -26,6 +26,7 @@ import { logger } from '../utils/logger';
 import { AppError, ErrorCodes, NotFoundError, ValidationError } from '../utils/errors';
 import { aiAgentService } from './ai-agent.service';
 import type { ChatMessage } from './ai/chat';
+import type { ChecagemDeSaida } from './ai/checagem-de-saida';
 import type { AiProviderName } from './ai/client-factory';
 import { hasProvider } from './ai/client-factory';
 import { knowledgeService } from './knowledge.service';
@@ -83,8 +84,14 @@ export interface RespostaDoProvisionamento {
 }
 
 export interface ConversaSimulada {
+  /** Título do teste: identifica a conversa no relatório. NÃO chega ao agente. */
   nome: string;
   mensagens: string[];
+  /**
+   * O lead da simulação, como o agente o vê no bloco "QUEM É ESTA PESSOA".
+   * Sem `nome`, o contato não tem nome — e o bloco nem entra no prompt.
+   */
+  contato?: { nome?: string | null } | null;
 }
 
 /** Uma ferramenta chamada num turno: o que o modelo pediu e o que recebeu. */
@@ -104,6 +111,12 @@ export interface TurnoSimulado {
   efeitos: Record<string, unknown>;
   custoUsd: number;
   tokens: number;
+  /**
+   * Checagem de saída (spec: `regras.nuncaDizer`): `null` quando a resposta não
+   * foi devolvida ao modelo. Preenchido, `resposta` já é o texto reescrito e
+   * `respostaOriginal` guarda o que o modelo tinha escrito antes.
+   */
+  checagemDeSaida: ChecagemDeSaida | null;
   erro?: string;
 }
 
@@ -602,7 +615,11 @@ class ProvisionarService {
               shadow: true,
               chaveDeSombra,
               contactId: null,
-              contato: { nome: conversa.nome, conversasAnteriores: 0 },
+              // O nome do lead é o que o TESTE declara em `contato.nome` — nunca
+              // o título da conversa. "Real: desiste com o valor" chegava como
+              // nome ("Entendo, Real.") e ainda contava ao modelo o que o teste
+              // esperava. Sem `contato.nome`, o contato não tem nome.
+              contato: { nome: conversa.contato?.nome?.trim() || null, conversasAnteriores: 0 },
               memory: {},
               session: {},
             }),
@@ -630,6 +647,7 @@ class ProvisionarService {
             efeitos: r.efeitos,
             custoUsd: Number(r.usage.usdEstimate.toFixed(6)),
             tokens: r.usage.inputTokens + r.usage.outputTokens,
+            checagemDeSaida: r.checagemDeSaida ?? null,
           });
           if (r.efeitos.agendou) agendou = true;
 
@@ -644,7 +662,7 @@ class ProvisionarService {
           }
         } catch (err) {
           erro = err instanceof Error ? err.message : String(err);
-          turnos.push({ lead, resposta: null, rota: null, resumo: null, toolCalls: [], efeitos: {}, custoUsd: 0, tokens: 0, erro });
+          turnos.push({ lead, resposta: null, rota: null, resumo: null, toolCalls: [], efeitos: {}, custoUsd: 0, tokens: 0, checagemDeSaida: null, erro });
           break;
         }
       }

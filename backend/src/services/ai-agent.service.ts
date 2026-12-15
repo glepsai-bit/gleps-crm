@@ -46,6 +46,12 @@ import {
 } from './ai/knowledge-index';
 import { validateAgainstSchema, extractJson } from './ai/json-schema-lite';
 import {
+  lerRegrasDeSaida,
+  conferirSaida,
+  type ChecagemDeSaida,
+  type FalhaDeSaida,
+} from './ai/checagem-de-saida';
+import {
   lerHttpTools,
   definicaoDaHttpTool,
   executarHttpTool,
@@ -263,6 +269,12 @@ export interface RunAgentResult {
   provider: AiProviderName;
   /** 1 = acertou de primeira; 2 = precisou da rodada de autocorreção. */
   attempts: number;
+  /**
+   * CHECAGEM DE SAÍDA (spec: `regras.nuncaDizer`). `null` na imensa maioria dos
+   * turnos: a resposta não quebrou regra nenhuma (ou o agente não tem regra).
+   * Preenchido quando a resposta foi devolvida ao modelo para reescrever.
+   */
+  checagemDeSaida: ChecagemDeSaida | null;
 }
 
 class AiAgentService {
@@ -907,11 +919,74 @@ class AiAgentService {
       res = await callModel({ semFerramentas: prazoEstourou() });
     }
 
+    // CHECAGEM DE SAÍDA (spec: `regras.nuncaDizer`). O que o agente escreveu é
+    // conferido antes de sair: resposta que traz um termo vetado pelo cliente
+    // volta ao modelo UMA vez, com a frase que diz o que tirar. Só de quem fala
+    // com o lead (depth 0) — o especialista responde ao coordenador, e é a
+    // resposta do coordenador que é conferida.
+    const regrasDeSaida = depth === 0 ? lerRegrasDeSaida(agent.spec) : { nuncaDizer: [] };
+
+    // A devolução é uma rodada SEM ferramentas: é reescrita de texto, e o que as
+    // ferramentas já fizeram neste turno (reserva, marcação) não se repete nem
+    // se desfaz. `null` = não houve reescrita (prazo do turno ou erro do
+    // provedor) e quem chamou fica com a resposta que já tinha.
+    const pedirReescrita = async (respostaAnterior: string, falha: FalhaDeSaida): Promise<string | null> => {
+      // Depois do prazo, a única ida ao modelo permitida já foi feita (a final,
+      // sem ferramentas): mais uma estouraria o tempo do nó do fluxo.
+      if (prazoEstourou()) {
+        logger.warn('[ai-agent] resposta com termo vetado, mas o prazo do turno acabou; sem devolução', {
+          agentId: agent.id,
+          regra: falha.regra,
+          termos: falha.termos,
+        });
+        return null;
+      }
+      logger.warn('[ai-agent] resposta com termo vetado; devolvendo ao modelo uma vez', {
+        agentId: agent.id,
+        regra: falha.regra,
+        termos: falha.termos,
+      });
+      messages.push({ role: 'assistant', content: respostaAnterior });
+      messages.push({ role: 'user', content: falha.devolucao });
+      try {
+        return (await callModel({ semFerramentas: true })).text;
+      } catch (err) {
+        logger.warn('[ai-agent] a reescrita pedida pela checagem de saída falhou', {
+          agentId: agent.id,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return null;
+      }
+    };
+    const registrarChecagem = (falha: FalhaDeSaida, resolveu: boolean, respostaOriginal: string): ChecagemDeSaida => {
+      if (!resolveu) {
+        logger.warn('[ai-agent] a checagem de saída não resolveu; a resposta sai com termo vetado', {
+          agentId: agent.id,
+          regra: falha.regra,
+          termos: falha.termos,
+        });
+      }
+      return { regra: falha.regra, termos: falha.termos, resolveu, respostaOriginal };
+    };
+
     // Sem schema: o texto é a resposta.
     if (!schema) {
-      anotarFalaEmSombra(res.text);
+      let texto = res.text;
+      let checagemDeSaida: ChecagemDeSaida | null = null;
+      const falha = conferirSaida(texto, regrasDeSaida);
+      if (falha) {
+        const reescrito = await pedirReescrita(texto, falha);
+        const aproveitavel = typeof reescrito === 'string' && reescrito.trim() !== '';
+        checagemDeSaida = registrarChecagem(
+          falha,
+          aproveitavel && conferirSaida(reescrito, regrasDeSaida) === null,
+          texto
+        );
+        if (aproveitavel) texto = reescrito;
+      }
+      anotarFalaEmSombra(texto);
       return {
-        text: res.text,
+        text: texto,
         efeitos,
         structured: null,
         toolCalls: allToolCalls,
@@ -921,6 +996,7 @@ class AiAgentService {
         model: res.model,
         provider: res.provider,
         attempts: 1,
+        checagemDeSaida,
       };
     }
 
@@ -959,13 +1035,44 @@ class AiAgentService {
 
     // O que vai ao lead é `mensagem_de_resposta` (a mesma leitura do bloco
     // "Atender com IA"); sem esse campo, o texto inteiro.
-    const falaAoLead = (parsed as Record<string, unknown> | null)?.mensagem_de_resposta;
-    anotarFalaEmSombra(typeof falaAoLead === 'string' && falaAoLead.trim() ? falaAoLead : res.text);
+    let estruturado = parsed as Record<string, unknown>;
+    let textoFinal = res.text;
+    let checagemDeSaida: ChecagemDeSaida | null = null;
+
+    // Com schema, a checagem lê SÓ `mensagem_de_resposta` — é o que o lead
+    // recebe; `resumo` é da equipe. E a reescrita troca SÓ esse campo: rota,
+    // etapa, resumo e o resto da decisão ficam os da primeira resposta. O
+    // modelo foi chamado para trocar uma palavra, não para decidir de novo.
+    const falaOriginal = typeof estruturado?.mensagem_de_resposta === 'string' ? estruturado.mensagem_de_resposta : null;
+    const falha = falaOriginal ? conferirSaida(falaOriginal, regrasDeSaida) : null;
+    if (falha && falaOriginal) {
+      const reescrito = await pedirReescrita(res.text, falha);
+      const novaFala = reescrito
+        ? (extractJson(reescrito) as Record<string, unknown> | null)?.mensagem_de_resposta
+        : null;
+      let aplicada = false;
+      if (typeof novaFala === 'string' && novaFala.trim() !== '') {
+        const candidato = { ...estruturado, mensagem_de_resposta: novaFala };
+        if (validateAgainstSchema(candidato, schema).valid) {
+          estruturado = candidato;
+          textoFinal = JSON.stringify(candidato);
+          aplicada = true;
+        }
+      }
+      checagemDeSaida = registrarChecagem(
+        falha,
+        aplicada && typeof novaFala === 'string' && conferirSaida(novaFala, regrasDeSaida) === null,
+        falaOriginal
+      );
+    }
+
+    const falaAoLead = estruturado?.mensagem_de_resposta;
+    anotarFalaEmSombra(typeof falaAoLead === 'string' && falaAoLead.trim() ? falaAoLead : textoFinal);
 
     return {
-      text: res.text,
+      text: textoFinal,
       efeitos,
-      structured: parsed as Record<string, unknown>,
+      structured: estruturado,
       toolCalls: allToolCalls,
       execucoesDeFerramentas: execucoes,
       hits,
@@ -973,6 +1080,7 @@ class AiAgentService {
       model: res.model,
       provider: res.provider,
       attempts,
+      checagemDeSaida,
     };
   }
 

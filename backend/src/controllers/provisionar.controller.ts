@@ -64,11 +64,26 @@ const simularSchema = z.object({
   conversas: z
     .array(
       z.object({
+        // Título do teste: só identifica a conversa no relatório. NÃO vai ao agente.
         nome: z.string().trim().min(1, 'nome da conversa é obrigatório').max(80, 'nome da conversa passa de 80 caracteres'),
         mensagens: z
           .array(z.string().trim().min(1, 'mensagem vazia').max(2000, 'mensagem passa de 2000 caracteres'))
           .min(1, 'cada conversa precisa de ao menos uma mensagem')
           .max(MAX_TURNOS_SIMULADOS, `no máximo ${MAX_TURNOS_SIMULADOS} mensagens por conversa`),
+        // O lead como o agente o vê (02/12). Opcional: sem `contato.nome`, o
+        // contato não tem nome. Chave desconhecida é erro — um `name` engolido
+        // em silêncio simularia um lead sem nome sem ninguém perceber.
+        contato: z
+          .object({
+            nome: z
+              .string({ invalid_type_error: 'contato.nome precisa ser texto' })
+              .trim()
+              .min(1, 'contato.nome vazio: omita o campo para simular um contato sem nome')
+              .max(80, 'contato.nome passa de 80 caracteres')
+              .nullish(),
+          })
+          .strict('contato só aceita o campo nome')
+          .nullish(),
       })
     )
     .min(1, 'informe ao menos uma conversa')

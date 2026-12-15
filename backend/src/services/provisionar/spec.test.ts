@@ -322,3 +322,38 @@ describe('spec v1 — erros clássicos, cada um com mensagem em português e cam
     expect(e.map((x) => x.mensagem)).not.toContain('Required');
   });
 });
+
+/*
+  02/12 — pedido do kit, item K: `regras.nuncaDizer`, os termos que o cliente
+  vetou. Opcional e vazio por padrão (nada muda para quem não usa); liga a
+  checagem de saída do agente (ai/checagem-de-saida.ts).
+*/
+describe('regras.nuncaDizer — termos vetados pelo cliente', () => {
+  const com = (nuncaDizer: unknown) => ({ ...SPEC_CLINICA, regras: { ...SPEC_CLINICA.regras, nuncaDizer } });
+
+  it('é opcional, nasce vazio e apara os termos', () => {
+    expect(validarSpec(SPEC_CLINICA).regras.nuncaDizer).toEqual([]);
+    expect(validarSpec(SPEC_MINIMO).regras.nuncaDizer).toEqual([]);
+    expect(validarSpec(com(['  sem compromisso ', 'gratuita'])).regras.nuncaDizer).toEqual(['sem compromisso', 'gratuita']);
+  });
+
+  it('limites em português, com o caminho', () => {
+    expect(erros(com(Array.from({ length: 31 }, (_, i) => `termo ${i}`)))).toContainEqual({
+      caminho: 'regras.nuncaDizer',
+      mensagem: 'nuncaDizer: no máximo 30 termos',
+    });
+    expect(erros(com(['x']))).toContainEqual({
+      caminho: 'regras.nuncaDizer.0',
+      mensagem: 'termo de nuncaDizer precisa ter ao menos 2 caracteres',
+    });
+    expect(erros(com(['y'.repeat(81)]))).toContainEqual({
+      caminho: 'regras.nuncaDizer.0',
+      mensagem: 'termo de nuncaDizer passa de 80 caracteres',
+    });
+    expect(erros(com([12]))).toContainEqual({ caminho: 'regras.nuncaDizer.0', mensagem: 'termo de nuncaDizer precisa ser texto' });
+    expect(erros(com('gratuita'))).toContainEqual({
+      caminho: 'regras.nuncaDizer',
+      mensagem: 'regras.nuncaDizer precisa ser uma lista de termos',
+    });
+  });
+});

@@ -11,6 +11,14 @@
 
 ## Changelog
 
+**15/12/2026 — nome do contato na simulação e termos vetados.** Spec continua **v1.1 e aditivo**.
+- **Spec**: `regras.nuncaDizer` (lista de termos, ≤ 30, 2–80 caracteres cada; padrão `[]`) — palavras
+  e expressões que o cliente vetou ("sem compromisso", "gratuita"). Não entra no prompt: liga a
+  **checagem de saída** (seção 4.2). Lista vazia (o padrão) = nada muda.
+- **`/simular`**: o título da conversa (`nome`) **não vai mais ao agente** como nome do lead. O nome
+  do lead é o campo novo, opcional, `conversas[].contato.nome`; sem ele, o contato não tem nome (o
+  bloco "QUEM É ESTA PESSOA" nem entra). Cada turno traz `checagemDeSaida` (seção 6.6).
+
 **02/12/2026 — travas e estado da agenda.** Spec continua **v1.1 e aditivo**: um campo novo,
 opcional e desligado por padrão. Detalhe e textos exatos na **seção 4.1**.
 - **Spec**: `agenda.exigirReserva` (boolean, padrão `false`) — a trava para marcar. Ligada:
@@ -229,7 +237,8 @@ o comportamento é o da v1.
   },
   "regras": {
     "nuncaResponder": ["≤ 30"], "sempreTransferir": ["≤ 30"], "limites": ["≤ 30, ≤ 300 cada"],
-    "linksUteis": [{ "rotulo": "Instagram", "url": "https://…" }]                 // ≤ 20; url completa
+    "linksUteis": [{ "rotulo": "Instagram", "url": "https://…" }],                // ≤ 20; url completa
+    "nuncaDizer": ["sem compromisso", "gratuita"]                               // 15/12: ≤ 30 termos, 2–80 cada; não vai ao prompt — liga a checagem de saída (4.2)
   },
   "funil": { "etapaAoAtender": "Em atendimento", "etapaAoAgendar": "Agendado", "etapaAoTransferir": "Com humano" },  // padrões
   "transferencia": { "mensagemAoCliente": "Vou chamar alguém da equipe para te ajudar, um instante." },         // ≤ 500 — só sai se o agente não escrever a orientação
@@ -415,6 +424,33 @@ Limites conhecidos (02/12/2026):
 - **Sem a trava, `remarcar` com horário de outro serviço converte a consulta** — o
   comportamento de antes; o título do evento continua com o nome do serviço antigo.
 
+### 4.2 Checagem de saída — `regras.nuncaDizer` (15/12/2026)
+
+Vale só para o agente cujo spec tem `regras.nuncaDizer` com algum termo. Antes de a resposta sair
+(atendimento real, "Testar" e `/simular`), o texto que vai ao lead — `mensagem_de_resposta`; sem
+schema, o texto inteiro — é conferido. Se traz um termo da lista **sem "não" nos 24 caracteres
+antes**, a resposta volta ao modelo **uma vez**, numa rodada sem ferramentas, com:
+
+    Sua resposta usa '<termo>', que este cliente não permite. Reescreva sem ele.
+
+Dois ou mais termos na mesma resposta vão juntos: `Sua resposta usa 'a' e 'b', que este cliente não
+permite. Reescreva sem eles.`
+
+- **O que conta como termo dito** é a regra do `scripts/corrigir.py --vetado` do kit: sem diferença de
+  maiúscula nem de acento; casa no começo de palavra e pega o que continua dele ("gratuita" pega
+  "gratuitamente"; "cura" não pega "procura"); "não é gratuita" não conta. Entre as palavras do termo
+  vale qualquer espaço (quebra de linha, espaço duplo).
+- **Só a fala é trocada**: rota, resumo e o resto da saída ficam os da primeira resposta. O que as
+  ferramentas já fizeram no turno (reserva, marcação) não se repete nem se desfaz.
+- **Uma devolução só.** Se a reescrita ainda traz termo vetado, ela sai assim (log `a checagem de saída
+  não resolveu`). Sem reescrita aproveitável — erro do provedor, texto vazio, JSON fora do formato ou
+  prazo do turno (100 s) acabado — sai a primeira resposta.
+- **Não entra no prompt.** Se o cliente quer que o agente saiba da regra, ela vai também em
+  `regras.limites` (texto livre).
+- O especialista consultado por outro agente não é conferido: é a resposta do coordenador que vai ao
+  lead, e é ela que passa pela checagem.
+- Custo: a reescrita é mais uma ida ao modelo, somada ao custo e aos tokens do turno.
+
 ## 5. O fluxo "Atendimento — <agente>"
 
 ```
@@ -550,7 +586,10 @@ Versão inexistente → 404.
 (409 `IA_SEM_CHAVE`) e rebaixa qualquer outro fluxo `active` da conta para `draft`.
 
 ### 6.6 `POST /admin/provisionar/agente/:agentId/simular` — sombra, nada grava
-Body `{ "conversas": [ { "nome": "Pede humano", "mensagens": ["oi", "quero falar com uma pessoa"] } ], "maxTurnos": 12 }`
+Body `{ "conversas": [ { "nome": "Pede humano", "mensagens": ["oi", "quero falar com uma pessoa"], "contato": { "nome": "Marina" } } ], "maxTurnos": 12 }`
+— `nome` é o **título do teste**: só identifica a conversa no relatório e **não vai ao agente** (15/12; antes
+ia como nome do lead). `contato.nome` (opcional, ≤ 80) é o nome do lead que o agente vê no bloco
+"QUEM É ESTA PESSOA"; sem ele, o contato não tem nome. `contato` só aceita `nome` (outra chave → 400).
 — ≤ 30 conversas, ≤ 12 mensagens cada (≤ 2000 chars), timeout 60 s por turno, conversas
 **sequenciais** (v1.1). Cada mensagem do lead vira um `aiAgentService.run({ shadow: true })` com o
 histórico **da própria conversa simulada** (em memória). Nenhuma Conversation, Message,
@@ -562,7 +601,9 @@ para ter um (seção 4.1). Depois de marcar, `minha_reuniao`, `remarcar` e `canc
 consulta do calendário em memória, e o bloco AGORA traz "CONSULTA MARCADA" como em produção.
 Cada conversa simulada começa vazia: não dá para iniciar uma já com consulta marcada. Depois de uma rota `humano` a conversa para (em produção quem responde é a pessoa).
 Erro num turno encerra só aquela conversa. Cada turno traz `toolCalls: [{ nome, argumentos,
-resultadoResumo }]` (v1.1 — antes era só o nome) e `efeitos` (`agendou` continua reportado).
+resultadoResumo }]` (v1.1 — antes era só o nome) e `efeitos` (`agendou` continua reportado). Desde 15/12, também `checagemDeSaida`: `null` quando nada foi
+devolvido ao modelo; senão `{ "regra": "termo_vetado", "termos": ["sem compromisso"], "resolveu": true,
+"respostaOriginal": "…" }`, e `resposta` já é a reescrita (seção 4.2).
 ```sh
 curl -s "$API/admin/provisionar/conversas-teste/clinica" -H "Authorization: Bearer $TOKEN" \
  | jq '{conversas: [.data[] | {nome, mensagens}]}' > bateria.json

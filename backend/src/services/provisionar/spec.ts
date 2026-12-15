@@ -21,6 +21,7 @@
  */
 
 import { z } from 'zod';
+import { MAX_TERMOS_VETADOS, MAX_TAMANHO_DO_TERMO, MIN_TAMANHO_DO_TERMO } from '../ai/checagem-de-saida';
 
 export const SEGMENTOS = ['clinica', 'estetica', 'academia', 'servicos', 'outro'] as const;
 export type Segmento = (typeof SEGMENTOS)[number];
@@ -141,6 +142,28 @@ const linkSchema = z.object({
 
 const listaDeTextos = (max: number, maxCada: number, nome: string) =>
   z.array(texto(maxCada, nome)).max(max, `${nome}: no máximo ${max} itens`).optional().default([]);
+
+/**
+ * 02/12 — `regras.nuncaDizer`: palavras e expressões que o cliente vetou.
+ * Curto de propósito (é um termo, não uma regra): a regra por extenso continua
+ * em `regras.limites`.
+ */
+const listaDeTermosVetados = () =>
+  z
+    .array(
+      z
+        .string({
+          required_error: 'termo de nuncaDizer é obrigatório',
+          invalid_type_error: 'termo de nuncaDizer precisa ser texto',
+        })
+        .trim()
+        .min(MIN_TAMANHO_DO_TERMO, `termo de nuncaDizer precisa ter ao menos ${MIN_TAMANHO_DO_TERMO} caracteres`)
+        .max(MAX_TAMANHO_DO_TERMO, `termo de nuncaDizer passa de ${MAX_TAMANHO_DO_TERMO} caracteres`),
+      { invalid_type_error: 'regras.nuncaDizer precisa ser uma lista de termos' }
+    )
+    .max(MAX_TERMOS_VETADOS, `nuncaDizer: no máximo ${MAX_TERMOS_VETADOS} termos`)
+    .optional()
+    .default([]);
 
 /** v1.1 — o bloco de vendas (só com `agente.papel: "sdr"`). */
 const vendasSchema = z.object({
@@ -341,9 +364,14 @@ export const specSchema = z
         sempreTransferir: listaDeTextos(30, 200, 'item de sempreTransferir'),
         limites: listaDeTextos(30, 300, 'limite'),
         linksUteis: z.array(linkSchema).max(20, 'linksUteis: no máximo 20').optional().default([]),
+        // 02/12 — termos que o cliente vetou ("gratuita", "sem compromisso").
+        // NÃO vira texto de prompt: liga a checagem de saída — a resposta que
+        // traz um termo da lista (sem "não" logo antes) volta ao modelo uma
+        // vez para reescrever. Ver `ai/checagem-de-saida.ts`.
+        nuncaDizer: listaDeTermosVetados(),
       })
       .optional()
-      .default({ nuncaResponder: [], sempreTransferir: [], limites: [], linksUteis: [] }),
+      .default({ nuncaResponder: [], sempreTransferir: [], limites: [], linksUteis: [], nuncaDizer: [] }),
     funil: z
       .object({
         etapaAoAtender: texto(100, 'funil.etapaAoAtender').default('Em atendimento'),

@@ -690,7 +690,10 @@ describe('POST /agente/:id/simular (sombra, nada grava)', () => {
       ['assistant', 'entendi: oi'],
       ['user', 'quero falar com humano'],
     ]);
-    expect(chamadaDoSegundoTurno?.system).toContain('nome: Pede humano');
+    // O título do teste não vai mais ao agente como nome do lead (02/12): sem
+    // `contato.nome`, o contato não tem nome e o bloco do contato nem entra.
+    expect(chamadaDoSegundoTurno?.system).not.toContain('Pede humano');
+    expect(chamadaDoSegundoTurno?.system).not.toContain('QUEM É ESTA PESSOA');
 
     // NADA foi gravado.
     expect(await prismaTest.conversation.count()).toBe(0);
@@ -732,8 +735,9 @@ describe('POST /agente/:id/simular (sombra, nada grava)', () => {
       .set(authHeader(token))
       .send({
         conversas: [
-          { nome: 'Conversa A', mensagens: ['quero marcar', 'sim, confirmo'] },
-          { nome: 'Conversa B', mensagens: ['quero marcar', 'sim, confirmo'] },
+          // O título não vai ao agente (02/12): quem distingue as duas no prompt é o `contato.nome`.
+          { nome: 'Conversa A', mensagens: ['quero marcar', 'sim, confirmo'], contato: { nome: 'Ana' } },
+          { nome: 'Conversa B', mensagens: ['quero marcar', 'sim, confirmo'], contato: { nome: 'Bruno' } },
         ],
       });
     expect(res.status, JSON.stringify(res.body)).toBe(200);
@@ -760,15 +764,16 @@ describe('POST /agente/:id/simular (sombra, nada grava)', () => {
     // turno é identificado pela mensagem do lead em qualquer posição, não pela última.)
     const chamadas = chatMock.mock.calls.map((c) => c[0] as { system: string; messages: { role: string; content: string }[] });
     const confirmoDaA = chamadas.find(
-      (c) => c.system.includes('nome: Conversa A') && c.messages.some((m) => m.role === 'user' && m.content === 'sim, confirmo')
+      (c) => c.system.includes('- nome: Ana') && c.messages.some((m) => m.role === 'user' && m.content === 'sim, confirmo')
     );
     expect(confirmoDaA?.system).toContain('RESERVA PENDENTE nesta conversa');
     expect(confirmoDaA?.system).toContain('chame agendar (sem id)');
 
     // Sequencial: toda chamada da A vem antes de qualquer chamada da B.
-    const ultimaDaA = chamadas.map((c, i) => (c.system.includes('nome: Conversa A') ? i : -1)).filter((i) => i >= 0).pop()!;
-    const primeiraDaB = chamadas.findIndex((c) => c.system.includes('nome: Conversa B'));
-    expect(ultimaDaA).toBeLessThan(primeiraDaB);
+    const ultimaDaA = chamadas.map((c, i) => (c.system.includes('- nome: Ana') ? i : -1)).filter((i) => i >= 0).pop()!;
+    const primeiraDaB = chamadas.findIndex((c) => c.system.includes('- nome: Bruno'));
+    expect(ultimaDaA).toBeGreaterThanOrEqual(0);
+    expect(primeiraDaB).toBeGreaterThan(ultimaDaA);
 
     // Nada no banco: nem held, nem scheduled.
     expect(await prismaTest.calendarEvent.count()).toBe(0);
@@ -936,6 +941,144 @@ describe('POST /agente/:id/simular (sombra, nada grava)', () => {
       .send({ conversas: Array.from({ length: 31 }, (_, i) => ({ nome: `c${i}`, mensagens: ['oi'] })) });
     expect(demais.status).toBe(400);
     expect(demais.body.error.message).toContain('no máximo 30 conversas por lote');
+  });
+
+  /*
+    02/12 — pedido do kit, item F4. A simulação montava `contato: { nome:
+    conversa.nome }`: o agente recebia "Real: desiste com o valor" como nome do
+    lead ("Entendo, Real.") e o rótulo ainda contava ao modelo o que o teste
+    esperava. O nome do lead agora é o `contato.nome` da conversa; sem ele, o
+    contato não tem nome.
+  */
+  it('[F4] o título do teste não vai ao agente: sem contato.nome o lead não tem nome; com ele, é esse o nome', async () => {
+    const { token } = await superAdmin();
+    const { account } = await contaCliente();
+    const criado = await request(app).post(`${ROTA}/agente`).set(authHeader(token)).send({ accountId: account.id, spec: SPEC_MINIMO });
+    const agentId = criado.body.data.agentId as string;
+
+    const titulos = ['Real: desiste com o valor', 'Preço: acha a avaliação cara', 'Contato vazio', 'Nome nulo'];
+    const res = await request(app)
+      .post(`${ROTA}/agente/${agentId}/simular`)
+      .set(authHeader(token))
+      .send({
+        conversas: [
+          { nome: titulos[0], mensagens: ['nossa, R$ 150? vou pensar'] },
+          { nome: titulos[1], mensagens: ['achei caro'], contato: { nome: '  Marina Souza ' } },
+          { nome: titulos[2], mensagens: ['oi'], contato: {} },
+          { nome: titulos[3], mensagens: ['olá'], contato: { nome: null } },
+        ],
+      });
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    // O relatório continua identificando cada conversa pelo título.
+    expect((res.body.data.conversas as { nome: string }[]).map((c) => c.nome)).toEqual(titulos);
+
+    const chamadas = chatMock.mock.calls.map((c) => c[0] as { system: string; messages: { role: string; content: string }[] });
+    const promptDe = (lead: string): string => {
+      const chamada = chamadas.find((c) => c.messages.at(-1)?.content === lead);
+      if (!chamada) throw new Error(`nenhuma chamada ao modelo com o lead "${lead}"`);
+      return chamada.system;
+    };
+
+    // Sem `contato`: nem o título, nem o bloco do contato.
+    const semContato = promptDe('nossa, R$ 150? vou pensar');
+    expect(semContato).not.toContain(titulos[0]);
+    expect(semContato).not.toContain('QUEM É ESTA PESSOA');
+
+    // Com `contato.nome`: é esse o nome (aparado), e o título continua de fora.
+    const comNome = promptDe('achei caro');
+    expect(comNome).toContain('QUEM É ESTA PESSOA\nNão pergunte o que já está aqui.\n\n- nome: Marina Souza');
+    expect(comNome).not.toContain(titulos[1]);
+
+    // `contato: {}` e `contato: { nome: null }` são o mesmo que não mandar.
+    expect(promptDe('oi')).not.toContain('QUEM É ESTA PESSOA');
+    expect(promptDe('olá')).not.toContain('QUEM É ESTA PESSOA');
+    // Em nenhuma chamada um título vazou para o modelo.
+    for (const c of chamadas) for (const t of titulos) expect(c.system).not.toContain(t);
+  });
+
+  it('[F4] contato inválido na simulação → 400 em português, com o caminho', async () => {
+    const { token } = await superAdmin();
+    const { account } = await contaCliente();
+    const criado = await request(app).post(`${ROTA}/agente`).set(authHeader(token)).send({ accountId: account.id, spec: SPEC_MINIMO });
+    const agentId = criado.body.data.agentId as string;
+    const simularCom = (contato: unknown) =>
+      request(app)
+        .post(`${ROTA}/agente/${agentId}/simular`)
+        .set(authHeader(token))
+        .send({ conversas: [{ nome: 'x', mensagens: ['oi'], contato }] });
+
+    const casos: [unknown, string][] = [
+      [{ nome: '   ' }, 'conversas.0.contato.nome — contato.nome vazio: omita o campo para simular um contato sem nome'],
+      [{ nome: 'x'.repeat(81) }, 'conversas.0.contato.nome — contato.nome passa de 80 caracteres'],
+      [{ nome: 12 }, 'conversas.0.contato.nome — contato.nome precisa ser texto'],
+      // Chave desconhecida é erro: um `name` engolido simularia um lead sem nome em silêncio.
+      [{ name: 'Marina' }, 'conversas.0.contato — contato só aceita o campo nome'],
+    ];
+    for (const [contato, mensagem] of casos) {
+      const res = await simularCom(contato);
+      expect(res.status, JSON.stringify(contato)).toBe(400);
+      expect(res.body.error.message).toBe(`Dados inválidos: ${mensagem}`);
+    }
+    // Nenhum turno rodou com corpo inválido.
+    expect(chatMock).not.toHaveBeenCalled();
+  });
+
+  /*
+    02/12 — pedido do kit, item K. `regras.nuncaDizer` liga a checagem de saída:
+    resposta com termo vetado (sem "não" logo antes) volta ao modelo uma vez com
+    "Sua resposta usa '<termo>', que este cliente não permite. Reescreva sem ele."
+    O lead recebe a reescrita; o relatório mostra o que foi devolvido.
+  */
+  it('[K] regras.nuncaDizer: o spec grava os termos, a resposta com termo vetado volta UMA vez e o lead recebe a reescrita', async () => {
+    const { token } = await superAdmin();
+    const { account } = await contaCliente();
+    const spec = { ...SPEC_MINIMO, regras: { nuncaDizer: ['sem compromisso', 'gratuita'] } };
+    const criado = await request(app).post(`${ROTA}/agente`).set(authHeader(token)).send({ accountId: account.id, spec });
+    expect(criado.status, JSON.stringify(criado.body)).toBe(201);
+    const agentId = criado.body.data.agentId as string;
+
+    // O que está gravado é o que vale em tempo de execução — e o GET devolve.
+    const lido = await request(app).get(`${ROTA}/agente/${agentId}`).set(authHeader(token));
+    expect(lido.body.data.spec.regras.nuncaDizer).toEqual(['sem compromisso', 'gratuita']);
+
+    const DEVOLUCAO = "Sua resposta usa 'sem compromisso', que este cliente não permite. Reescreva sem ele.";
+    const ORIGINAL = 'Entendo. A avaliação é uma consulta completa, sem compromisso de seguir com tratamento.';
+    const REESCRITA = 'Entendo. A avaliação é uma consulta completa, e você decide depois se quer seguir.';
+    chatMock.mockImplementation(async (req: { messages: { role: string; content: string }[] }) => {
+      const ultima = req.messages.at(-1)?.content ?? '';
+      if (ultima === DEVOLUCAO) {
+        // A reescrita tenta mudar a rota: não pode — só a fala é trocada.
+        return respostaChat(JSON.stringify({ mensagem_de_resposta: REESCRITA, rota: 'humano', resumo: 'mudou' }));
+      }
+      if (ultima.startsWith('nossa')) {
+        return respostaChat(JSON.stringify({ mensagem_de_resposta: ORIGINAL, rota: 'respondeu', resumo: 'objeção de valor' }));
+      }
+      return respostaChat(JSON.stringify({ mensagem_de_resposta: 'Não é gratuita: a avaliação custa R$ 150.', rota: 'respondeu', resumo: 'perguntou se é grátis' }));
+    });
+
+    const res = await request(app)
+      .post(`${ROTA}/agente/${agentId}/simular`)
+      .set(authHeader(token))
+      .send({ conversas: [{ nome: 'Real: desiste com o valor', mensagens: ['nossa, R$ 150? vou pensar', 'é de graça?'] }] });
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    const [t1, t2] = res.body.data.conversas[0].turnos;
+
+    expect(t1).toMatchObject({ resposta: REESCRITA, rota: 'respondeu', resumo: 'objeção de valor' });
+    expect(t1.checagemDeSaida).toEqual({ regra: 'termo_vetado', termos: ['sem compromisso'], resolveu: true, respostaOriginal: ORIGINAL });
+    // Negado logo antes ("Não é gratuita") não conta: sai como veio, sem devolução.
+    expect(t2).toMatchObject({ resposta: 'Não é gratuita: a avaliação custa R$ 150.', checagemDeSaida: null });
+
+    // 2 idas no primeiro turno (resposta + reescrita sem ferramentas), 1 no segundo.
+    const chamadas = chatMock.mock.calls.map((c) => c[0] as { toolChoice?: string; messages: { role: string; content: string }[] });
+    expect(chamadas).toHaveLength(3);
+    expect(chamadas[0].toolChoice).toBeUndefined();
+    expect(chamadas[1].toolChoice).toBe('none');
+    // O histórico do turno seguinte leva o que o lead recebeu, não o que foi devolvido.
+    expect(chamadas[2].messages.map((m) => [m.role, m.content])).toEqual([
+      ['user', 'nossa, R$ 150? vou pensar'],
+      ['assistant', REESCRITA],
+      ['user', 'é de graça?'],
+    ]);
   });
 
   it('[qa-P] conta sem chave de IA: 409 IA_SEM_CHAVE em vez de 200 com todas as conversas em erro', async () => {
