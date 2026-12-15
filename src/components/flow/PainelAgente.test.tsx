@@ -982,7 +982,9 @@ describe('modelo e raciocínio', () => {
     await escolherNoSelect('Modelo', 'gpt-4.1 — recomendado para venda');
     await salvar();
 
-    expect(ultimoUpdate()).toMatchObject({ model: 'gpt-4.1', raciocinio: null });
+    // raciocinio continua null, como gravado: não vai no envio (E8.1).
+    expect(ultimoUpdate()).toMatchObject({ model: 'gpt-4.1' });
+    expect(ultimoUpdate()).not.toHaveProperty('raciocinio');
   });
 
   it('agente que já usa modelo de raciocínio abre com o nível gravado', async () => {
@@ -993,7 +995,9 @@ describe('modelo e raciocínio', () => {
     expect(gatilho('Raciocínio')).toHaveTextContent('Alto');
     await salvar();
 
-    expect(ultimoUpdate()).toMatchObject({ model: 'gpt-5', raciocinio: 'high' });
+    // E8.1: salvar sem mexer em modelo/raciocínio não os envia.
+    expect(ultimoUpdate()).not.toHaveProperty('model');
+    expect(ultimoUpdate()).not.toHaveProperty('raciocinio');
   });
 
   it('"Padrão do provedor" salva model: null', async () => {
@@ -1003,7 +1007,8 @@ describe('modelo e raciocínio', () => {
     await escolherNoSelect('Modelo', 'Padrão do provedor (gpt-4o-mini)');
     await salvar();
 
-    expect(ultimoUpdate()).toMatchObject({ model: null, raciocinio: null });
+    expect(ultimoUpdate()).toMatchObject({ model: null });
+    expect(ultimoUpdate()).not.toHaveProperty('raciocinio');
   });
 
   it('agente com modelo fora do catálogo abre em "Outro modelo…" com o id preenchido', async () => {
@@ -1018,7 +1023,9 @@ describe('modelo e raciocínio', () => {
 
     await salvar();
 
-    expect(ultimoUpdate()).toMatchObject({ model: 'gpt-5.1', raciocinio: 'low' });
+    // O modelo não mudou (E8.1: não vai no envio); o nível padrão exibido é novo e vai.
+    expect(ultimoUpdate()).not.toHaveProperty('model');
+    expect(ultimoUpdate()).toMatchObject({ raciocinio: 'low' });
   });
 
   it('"Outro modelo…" aceita o id digitado e não sai do modo quando o id passa por um do catálogo', async () => {

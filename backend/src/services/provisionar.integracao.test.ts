@@ -18,9 +18,11 @@ vi.mock('./ai/chat', async (orig) => ({ ...(await orig<typeof import('./ai/chat'
 // ETAPA G: a validação de modelo (GET /v1/models do provider) é mockada —
 // sem isto a chave fake "sk-teste" bateria na OpenAI real e voltaria 401.
 const exigirModeloValidoMock = vi.hoisted(() => vi.fn());
+const modelosDaContaMock = vi.hoisted(() => vi.fn());
 vi.mock('./ai/modelos', async (orig) => ({
   ...(await orig<typeof import('./ai/modelos')>()),
   exigirModeloValido: exigirModeloValidoMock,
+  modelosDaConta: modelosDaContaMock,
 }));
 
 // A chave NOVA é testada no provedor antes de gravar (PUT /conta/:id/ia) — mockado, sem rede.
@@ -141,7 +143,16 @@ const respostaChat = (text: string, toolCalls: { id: string; name: string; argum
   toolCalls,
   model: 'gpt-4o-mini',
   provider: 'openai',
-  usage: { inputTokens: 100, outputTokens: 20, usdEstimate: 0.0001, priced: true },
+  usage: {
+    inputTokens: 100,
+    outputTokens: 20,
+    usdEstimate: 0.0001,
+    priced: true,
+    entrada: 60,
+    entradaCache: 40,
+    saida: 20,
+    custo: { entrada: 0.00004, entradaCache: 0.00001, saida: 0.00005, total: 0.0001 },
+  },
   finishReason: 'stop',
 });
 
@@ -168,6 +179,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   __clearKeyCache();
   chatMock.mockResolvedValue(respostaChat(JSON.stringify({ mensagem_de_resposta: 'ok', rota: 'respondeu' })));
+  modelosDaContaMock.mockResolvedValue([{ model: 'gpt-4.1', disponivelNaChave: true, capacidades: { model: 'gpt-4.1', cadastrado: true } }]);
   exigirModeloValidoMock.mockImplementation(async (p: { model?: string | null }) => ({ ok: true, model: p.model ?? '', verificado: true }));
   testarChaveMock.mockResolvedValue({ ok: true, message: 'Conexao OK' });
 });
@@ -223,7 +235,7 @@ describe('POST /admin/provisionar/agente', () => {
     // Agente — modelo padrão do provisionamento (gpt-4.1), conferido ANTES de criar.
     const agente = await prismaTest.aiAgent.findUnique({ where: { id: d.agentId } });
     expect(agente).toMatchObject({ name: 'Bia', role: 'responder', provider: 'openai', model: 'gpt-4.1', knowledgeBaseId: d.knowledgeBaseId, specVersao: 1 });
-    expect(exigirModeloValidoMock).toHaveBeenCalledWith({ accountId: account.id, provider: 'openai', model: 'gpt-4.1' });
+    expect(exigirModeloValidoMock).toHaveBeenCalledWith(expect.objectContaining({ accountId: account.id, provider: 'openai', model: 'gpt-4.1' }));
     expect(Number(agente!.temperature)).toBe(0.4);
     expect(agente!.systemPrompt).toContain('IDENTIDADE');
     expect(agente!.systemPrompt).toContain('AGENDA');
@@ -341,7 +353,7 @@ describe('POST /admin/provisionar/agente', () => {
       .send({ accountId: account.id, spec: { ...SPEC_MINIMO, agente: { ...SPEC_MINIMO.agente, model: 'gpt-9' } } });
     expect(res.status).toBe(400);
     expect(res.body.error.message).toContain('Modelo "gpt-9" não existe ou a chave não tem acesso');
-    expect(exigirModeloValidoMock).toHaveBeenCalledWith({ accountId: account.id, provider: 'openai', model: 'gpt-9' });
+    expect(exigirModeloValidoMock).toHaveBeenCalledWith(expect.objectContaining({ accountId: account.id, provider: 'openai', model: 'gpt-9' }));
     expect(await prismaTest.aiAgent.count()).toBe(0);
     expect(await prismaTest.knowledgeBase.count()).toBe(0);
     expect(await prismaTest.flow.count()).toBe(0);
@@ -364,7 +376,10 @@ describe('POST /admin/provisionar/agente', () => {
 
     const agente = await prismaTest.aiAgent.findUnique({ where: { id: d.agentId } });
     expect(agente).toMatchObject({ name: 'Sofia', provider: 'openai', model: 'gpt-5-mini' });
-    expect(exigirModeloValidoMock).toHaveBeenCalledWith({ accountId: account.id, provider: 'openai', model: 'gpt-5-mini' });
+    // E1.3: o raciocínio do spec vai junto, com o campo citado no erro e ferramentas ligadas.
+    expect(exigirModeloValidoMock).toHaveBeenCalledWith(
+      expect.objectContaining({ accountId: account.id, provider: 'openai', model: 'gpt-5-mini', raciocinio: 'low', usaFerramentas: true, campoRaciocinio: 'agente.raciocinio' })
+    );
     expect(agente!.systemPrompt).toContain('COMO VENDER');
     expect(agente!.systemPrompt).toContain('| Está caro | A avaliação é gratuita e o plano cabe em 10x. |');
     expect(agente!.systemPrompt).toContain('- Plano mensal — R$ 390,00 por mês — 4 sessões por mês');
@@ -550,6 +565,13 @@ describe('[G] leituras para o kit: GET agente enriquecido, GET conta, PUT ia', (
     expect(JSON.stringify(get.body)).not.toContain('sk-teste');
     expect(get.body.data.ia).toEqual({ provider: 'openai', model: 'gpt-4.1', temChave: true, temChaveOpenai: true, temChaveAnthropic: false });
     expect(get.body.data.agentes).toEqual([{ id: criado.body.data.agentId, nome: 'Léo', versao: 1, flowStatus: 'shadow' }]);
+    // 1D: modelos (1A) e alertasModelo (1B) acompanham a conta; falha na consulta não derruba a leitura.
+    expect(get.body.data.modelos).toEqual([expect.objectContaining({ model: 'gpt-4.1', disponivelNaChave: true })]);
+    expect(get.body.data.alertasModelo).toEqual([]);
+    modelosDaContaMock.mockRejectedValueOnce(new Error('OpenAI fora'));
+    const semModelos = await request(app).get(`${ROTA}/conta/${account.id}`).set(authHeader(token));
+    expect(semModelos.status).toBe(200);
+    expect(semModelos.body.data.modelos).toEqual([]);
     expect(get.body.data.usuarios.length).toBeGreaterThanOrEqual(2);
     expect(get.body.data.inboxes).toHaveLength(1);
 
@@ -615,6 +637,10 @@ describe('[G] leituras para o kit: GET agente enriquecido, GET conta, PUT ia', (
   });
 });
 
+function humanoTurno0Custo(conversas: { turnos: { custoUsd: unknown }[] }[]) {
+  return conversas[0].turnos[0].custoUsd;
+}
+
 describe('POST /agente/:id/simular (sombra, nada grava)', () => {
   it('uma conversa transfere por "humano", outra agenda via efeitos, o histórico acumula — e o banco fica limpo', async () => {
     const { token } = await superAdmin();
@@ -657,7 +683,12 @@ describe('POST /agente/:id/simular (sombra, nada grava)', () => {
 
     const { resumo, conversas } = res.body.data;
     expect(resumo).toMatchObject({ conversas: 2, transferidas: 1, agendadas: 1, comErro: 0 });
-    expect(resumo.tokens).toBeGreaterThan(0);
+    // E1.6: tokens e custo separados; 4 chamadas (oi, humano, marcar + a de depois da ferramenta, + a do 'confirmo').
+    expect(resumo.tokens.entrada).toBeGreaterThan(0);
+    expect(resumo.tokens).toMatchObject({ entradaCache: expect.any(Number), saida: expect.any(Number) });
+    expect(resumo.custoUsd.total).toBeGreaterThan(0);
+    expect(resumo.custoUsd.entrada + resumo.custoUsd.entradaCache + resumo.custoUsd.saida).toBeCloseTo(resumo.custoUsd.total, 6);
+    expect(humanoTurno0Custo(conversas)).toMatchObject({ entrada: 0.00004, entradaCache: 0.00001, saida: 0.00005, total: 0.0001 });
 
     const humano = conversas[0];
     expect(humano.transferiu).toBe(true);
@@ -940,7 +971,7 @@ describe('POST /agente/:id/simular (sombra, nada grava)', () => {
       .set(authHeader(token))
       .send({ conversas: Array.from({ length: 31 }, (_, i) => ({ nome: `c${i}`, mensagens: ['oi'] })) });
     expect(demais.status).toBe(400);
-    expect(demais.body.error.message).toContain('no máximo 30 conversas por lote');
+    expect(demais.body.error.message).toContain('no máximo 30 conversas por chamada síncrona');
   });
 
   /*
@@ -1095,6 +1126,122 @@ describe('POST /agente/:id/simular (sombra, nada grava)', () => {
       .send({ conversas: [{ nome: 'x', mensagens: ['oi'] }] });
     expect(res.status).toBe(409);
     expect(res.body.error.code).toBe('IA_SEM_CHAVE');
+  });
+});
+
+describe('[1D] simulação assíncrona, nome do lead e custo (E6.1, E6.4, E1.6)', () => {
+  async function agenteMinimo() {
+    const { token } = await superAdmin();
+    const { account } = await contaCliente();
+    const criado = await request(app).post(`${ROTA}/agente`).set(authHeader(token)).send({ accountId: account.id, spec: SPEC_MINIMO });
+    return { token, account, agentId: criado.body.data.agentId as string };
+  }
+  async function esperarPronto(token: string, agentId: string, jobId: string, rota = 'simulacoes') {
+    for (let i = 0; i < 200; i++) {
+      const r = await request(app).get(`${ROTA}/agente/${agentId}/${rota}/${jobId}`).set(authHeader(token));
+      expect(r.status, JSON.stringify(r.body)).toBe(200);
+      if (r.body.data.status === 'pronto' || r.body.data.status === 'erro') return r.body.data;
+      await new Promise((ok) => setTimeout(ok, 50));
+    }
+    throw new Error('job não terminou');
+  }
+  const ok = () => respostaChat(JSON.stringify({ mensagem_de_resposta: 'ok', rota: 'respondeu' }));
+
+  it('bateria de 55 conversas num job só: 202 { jobId } na hora, progresso e relatório no GET (as duas rotas)', async () => {
+    const { token, agentId } = await agenteMinimo();
+    chatMock.mockImplementation(async () => ok());
+    const conversas = Array.from({ length: 55 }, (_, i) => ({ nome: `c${i}`, mensagens: ['oi'] }));
+
+    const res = await request(app).post(`${ROTA}/agente/${agentId}/simular`).set(authHeader(token)).send({ assincrono: true, conversas });
+    expect(res.status, JSON.stringify(res.body)).toBe(202);
+    expect(res.body.data.jobId).toMatch(/^[0-9a-f-]{36}$/);
+    const job = await esperarPronto(token, agentId, res.body.data.jobId, 'simular');
+    expect(job).toMatchObject({ status: 'pronto', progresso: { feitas: 55, total: 55 } });
+    expect(job.relatorio.resumo).toMatchObject({ conversas: 55, comErro: 0 });
+    expect(job.relatorio.conversas).toHaveLength(55);
+
+    // Rota nova (/simulacoes) faz o mesmo e o job de outro agente não vaza.
+    const r2 = await request(app).post(`${ROTA}/agente/${agentId}/simulacoes`).set(authHeader(token)).send({ conversas: [{ nome: 'x', mensagens: ['oi'] }] });
+    expect(r2.status).toBe(202);
+    expect((await esperarPronto(token, agentId, r2.body.data.jobId)).relatorio.resumo.conversas).toBe(1);
+    const outro = await request(app).get(`${ROTA}/agente/${randomUUID()}/simulacoes/${r2.body.data.jobId}`).set(authHeader(token));
+    expect(outro.status).toBe(404);
+    expect(await prismaTest.simulacao.count()).toBe(2);
+  });
+
+  it('limites: síncrono recusa > 30; assíncrono aceita até 100 e recusa 101; sem chave = 409 também no job', async () => {
+    const { token, account, agentId } = await agenteMinimo();
+    const mk = (n: number) => Array.from({ length: n }, (_, i) => ({ nome: `c${i}`, mensagens: ['oi'] }));
+    const sinc = await request(app).post(`${ROTA}/agente/${agentId}/simular`).set(authHeader(token)).send({ conversas: mk(31) });
+    expect(sinc.status).toBe(400);
+    const demais = await request(app).post(`${ROTA}/agente/${agentId}/simular`).set(authHeader(token)).send({ assincrono: true, conversas: mk(101) });
+    expect(demais.status).toBe(400);
+    expect(demais.body.error.message).toContain('no máximo 100 conversas');
+
+    await prisma.account.update({ where: { id: account.id }, data: { openaiApiKey: null } });
+    __clearKeyCache();
+    const semChave = await request(app).post(`${ROTA}/agente/${agentId}/simular`).set(authHeader(token)).send({ assincrono: true, conversas: mk(1) });
+    expect(semChave.status).toBe(409);
+    expect(semChave.body.error.code).toBe('IA_SEM_CHAVE');
+    expect(await prismaTest.simulacao.count()).toBe(0);
+  });
+
+  it('job órfão (processo reiniciou) vira erro no GET em vez de ficar rodando para sempre', async () => {
+    const { token, account, agentId } = await agenteMinimo();
+    const job = await prismaTest.simulacao.create({
+      data: { accountId: account.id, agentId, status: 'rodando', total: 3, feitas: 1, conversas: [], updatedAt: new Date(Date.now() - 30 * 60_000) },
+    });
+    const r = await request(app).get(`${ROTA}/agente/${agentId}/simulacoes/${job.id}`).set(authHeader(token));
+    expect(r.body.data).toMatchObject({ status: 'erro', progresso: { feitas: 1, total: 3 } });
+    expect(r.body.data.erro).toContain('reiniciou');
+  });
+
+  it('E6.4: sem contato.nome o lead é anônimo (o título nunca chega ao modelo); com ele, o nome aparece', async () => {
+    const { token, agentId } = await agenteMinimo();
+    chatMock.mockImplementation(async () => ok());
+    const res = await request(app)
+      .post(`${ROTA}/agente/${agentId}/simular`)
+      .set(authHeader(token))
+      .send({
+        conversas: [
+          { nome: 'TituloSecreto', mensagens: ['oi'] },
+          { nome: 'OutroTitulo', contato: { nome: 'Marina' }, mensagens: ['oi'] },
+        ],
+      });
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    const sistemas = chatMock.mock.calls.map((c) => (c[0] as { system: string }).system);
+    expect(sistemas.some((x) => x.includes('TituloSecreto') || x.includes('OutroTitulo'))).toBe(false);
+    expect(sistemas.some((x) => x.includes('Marina'))).toBe(true);
+    expect(res.body.data.conversas[0].nome).toBe('TituloSecreto'); // continua rótulo do relatório
+  });
+
+  it('E1.5: modelo descontinuado (404 do provedor) no simulador = rota humano + motivoTransferencia, não erro', async () => {
+    const { token, agentId } = await agenteMinimo();
+    chatMock.mockImplementation(async () => {
+      throw Object.assign(new Error('The model `gpt-5-mini` does not exist'), { status: 404 });
+    });
+    const res = await request(app).post(`${ROTA}/agente/${agentId}/simular`).set(authHeader(token)).send({ conversas: [{ nome: 'a', mensagens: ['oi', 'nunca'] }] });
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    const c = res.body.data.conversas[0];
+    expect(c).toMatchObject({ transferiu: true, erro: null });
+    expect(c.turnos).toHaveLength(1);
+    expect(c.turnos[0]).toMatchObject({ rota: 'humano', motivoTransferencia: 'modelo_indisponivel' });
+    expect(res.body.data.resumo).toMatchObject({ transferidas: 1, comErro: 0 });
+  });
+
+  it('E1.6: modelo sem preço => custoUsd null no turno, na conversa e no resumo (nunca 0); tokens seguem somados', async () => {
+    const { token, agentId } = await agenteMinimo();
+    chatMock.mockImplementation(async () => ({
+      ...ok(),
+      usage: { inputTokens: 50, outputTokens: 10, usdEstimate: 0, priced: false, entrada: 50, entradaCache: 0, saida: 10, custo: null },
+    }));
+    const res = await request(app).post(`${ROTA}/agente/${agentId}/simular`).set(authHeader(token)).send({ conversas: [{ nome: 'a', mensagens: ['oi', 'oi2'] }] });
+    expect(res.status).toBe(200);
+    const { resumo, conversas } = res.body.data;
+    expect(resumo.custoUsd).toBeNull();
+    expect(conversas[0].custoUsd).toBeNull();
+    expect(conversas[0].turnos.map((t: { custoUsd: unknown }) => t.custoUsd)).toEqual([null, null]);
+    expect(resumo.tokens).toEqual({ entrada: 100, entradaCache: 0, saida: 20 });
   });
 });
 

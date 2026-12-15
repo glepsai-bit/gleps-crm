@@ -38,7 +38,19 @@ import { eventService } from './event.service';
 import { validateGraph } from './flow/engine';
 import type { FlowStatus } from './flow/types';
 import type { HorariosSemanais } from './agenda/horarios';
-import { exigirModeloValido, invalidarCacheDeModelos } from './ai/modelos';
+import { exigirModeloValido, invalidarCacheDeModelos, modelosDaConta } from './ai/modelos';
+import { alertasDaConta } from './modelos-alerta.service';
+import { registrarExecutor } from './provisionar/simulacoes';
+import {
+  lerUsage,
+  somarTokens,
+  somarCustos,
+  TOKENS_ZERO,
+  CUSTO_ZERO,
+  type UsageBruto,
+  type TokensDoRelatorio,
+  type CustoDoRelatorio,
+} from './provisionar/custo';
 import { accountService } from './account.service';
 import { accountIntegrationsService } from './account-integrations.service';
 import { openaiProvider } from './ai/openai-provider';
@@ -63,6 +75,8 @@ const TITULO_FAQ = 'Perguntas frequentes';
 const MAX_CONTEXTO_BASE = 4000;
 
 export const MAX_CONVERSAS_SIMULADAS = 30;
+/** Teto de conversas por job assíncrono (E6.1): a bateria da Bia tem 55. */
+export const MAX_CONVERSAS_ASSINCRONAS = 100;
 export const MAX_TURNOS_SIMULADOS = 12;
 const TIMEOUT_POR_TURNO_MS = 60_000;
 /** Mensagens de histórico que a simulação repassa ao agente por turno. */
@@ -109,8 +123,14 @@ export interface TurnoSimulado {
   resumo: string | null;
   toolCalls: ChamadaSimulada[];
   efeitos: Record<string, unknown>;
-  custoUsd: number;
-  tokens: number;
+  /** Só quando o motor transferiu por falha do modelo (`modelo_indisponivel` | `erro_modelo`). */
+  motivoTransferencia?: string;
+  /** O começo do erro do provedor, junto com `motivoTransferencia`. */
+  erroDoModelo?: string;
+  /** Tokens do turno (soma das chamadas ao modelo, inclusive o laço de ferramentas). */
+  tokens: TokensDoRelatorio;
+  /** `null` quando algum modelo do turno não tem preço — nunca 0 de mentira. */
+  custoUsd: CustoDoRelatorio | null;
   /**
    * Checagem de saída (spec: `regras.nuncaDizer`): `null` quando a resposta não
    * foi devolvida ao modelo. Preenchido, `resposta` já é o texto reescrito e
@@ -120,15 +140,26 @@ export interface TurnoSimulado {
   erro?: string;
 }
 
+export interface ConversaDoRelatorio {
+  nome: string;
+  turnos: TurnoSimulado[];
+  transferiu: boolean;
+  agendou: boolean;
+  erro: string | null;
+  tokens: TokensDoRelatorio;
+  custoUsd: CustoDoRelatorio | null;
+}
+
 export interface RelatorioDaSimulacao {
-  resumo: { conversas: number; transferidas: number; agendadas: number; comErro: number; custoUsd: number; tokens: number };
-  conversas: {
-    nome: string;
-    turnos: TurnoSimulado[];
-    transferiu: boolean;
-    agendou: boolean;
-    erro: string | null;
-  }[];
+  resumo: {
+    conversas: number;
+    transferidas: number;
+    agendadas: number;
+    comErro: number;
+    tokens: TokensDoRelatorio;
+    custoUsd: CustoDoRelatorio | null;
+  };
+  conversas: ConversaDoRelatorio[];
 }
 
 class ProvisionarService {
@@ -158,7 +189,14 @@ class ProvisionarService {
 
     // ---- Modelo: existe e a chave alcança? (ETAPA G) — ANTES de criar qualquer coisa ----
     const model = spec.agente.model?.trim() || (provider === 'openai' ? MODELO_PADRAO_OPENAI : null);
-    const modelo = await exigirModeloValido({ accountId, provider, model });
+    const modelo = await exigirModeloValido({
+      accountId,
+      provider,
+      model,
+      raciocinio: spec.agente.raciocinio,
+      usaFerramentas: true,
+      campoRaciocinio: 'agente.raciocinio',
+    });
     if (modelo.aviso) avisos.push(modelo.aviso);
 
     // ---- Prompt (puro; falha aqui é do briefing, 400) ----
@@ -376,12 +414,20 @@ class ProvisionarService {
         return { id: a.id, nome: a.name, versao: a.specVersao, flowStatus: (flow?.status as FlowStatus | undefined) ?? null };
       })
     );
+    // E1.2/E1.5: o que a chave da conta enxerga (cruzado com a tabela de capacidades) e os
+    // alertas de modelo. Nenhum dos dois pode derrubar a leitura da conta.
+    const [modelos, alertasModelo] = await Promise.all([
+      modelosDaConta(accountId).catch(() => []),
+      alertasDaConta(accountId).catch(() => []),
+    ]);
     return {
       conta,
       usuarios,
       inboxes,
       ia: await this.estadoDaIa(accountId, conta.temChaveOpenai, conta.temChaveAnthropic),
       agentes: comFluxo,
+      modelos,
+      alertasModelo,
     };
   }
 
@@ -555,33 +601,62 @@ class ProvisionarService {
 
   async simular(agentId: string, conversas: ConversaSimulada[], maxTurnos = MAX_TURNOS_SIMULADOS): Promise<RelatorioDaSimulacao> {
     const agente = await this.exigirProvisionado(agentId);
-    // Sem chave, as 30 conversas voltariam cada uma com erro: falha cedo e clara.
+    await this.exigirChaveParaSimular(agente);
+    return this.executarBateria(
+      agente.accountId,
+      agente.id,
+      conversas.slice(0, MAX_CONVERSAS_SIMULADAS),
+      Math.max(1, Math.min(maxTurnos, MAX_TURNOS_SIMULADOS))
+    );
+  }
+
+  /** Sem chave, as conversas voltariam cada uma com erro: falha cedo e clara. */
+  async exigirChaveParaSimular(agente: { accountId: string; provider: string }): Promise<void> {
     const provider = agente.provider as AiProviderName;
     if (!(await hasProvider(agente.accountId, provider))) {
       throw new AppError(this.mensagemSemChave(provider), 409, 'IA_SEM_CHAVE');
     }
-    const teto = Math.max(1, Math.min(maxTurnos, MAX_TURNOS_SIMULADOS));
-    const lote = conversas.slice(0, MAX_CONVERSAS_SIMULADAS);
+  }
 
-    // SEQUENCIAL de propósito. Em paralelo, quatro conversas disputavam o
-    // mesmo rate limit do provider e a mesma agenda — e o relatório de uma
-    // dependia da sorte da outra. Mais lento, e por isso previsível.
-    const resultados: RelatorioDaSimulacao['conversas'] = [];
+  /** O agente existe e é provisionado — a rota assíncrona confere antes de criar o job. */
+  async agenteParaSimular(agentId: string) {
+    const agente = await this.exigirProvisionado(agentId);
+    await this.exigirChaveParaSimular(agente);
+    return { accountId: agente.accountId, agentId: agente.id };
+  }
+
+  /**
+   * O motor da bateria, usado pelo modo síncrono e pelo job (E6.1).
+   * SEQUENCIAL de propósito. Em paralelo, quatro conversas disputavam o mesmo
+   * rate limit do provider e a mesma agenda — e o relatório de uma dependia da
+   * sorte da outra. Mais lento, e por isso previsível.
+   */
+  async executarBateria(
+    accountId: string,
+    agentId: string,
+    lote: ConversaSimulada[],
+    teto: number,
+    onProgresso?: (feitas: number, total: number) => void | Promise<void>
+  ): Promise<RelatorioDaSimulacao> {
+    const resultados: ConversaDoRelatorio[] = [];
     for (const conversa of lote) {
-      resultados.push(await this.simularConversa(agente.accountId, agente.id, conversa, teto));
+      resultados.push(await this.simularConversa(accountId, agentId, conversa, teto));
+      if (onProgresso) await onProgresso(resultados.length, lote.length);
     }
 
-    const resumo = { conversas: lote.length, transferidas: 0, agendadas: 0, comErro: 0, custoUsd: 0, tokens: 0 };
+    const resumo: RelatorioDaSimulacao['resumo'] = {
+      conversas: lote.length,
+      transferidas: 0,
+      agendadas: 0,
+      comErro: 0,
+      tokens: somarTokens(resultados.map((c) => c.tokens)),
+      custoUsd: somarCustos(resultados.map((c) => c.custoUsd)),
+    };
     for (const c of resultados) {
       if (c.transferiu) resumo.transferidas++;
       if (c.agendou) resumo.agendadas++;
       if (c.erro) resumo.comErro++;
-      for (const t of c.turnos) {
-        resumo.custoUsd += t.custoUsd;
-        resumo.tokens += t.tokens;
-      }
     }
-    resumo.custoUsd = Number(resumo.custoUsd.toFixed(6));
     return { resumo, conversas: resultados };
   }
 
@@ -590,7 +665,7 @@ class ProvisionarService {
     agentId: string,
     conversa: ConversaSimulada,
     maxTurnos: number
-  ): Promise<RelatorioDaSimulacao['conversas'][number]> {
+  ): Promise<ConversaDoRelatorio> {
     const historia: ChatMessage[] = [];
     const turnos: TurnoSimulado[] = [];
     let transferiu = false;
@@ -614,6 +689,8 @@ class ProvisionarService {
               // toca Conversation/Message/CalendarEvent.
               shadow: true,
               chaveDeSombra,
+              // E1.5: modelo sumido/parâmetro recusado vira transferência (`motivoTransferencia`), como em produção.
+              tratarErroDeModelo: true,
               contactId: null,
               // O nome do lead é o que o TESTE declara em `contato.nome` — nunca
               // o título da conversa. "Real: desiste com o valor" chegava como
@@ -634,6 +711,7 @@ class ProvisionarService {
                 ? null
                 : r.text.trim() || null;
 
+          const uso = lerUsage(r.usage as UsageBruto);
           turnos.push({
             lead,
             resposta,
@@ -645,9 +723,10 @@ class ProvisionarService {
               resultadoResumo: resumirResultado(e.resultado),
             })),
             efeitos: r.efeitos,
-            custoUsd: Number(r.usage.usdEstimate.toFixed(6)),
-            tokens: r.usage.inputTokens + r.usage.outputTokens,
+            tokens: uso.tokens,
+            custoUsd: uso.custoUsd,
             checagemDeSaida: r.checagemDeSaida ?? null,
+            ...(r.motivoTransferencia ? { motivoTransferencia: r.motivoTransferencia, erroDoModelo: r.erroDoModelo } : {}),
           });
           if (r.efeitos.agendou) agendou = true;
 
@@ -662,7 +741,7 @@ class ProvisionarService {
           }
         } catch (err) {
           erro = err instanceof Error ? err.message : String(err);
-          turnos.push({ lead, resposta: null, rota: null, resumo: null, toolCalls: [], efeitos: {}, custoUsd: 0, tokens: 0, checagemDeSaida: null, erro });
+          turnos.push({ lead, resposta: null, rota: null, resumo: null, toolCalls: [], efeitos: {}, tokens: { ...TOKENS_ZERO }, custoUsd: { ...CUSTO_ZERO }, checagemDeSaida: null, erro });
           break;
         }
       }
@@ -670,7 +749,15 @@ class ProvisionarService {
       calendarioSombra.limpar(chaveDeSombra);
     }
 
-    return { nome: conversa.nome, turnos, transferiu, agendou, erro };
+    return {
+      nome: conversa.nome,
+      turnos,
+      transferiu,
+      agendou,
+      erro,
+      tokens: somarTokens(turnos.map((t) => t.tokens)),
+      custoUsd: somarCustos(turnos.map((t) => t.custoUsd)),
+    };
   }
 
   // ============================================
@@ -1081,3 +1168,5 @@ async function comTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
 }
 
 export const provisionarService = new ProvisionarService();
+
+registrarExecutor((p) => provisionarService.executarBateria(p.accountId, p.agentId, p.conversas, p.maxTurnos, p.onProgresso));

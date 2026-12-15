@@ -24,10 +24,19 @@
  * depender de alguém lembrar de invalidar.
  */
 
+import { motorEfetivo } from './motor';
 import { createHash } from 'crypto';
 import { getOpenAI, resolveKey, AiKeyMissingError, type AiProviderName } from './client-factory';
 import { ValidationError } from '../../utils/errors';
 import { logger } from '../../utils/logger';
+import {
+  capacidadesDe,
+  DEFAULT_MODEL,
+  problemaDeRaciocinio,
+  tabelaDeCapacidades,
+  type Capacidades,
+  type MotorDeChamada,
+} from './capacidades';
 
 export interface ModeloValido {
   ok: true;
@@ -166,15 +175,116 @@ export async function validarModelo(p: {
     : { ok: false, codigo: 'MODELO_INEXISTENTE', motivo: mensagemDeModeloInvalido(model) };
 }
 
-/** Como `validarModelo`, mas lança 400 — pro controller/provisionamento não repetir o if. */
+/**
+ * E1.3 — o nível de raciocínio serve para este modelo (e, com ferramentas, neste motor)?
+ * Sem rede: confere só a tabela de capacidades. 400 VALIDATION_ERROR com a mensagem e os níveis
+ * aceitos; `campo` entra nos detalhes para o kit saber qual campo do spec corrigir.
+ */
+export async function exigirRaciocinioValido(p: {
+  provider: AiProviderName;
+  model: string | null | undefined;
+  raciocinio: string | null | undefined;
+  /** O agente chama ferramentas? (agente provisionado sempre chama.) Padrão true. */
+  usaFerramentas?: boolean;
+  motor?: MotorDeChamada;
+  accountId?: string;
+  campo?: string;
+}): Promise<void> {
+  if (!p.raciocinio?.trim()) return;
+  const model = p.model?.trim() || DEFAULT_MODEL[p.provider];
+  const caps = await capacidadesDe(model, p.provider);
+  const problema = problemaDeRaciocinio(caps, p.raciocinio, {
+    usaFerramentas: p.usaFerramentas ?? true,
+    // Sem motor explícito, vale o que a conversa vai executar (flag IA_MOTOR / IA_MOTOR_CONTAS — ai/motor.ts).
+    motor: motorEfetivo({ accountId: p.accountId, motor: p.motor }),
+  });
+  if (problema) {
+    const campo = p.campo ?? 'raciocinio';
+    throw new ValidationError(`${campo}: ${problema}`, {
+      campo,
+      model,
+      niveisAceitos: caps.niveisRaciocinio,
+      raciocinioComFerramentas: caps.raciocinioComFerramentas,
+      cadastrado: caps.cadastrado,
+    });
+  }
+}
+
+/**
+ * Como `validarModelo`, mas lança 400 — pro controller/provisionamento não repetir o if.
+ * Com `raciocinio`, confere também modelo + raciocínio + ferramentas contra a tabela (E1.3).
+ */
 export async function exigirModeloValido(p: {
   accountId: string;
   provider: AiProviderName;
   model: string | null | undefined;
+  raciocinio?: string | null;
+  usaFerramentas?: boolean;
+  motor?: MotorDeChamada;
+  /** Campo do spec a citar no erro de raciocínio (ex.: 'agente.raciocinio'). */
+  campoRaciocinio?: string;
 }): Promise<ModeloValido> {
   const r = await validarModelo(p);
   if (!r.ok) throw new ValidationError(r.motivo);
+  await exigirRaciocinioValido({
+    provider: p.provider,
+    model: p.model,
+    raciocinio: p.raciocinio,
+    usaFerramentas: p.usaFerramentas,
+    motor: p.motor,
+    accountId: p.accountId,
+    campo: p.campoRaciocinio,
+  });
   return r;
+}
+
+export interface ModeloDaConta {
+  model: string;
+  /** true/false = a chave lista (ou não) o modelo; null = não deu para consultar a chave. */
+  disponivelNaChave: boolean | null;
+  capacidades: Capacidades;
+}
+
+/** Ids da listagem que não são modelo de texto/chat. */
+const NAO_E_MODELO_DE_TEXTO =
+  /(embedding|tts|transcribe|realtime|audio|image|moderation|dall-e|whisper|instruct|codex|search|davinci|babbage|sora|computer-use)/i;
+const CARIMBO_NO_FIM = /-(\d{4}-\d{2}-\d{2}|\d{8})$/;
+
+/**
+ * Lista da chave (`GET /v1/models`, cache de 10 min) cruzada com a tabela de capacidades: o kit vê
+ * o que a conta alcança E o que o motor sabe fazer com cada modelo. Modelo da chave fora da tabela
+ * sai com o padrão seguro (`cadastrado: false`); modelo da tabela que a chave não lista sai com
+ * `disponivelNaChave: false`. Snapshots com data só aparecem se o nome base não estiver na lista.
+ */
+export async function modelosDaConta(accountId: string): Promise<ModeloDaConta[]> {
+  const tabela = await tabelaDeCapacidades();
+  let listados: Set<string> | null = null;
+  try {
+    const { key } = await resolveKey(accountId, 'openai');
+    listados = await listarModelosOpenAI(accountId, key);
+  } catch (err) {
+    if (!(err instanceof AiKeyMissingError)) {
+      logger.warn('[ai/modelos] não foi possível listar os modelos da chave', {
+        accountId,
+        error: err instanceof Error ? err.message.slice(0, 200) : String(err),
+      });
+    }
+  }
+
+  const saida = new Map<string, ModeloDaConta>();
+  if (listados) {
+    for (const id of listados) {
+      if (NAO_E_MODELO_DE_TEXTO.test(id) || !/^(gpt-|o\d|chatgpt-)/i.test(id)) continue;
+      const base = id.replace(CARIMBO_NO_FIM, '');
+      if (base !== id && listados.has(base)) continue;
+      saida.set(id, { model: id, disponivelNaChave: true, capacidades: await capacidadesDe(id, 'openai') });
+    }
+  }
+  for (const c of tabela) {
+    if (c.provider !== 'openai' || saida.has(c.model)) continue;
+    saida.set(c.model, { model: c.model, disponivelNaChave: listados ? false : null, capacidades: c });
+  }
+  return Array.from(saida.values()).sort((a, b) => a.model.localeCompare(b.model));
 }
 
 async function listarModelosOpenAI(accountId: string, key: string): Promise<Set<string>> {

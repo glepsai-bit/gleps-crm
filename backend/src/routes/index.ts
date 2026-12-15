@@ -55,6 +55,7 @@ import voiceRoutes, { voicePublicRoutes } from './voice.routes';
 import mentionRoutes from './mention.routes';
 import pushRoutes from './push.routes';
 import provisionarRoutes from './provisionar.routes';
+import modelosRoutes from './modelos.routes';
 import { Router as LeadTagRouter } from 'express';
 import { contactController } from '../controllers/contact.controller';
 import { authenticate, requirePermission, requireAccountId } from '../middlewares/auth.middleware';
@@ -132,6 +133,8 @@ router.use('/admin/integrations', accountIntegrationsRoutes);
 // PROVISIONAMENTO DE AGENTE (super admin). Antes de /admin pelo mesmo motivo
 // dos dois acima.
 router.use('/admin/provisionar', provisionarRoutes);
+// Tabela de capacidades por modelo (super admin).
+router.use('/admin/modelos', modelosRoutes);
 router.use('/admin', adminRouter);
 router.use('/insights', insightsRoutes);
 router.use('/calendar', calendarRoutes);

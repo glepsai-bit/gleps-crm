@@ -15,6 +15,7 @@ export { autoriaDaMemoria, valorDaMemoria };
 import { prisma } from '../config/database';
 import { NotFoundError, ValidationError, ConflictError, AppError } from '../utils/errors';
 import { logger } from '../utils/logger';
+import { eventService } from './event.service';
 import {
   chat,
   type ChatMessage,
@@ -29,9 +30,11 @@ import {
  * mockam `./ai/chat` só com `chat`, e um valor importado de módulo mockado
  * chega como proxy que lança ao ser lido.
  */
-const ESFORCOS_DE_RACIOCINIO: readonly ReasoningEffort[] = ['minimal', 'low', 'medium', 'high'];
+const ESFORCOS_DE_RACIOCINIO: readonly ReasoningEffort[] = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 import type { AiProviderName } from './ai/client-factory';
-import { exigirModeloValido } from './ai/modelos';
+import { usageVazio, somarUsage } from './ai/usage';
+import { exigirModeloValido, exigirRaciocinioValido } from './ai/modelos';
+import { classificarErroDeModelo, type MotivoDeErroDeModelo } from './ai/erro-modelo';
 import { agendaService, type ReservaPendente, type ConsultaMarcada } from './agenda.service';
 import { formatInTimeZone } from 'date-fns-tz';
 import {
@@ -241,6 +244,12 @@ export interface RunAgentInput {
    * O coordenador repassa o SEU prazo ao especialista que consulta: o turno é um só.
    */
   prazoEm?: number;
+  /**
+   * E1.5 — erro DO MODELO (404/descontinuado, 400 de parâmetro) vira resultado
+   * em vez de exceção: `rota: 'humano'` + `motivoTransferencia`. É o que os nós
+   * do fluxo pedem; o playground e os especialistas seguem recebendo a exceção.
+   */
+  tratarErroDeModelo?: boolean;
 }
 
 /** Uma ferramenta que rodou: o que o modelo pediu e o que recebeu de volta. */
@@ -275,6 +284,11 @@ export interface RunAgentResult {
    * Preenchido quando a resposta foi devolvida ao modelo para reescrever.
    */
   checagemDeSaida: ChecagemDeSaida | null;
+  /** E1.5 — só quando o modelo falhou e `tratarErroDeModelo` estava ligado: o lead vai para humano. */
+  rota?: 'humano';
+  motivoTransferencia?: MotivoDeErroDeModelo;
+  /** Mensagem do provedor (cortada), para o passo do fluxo e o relatório. */
+  erroDoModelo?: string;
 }
 
 class AiAgentService {
@@ -324,6 +338,57 @@ class AiAgentService {
     }
 
     return prisma.aiAgent.update({ where: { id }, data });
+  }
+
+  /**
+   * PATCH manual (tela e API de `/ai/agents`) — E8.1.
+   *
+   * A tela reenvia o formulário inteiro; modelo vazio virava NULL e o agente
+   * caía no padrão do provedor (gpt-4o-mini) sem versão nova nem registro. Aqui:
+   *  - `model` vazio/null NUNCA é aplicado (vale para todo agente): o que está
+   *    gravado fica. Escolher o padrão do provedor de novo exige apagar o
+   *    agente ou usar o provisionamento.
+   *  - agente PROVISIONADO (`specVersao > 0`): `raciocinio` vazio/null também é
+   *    ignorado, e valor igual ao gravado é no-op.
+   *  - mudança EXPLÍCITA de modelo/raciocínio em agente provisionado passa, mas
+   *    deixa evento de auditoria com antes e depois.
+   * O provisionamento chama `update` direto — esta regra é só do caminho manual.
+   */
+  async updateManual(accountId: string, id: string, input: Partial<UpsertAgentInput>, actorId?: string) {
+    const current = await this.get(accountId, id);
+    const provisionado = (current.specVersao ?? 0) > 0;
+    const patch: Partial<UpsertAgentInput> = { ...input };
+    const vazio = (v: unknown) => v === undefined || v === null || (typeof v === 'string' && v.trim() === '');
+
+    // Trocar o provedor reinicia o modelo (o antigo é de outro provedor): aí o vazio é intencional.
+    const trocouProvedor = patch.provider !== undefined && patch.provider !== current.provider;
+    if (vazio(patch.model)) {
+      if (!trocouProvedor) delete patch.model;
+    } else if (patch.model!.trim() === (current.model ?? '')) delete patch.model;
+
+    if (provisionado) {
+      if (vazio(patch.raciocinio)) delete patch.raciocinio;
+      else if (patch.raciocinio === current.raciocinio) delete patch.raciocinio;
+    }
+
+    const atualizado = await this.update(accountId, id, patch);
+
+    if (provisionado && (patch.model !== undefined || patch.raciocinio !== undefined)) {
+      await eventService.create({
+        accountId,
+        eventType: 'agente.modelo_alterado_na_tela',
+        actorType: actorId ? 'user' : 'system',
+        actorId,
+        entityType: 'ai_agent',
+        entityId: id,
+        payload: {
+          antes: { model: current.model, raciocinio: current.raciocinio },
+          depois: { model: atualizado.model, raciocinio: atualizado.raciocinio },
+          specVersao: current.specVersao,
+        },
+      });
+    }
+    return atualizado;
   }
 
   async delete(accountId: string, id: string) {
@@ -392,6 +457,19 @@ class AiAgentService {
         throw new ValidationError(`raciocinio precisa ser um de: ${ESFORCOS_DE_RACIOCINIO.join(', ')}`);
       }
       data.raciocinio = input.raciocinio;
+    }
+
+    // E1.3: modelo + raciocínio (+ ferramentas) conferidos contra a tabela de capacidades, também no
+    // PATCH manual. Vale para o par EFETIVO: trocar só o modelo não pode deixar um nível que ele recusa.
+    if (input.raciocinio !== undefined || input.model !== undefined) {
+      await exigirRaciocinioValido({
+        provider:
+          ((data.provider as AiProviderName | undefined) ?? (current?.provider as AiProviderName | undefined)) ?? 'openai',
+        model: 'model' in data ? (data.model as string | null) : (current?.model ?? null),
+        raciocinio: 'raciocinio' in data ? (data.raciocinio as string | null) : (current?.raciocinio ?? null),
+        usaFerramentas: true,
+        campo: 'raciocinio',
+      });
     }
 
     if (input.temperature !== undefined) {
@@ -509,6 +587,78 @@ class AiAgentService {
   // ============================================
 
   async run(input: RunAgentInput): Promise<RunAgentResult> {
+    if (!input.tratarErroDeModelo) return this.rodar(input);
+    try {
+      return await this.rodar(input);
+    } catch (err) {
+      const motivo = classificarErroDeModelo(err);
+      if (!motivo) throw err;
+      return this.resultadoDeFalhaDeModelo(input, motivo, err);
+    }
+  }
+
+  /**
+   * O modelo do agente não respondeu por culpa DELE (descontinuado, parâmetro
+   * recusado). Em vez de silêncio: rastro + aviso aos admins e um resultado
+   * que manda o lead para a equipe — o fluxo envia a mensagem de transferência.
+   */
+  private async resultadoDeFalhaDeModelo(
+    input: RunAgentInput,
+    motivo: MotivoDeErroDeModelo,
+    err: unknown
+  ): Promise<RunAgentResult> {
+    const erro = err instanceof Error ? err.message : String(err);
+    const agent = await prisma.aiAgent
+      .findFirst({ where: { id: input.agentId, accountId: input.accountId } })
+      .catch(() => null);
+    const provider = ((agent?.provider as AiProviderName | undefined) ?? 'openai') as AiProviderName;
+    const model = agent?.model ?? '';
+    try {
+      const { registrarFalhaDeModelo } = await import('./modelos-alerta.service');
+      await registrarFalhaDeModelo({
+        accountId: input.accountId,
+        agentId: input.agentId,
+        agente: agent?.name ?? input.agentId,
+        model: model || '(padrão do provedor)',
+        motivo,
+        erro,
+        conversationId: input.conversationId,
+        // Simulador e modo sombra não são lead de verdade: rastro sim, push não.
+        avisar: input.shadow !== true,
+      });
+    } catch (e) {
+      logger.error('[ai-agent] não foi possível registrar a falha do modelo', {
+        error: e instanceof Error ? e.message : String(e),
+      });
+    }
+    return {
+      text: '',
+      efeitos: {},
+      structured: { rota: 'humano', transferir_para_humano: true, mensagem_de_resposta: '' },
+      checagemDeSaida: null,
+      toolCalls: [],
+      execucoesDeFerramentas: [],
+      hits: [],
+      usage: {
+        inputTokens: 0,
+        outputTokens: 0,
+        usdEstimate: 0,
+        priced: true,
+        entrada: 0,
+        entradaCache: 0,
+        saida: 0,
+        custo: { entrada: 0, entradaCache: 0, saida: 0, total: 0 },
+      },
+      model,
+      provider,
+      attempts: 0,
+      rota: 'humano',
+      motivoTransferencia: motivo,
+      erroDoModelo: erro.slice(0, 300),
+    };
+  }
+
+  private async rodar(input: RunAgentInput): Promise<RunAgentResult> {
     const prazoEm = input.prazoEm ?? Date.now() + PRAZO_DO_TURNO_MS;
     const prazoEstourou = () => Date.now() > prazoEm;
 
@@ -754,7 +904,7 @@ class AiAgentService {
     for (const t of httpTools) tools.push(definicaoDaHttpTool(t));
     tools.push(...ferramentasDeAgenda);
 
-    const usageTotal: ChatUsage = { inputTokens: 0, outputTokens: 0, usdEstimate: 0, priced: true };
+    const usageTotal: ChatUsage = usageVazio();
     const allToolCalls: ChatToolCall[] = [];
     const execucoes: ExecucaoDeFerramenta[] = [];
     const efeitos: Record<string, unknown> = {};
@@ -773,10 +923,7 @@ class AiAgentService {
         maxTokens: agent.maxTokens,
         reasoningEffort: (agent.raciocinio as ReasoningEffort | null) ?? null,
       });
-      usageTotal.inputTokens += res.usage.inputTokens;
-      usageTotal.outputTokens += res.usage.outputTokens;
-      usageTotal.usdEstimate += res.usage.usdEstimate;
-      if (!res.usage.priced) usageTotal.priced = false;
+      somarUsage(usageTotal, res.usage);
       return res;
     };
 
@@ -891,7 +1038,7 @@ class AiAgentService {
             pendentes: res.toolCalls.map((c) => c.name),
           }
         );
-        messages.push({ role: 'assistant', content: res.text, toolCalls: res.toolCalls });
+        messages.push({ role: 'assistant', content: res.text, toolCalls: res.toolCalls, estado: res.estado });
         for (const call of res.toolCalls) {
           messages.push({ role: 'tool', content: semPrazo ? AVISO_DE_PRAZO : AVISO_DE_TETO, toolCallId: call.id });
         }
@@ -899,7 +1046,7 @@ class AiAgentService {
         break;
       }
 
-      messages.push({ role: 'assistant', content: res.text, toolCalls: res.toolCalls });
+      messages.push({ role: 'assistant', content: res.text, toolCalls: res.toolCalls, estado: res.estado });
 
       for (const call of res.toolCalls) {
         // O prazo acabou no meio da rodada (uma ferramenta lenta): as que

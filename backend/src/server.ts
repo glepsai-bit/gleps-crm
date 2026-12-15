@@ -30,6 +30,7 @@ import { metricsCollector } from './services/metrics-collector';
 import { emailService } from './services/email.service';
 import { whatsappRateLimitService } from './services/whatsapp-rate-limit.service';
 import { aquecimentoService } from './services/aquecimento.service';
+import { rodarJobDeModelos } from './services/modelos-alerta.service';
 import { iniciarWorkerDeDisparos } from './services/disparo.worker';
 import { webhookOutboundService } from './services/webhook-outbound.service';
 import { slaService } from './services/sla.service';
@@ -144,6 +145,25 @@ async function bootstrap() {
       }
     }, AQUECIMENTO_CRON_INTERVAL_MS);
     logger.info(`🔥 Aquecimento cron started (60s tick)`);
+  }
+
+  // E1.5 — alerta de modelo descontinuado. A checagem é horária, mas a vez do
+  // dia é uma linha em motor_leases (23 h): só uma réplica roda, uma vez por dia.
+  // A primeira checagem sai 90 s após o boot, para o deploy já mostrar o alerta.
+  {
+    const rodarModelos = async () => {
+      try {
+        const r = await rodarJobDeModelos();
+        if (!('pulado' in r)) {
+          logger.info(`🧭 Alerta de modelos: ${r.agentes} agentes, ${r.alertas} em alerta, ${r.novos} novos`);
+        }
+      } catch (err) {
+        logger.error('Alerta de modelos cron error:', err);
+      }
+    };
+    setTimeout(rodarModelos, 90 * 1000);
+    setInterval(rodarModelos, 60 * 60 * 1000);
+    logger.info('🧭 Alerta de modelos cron started (diário, checagem horária)');
   }
 
   // Disparos — worker da fila no banco (15 s, advisory lock: seguro com réplicas).

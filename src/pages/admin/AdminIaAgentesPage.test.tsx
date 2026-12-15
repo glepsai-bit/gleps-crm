@@ -25,6 +25,7 @@ vi.mock('@/services/ai.backend.service', () => ({
 }));
 
 const { avisar } = vi.hoisted(() => ({ avisar: vi.fn() }));
+vi.mock('@/contexts/AuthContext', () => ({ useAuth: () => ({ user: { role: 'admin' } }) }));
 vi.mock('@/hooks/use-toast', () => ({ useToast: () => ({ toast: avisar }) }));
 
 const servico = vi.mocked(aiService);
@@ -167,7 +168,9 @@ describe('modelo e raciocínio no diálogo do agente', () => {
     await salvar(servico.updateAgent);
 
     expect(servico.updateAgent.mock.calls.at(-1)?.[0]).toBe('a1');
-    expect(enviado(servico.updateAgent)).toMatchObject({ model: 'gpt-5.1', raciocinio: 'medium' });
+    // E8.1: nada mudou em modelo/raciocínio, então nenhum dos dois vai no PATCH.
+    expect(enviado(servico.updateAgent)).not.toHaveProperty('model');
+    expect(enviado(servico.updateAgent)).not.toHaveProperty('raciocinio');
   });
 
   it('o padrão do provedor mostra o id real e salva model: null', async () => {

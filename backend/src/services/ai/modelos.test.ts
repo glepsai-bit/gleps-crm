@@ -24,7 +24,7 @@ vi.mock('../../utils/logger', () => ({
   logger: { warn: vi.fn(), info: vi.fn(), error: vi.fn(), debug: vi.fn() },
 }));
 
-import { validarModelo, exigirModeloValido, invalidarCacheDeModelos, __limparCacheDeModelos } from './modelos';
+import { validarModelo, exigirModeloValido, invalidarCacheDeModelos, __limparCacheDeModelos, modelosDaConta } from './modelos';
 import { AiKeyMissingError } from './client-factory';
 
 const ACC = 'acc-1';
@@ -140,5 +140,82 @@ describe('exigirModeloValido', () => {
     await expect(exigirModeloValido({ accountId: ACC, provider: 'openai', model: 'nope' })).rejects.toThrow(/Modelo "nope" não existe ou a chave não tem acesso/);
     const r = await exigirModeloValido({ accountId: ACC, provider: 'openai', model: 'gpt-4.1' });
     expect(r.verificado).toBe(true);
+  });
+});
+
+/*
+  E1.3 — modelo + raciocínio + ferramentas conferidos contra a tabela de capacidades.
+  A combinação que a API recusaria é 400 no provisionamento, nunca na conversa com o lead.
+*/
+describe('raciocínio x modelo (E1.3)', () => {
+  const pedir = (model: string, raciocinio: string | null, extra: Record<string, unknown> = {}) =>
+    exigirModeloValido({ accountId: ACC, provider: 'openai', model, raciocinio, usaFerramentas: true, campoRaciocinio: 'agente.raciocinio', ...extra });
+
+  beforeEach(() => {
+    listMock.mockResolvedValue(pagina(['gpt-4.1', 'gpt-5.2', 'gpt-5.4-mini', 'gpt-6-luna', 'gpt-6.1-terra', 'gpt-5-mini', 'gpt-9-novo']));
+  });
+
+  it('gpt-5.4-mini com "low" + ferramentas: 400 no campo agente.raciocinio, com os níveis aceitos', async () => {
+    const err = await pedir('gpt-5.4-mini', 'low').catch((e) => e);
+    expect(err.statusCode).toBe(400);
+    expect(err.code).toBe('VALIDATION_ERROR');
+    expect(err.message).toContain('agente.raciocinio');
+    expect(err.message).toContain('gpt-5.4-mini');
+    expect(err.message).toContain('Níveis aceitos: none');
+    expect(err.details).toMatchObject({ campo: 'agente.raciocinio', raciocinioComFerramentas: 'responses' });
+  });
+
+  it('gpt-5.4-mini com "none" ou sem o campo passa; com "low" passa quando o motor for Responses', async () => {
+    await expect(pedir('gpt-5.4-mini', 'none')).resolves.toBeDefined();
+    await expect(pedir('gpt-5.4-mini', null)).resolves.toBeDefined();
+    await expect(pedir('gpt-5.4-mini', 'low', { motor: 'responses' })).resolves.toBeDefined();
+    await expect(pedir('gpt-5.4-mini', 'low', { usaFerramentas: false })).resolves.toBeDefined();
+  });
+
+  it('gpt-5.2 e gpt-6-luna aceitam low com ferramentas; gpt-6-luna aceita max', async () => {
+    await expect(pedir('gpt-5.2', 'low')).resolves.toBeDefined();
+    await expect(pedir('gpt-6-luna', 'low')).resolves.toBeDefined();
+    await expect(pedir('gpt-6.1-terra', 'max')).resolves.toBeDefined();
+  });
+
+  it('nível que o modelo não tem é 400 com a lista (sem conversão minimal -> low); modelo que não raciocina recusa o campo', async () => {
+    const e1 = await pedir('gpt-5.2', 'minimal').catch((e) => e);
+    expect(e1.statusCode).toBe(400);
+    expect(e1.message).toMatch(/não aceita raciocinio "minimal"/);
+    expect(e1.message).toContain('none, low, medium, high, xhigh');
+    const e2 = await pedir('gpt-4.1', 'low').catch((e) => e);
+    expect(e2.statusCode).toBe(400);
+    expect(e2.message).toMatch(/não aceita nível de raciocínio/);
+    await expect(pedir('gpt-5-mini', 'minimal')).resolves.toBeDefined();
+  });
+
+  it('modelo fora da tabela: padrão seguro — "none" passa, "low" com ferramentas é recusado', async () => {
+    await expect(pedir('gpt-9-novo', 'none')).resolves.toBeDefined();
+    const err = await pedir('gpt-9-novo', 'low').catch((e) => e);
+    expect(err.statusCode).toBe(400);
+    expect(err.details.cadastrado).toBe(false);
+  });
+});
+
+describe('modelosDaConta', () => {
+  it('cruza a lista da chave com a tabela: disponível, indisponível e fora da tabela (padrão seguro)', async () => {
+    listMock.mockResolvedValue(pagina(['gpt-4.1', 'gpt-4.1-2025-04-14', 'gpt-6-luna', 'gpt-9-novo', 'text-embedding-3-small', 'whisper-1']));
+    const lista = await modelosDaConta(ACC);
+    const por = Object.fromEntries(lista.map((m) => [m.model, m]));
+    expect(por['gpt-4.1']).toMatchObject({ disponivelNaChave: true, capacidades: { cadastrado: true, precoEntrada: 2 } });
+    expect(por['gpt-6-luna'].disponivelNaChave).toBe(true);
+    expect(por['gpt-9-novo']).toMatchObject({ disponivelNaChave: true, capacidades: { cadastrado: false } });
+    expect(por['gpt-5-mini']).toMatchObject({ disponivelNaChave: false });
+    expect(por['gpt-4.1-2025-04-14']).toBeUndefined();
+    expect(por['text-embedding-3-small']).toBeUndefined();
+    expect(por['whisper-1']).toBeUndefined();
+    expect(por['claude-opus-5']).toBeUndefined();
+  });
+
+  it('sem chave: devolve a tabela com disponivelNaChave null', async () => {
+    resolveKeyMock.mockRejectedValue(new AiKeyMissingError('openai'));
+    const lista = await modelosDaConta(ACC);
+    expect(lista.length).toBeGreaterThan(10);
+    expect(lista.every((m) => m.disponivelNaChave === null)).toBe(true);
   });
 });

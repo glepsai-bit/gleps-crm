@@ -1,6 +1,7 @@
 import { Response, NextFunction } from 'express';
 import { z } from 'zod';
 import { aiAgentService, AVAILABLE_TOOLS } from '../services/ai-agent.service';
+import { alertasDaConta, alertasDoAgente } from '../services/modelos-alerta.service';
 import { knowledgeService } from '../services/knowledge.service';
 import { hasProvider } from '../services/ai/client-factory';
 import { search as searchKnowledge } from '../services/ai/knowledge-index';
@@ -27,7 +28,7 @@ const agentCreateSchema = z.object({
   model: z.string().max(80).optional().nullable(),
   temperature: z.number().min(0).max(2).optional(),
   // ETAPA G — esforço de raciocínio (gpt-5*, o1*, o3*, o4*). null = padrão.
-  raciocinio: z.enum(['minimal', 'low', 'medium', 'high']).optional().nullable(),
+  raciocinio: z.enum(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']).optional().nullable(),
   maxTokens: z.number().int().min(64).max(32_000).optional(),
   historyLimit: z.number().int().min(0).max(60).optional(),
   knowledgeBaseId: z.string().uuid().optional().nullable(),
@@ -148,7 +149,11 @@ export class AiController {
 
   async listAgents(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
     try {
-      res.json({ data: await aiAgentService.list(req.user!.accountId!) });
+      const accountId = req.user!.accountId!;
+      const [agentes, alertas] = await Promise.all([aiAgentService.list(accountId), alertasDaConta(accountId)]);
+      res.json({
+        data: agentes.map((a) => ({ ...a, alertasModelo: alertas.filter((x) => x.agentId === a.id) })),
+      });
     } catch (error) {
       next(error);
     }
@@ -156,7 +161,10 @@ export class AiController {
 
   async getAgent(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
     try {
-      res.json({ data: await aiAgentService.get(req.user!.accountId!, (req.params.id as string)) });
+      const accountId = req.user!.accountId!;
+      const id = req.params.id as string;
+      const agent = await aiAgentService.get(accountId, id);
+      res.json({ data: { ...agent, alertasModelo: await alertasDoAgente(accountId, id) } });
     } catch (error) {
       next(error);
     }
@@ -175,7 +183,14 @@ export class AiController {
   async updateAgent(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
     try {
       const body = agentUpdateSchema.parse(req.body);
-      const agent = await aiAgentService.update(req.user!.accountId!, (req.params.id as string), body);
+      // E8.1: caminho manual — não troca modelo/raciocínio por campo vazio e
+      // audita a mudança explícita em agente provisionado.
+      const agent = await aiAgentService.updateManual(
+        req.user!.accountId!,
+        (req.params.id as string),
+        body,
+        req.user!.id
+      );
       res.json({ data: agent });
     } catch (error) {
       next(error);

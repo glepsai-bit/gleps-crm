@@ -16,13 +16,14 @@ import type Anthropic from '@anthropic-ai/sdk';
 import { getOpenAI, getAnthropic, type AiProviderName } from './client-factory';
 import { logger } from '../../utils/logger';
 import { AppError } from '../../utils/errors';
+import { capacidadesDe, custoDe, DEFAULT_MODEL, NIVEIS_DE_RACIOCINIO, type Capacidades, type NivelRaciocinio } from './capacidades';
+import type { ChatUsage } from './usage';
+import { motorEfetivo, type MotorDeChamada } from './motor';
+import { chatResponses } from './responses';
 
 const DEFAULT_TIMEOUT_MS = 60_000;
 
-export const DEFAULT_MODEL: Record<AiProviderName, string> = {
-  openai: 'gpt-4o-mini',
-  anthropic: 'claude-haiku-4-5-20251001',
-};
+export { DEFAULT_MODEL };
 
 export interface ChatToolDef {
   name: string;
@@ -44,11 +45,13 @@ export interface ChatMessage {
   toolCalls?: ChatToolCall[];
   /** role='tool' — id da chamada que este resultado responde */
   toolCallId?: string;
+  /** role='assistant': `ChatResult.estado` da chamada que gerou esta mensagem, devolvido como veio (motor Responses: raciocínio dentro do turno). */
+  estado?: unknown;
 }
 
-/** Esforço de raciocínio dos modelos que raciocinam (gpt-5*, o1*, o3*, o4*). */
-export type ReasoningEffort = 'minimal' | 'low' | 'medium' | 'high';
-export const REASONING_EFFORTS: readonly ReasoningEffort[] = ['minimal', 'low', 'medium', 'high'];
+/** Esforço de raciocínio ('none' a 'max'); quais níveis cada modelo aceita vem da tabela modelos_ia. */
+export type ReasoningEffort = NivelRaciocinio;
+export const REASONING_EFFORTS: readonly ReasoningEffort[] = NIVEIS_DE_RACIOCINIO;
 
 export interface ChatRequest {
   accountId: string;
@@ -62,9 +65,9 @@ export interface ChatRequest {
   temperature?: number;
   maxTokens?: number;
   /**
-   * Só vale pros modelos de raciocínio (ver `ehModeloDeRaciocinio`). Pros
-   * outros é ignorado em silêncio — mandar `reasoning_effort` pro gpt-4.1 é
-   * 400 na OpenAI.
+   * Só vai pro modelo cuja tabela (`niveisRaciocinio`) lista o nível; pros
+   * outros o campo é omitido — mandar `reasoning_effort` pro gpt-4.1 é 400.
+   * A recusa explícita é da validação no provisionamento/PATCH, não daqui.
    */
   reasoningEffort?: ReasoningEffort | null;
   /**
@@ -73,16 +76,13 @@ export interface ChatRequest {
    * rodada final quando o teto de ferramentas estourou.
    */
   toolChoice?: 'auto' | 'none';
+  /** Força o motor desta chamada (agente/simulação); omitido = flag da conta/global (ai/motor.ts). Só OpenAI tem Responses. */
+  motor?: MotorDeChamada;
   timeoutMs?: number;
 }
 
-export interface ChatUsage {
-  inputTokens: number;
-  outputTokens: number;
-  usdEstimate: number;
-  /** false quando o modelo não está na tabela de preços — o custo é 0 e não deve virar cobrança. */
-  priced: boolean;
-}
+export type { ChatUsage } from './usage';
+export { usageVazio, somarUsage } from './usage';
 
 export interface ChatResult {
   text: string;
@@ -91,116 +91,51 @@ export interface ChatResult {
   provider: AiProviderName;
   usage: ChatUsage;
   finishReason: string;
+  /** Estado opaco para devolver em `ChatMessage.estado` da mensagem assistant que carrega estes toolCalls (motor Responses). */
+  estado?: unknown;
 }
 
 // ============================================
-// Preços (USD por 1M tokens)
+// Custo e parâmetros: tudo vem da tabela `modelos_ia` (ai/capacidades.ts)
 // ============================================
-// Só entram modelos com preço confirmado. Modelo fora da tabela devolve
-// priced:false em vez de um número inventado — custo estimado errado é pior
-// que custo ausente, porque vira teto de gasto e cobrança pro cliente.
-export const PRICING: Record<string, { input: number; output: number }> = {
-  // Anthropic
-  'claude-opus-5': { input: 5, output: 25 },
-  'claude-opus-4-8': { input: 5, output: 25 },
-  'claude-sonnet-5': { input: 3, output: 15 },
-  'claude-haiku-4-5': { input: 1, output: 5 },
-  // OpenAI — preços públicos (USD por 1M tokens) da tabela da OpenAI.
-  'gpt-4o-mini': { input: 0.15, output: 0.6 },
-  'gpt-4o': { input: 2.5, output: 10 },
-  'gpt-4.1': { input: 2, output: 8 },
-  'gpt-4.1-mini': { input: 0.4, output: 1.6 },
-  'gpt-4.1-nano': { input: 0.1, output: 0.4 },
-  'gpt-5': { input: 1.25, output: 10 },
-  'gpt-5-mini': { input: 0.25, output: 2 },
-  'gpt-5-nano': { input: 0.05, output: 0.4 },
-  'o4-mini': { input: 1.1, output: 4.4 },
-};
 
-/** O que pode vir depois do nome na tabela: só o carimbo de versão ('-20251001', '-2025-04-14', '-latest'). */
-const SUFIXO_DE_VERSAO = /^-(latest|\d{8}|\d{4}-\d{2}-\d{2})$/;
-
-/**
- * Casa 'claude-haiku-4-5-20251001' com a entrada 'claude-haiku-4-5' — e
- * 'gpt-4.1-mini-2025-04-14' com 'gpt-4.1-mini', NÃO com 'gpt-4.1' (o mini seria
- * cobrado como o grande, 5x). O prefixo só vale com FRONTEIRA: o resto do nome
- * tem de ser um carimbo de versão. 'gpt-5.1-mini' ou 'gpt-5-pro' NÃO são o
- * 'gpt-5' — têm outro preço, e sem entrada na tabela voltam null (priced:false).
- */
-export function priceFor(model: string): { input: number; output: number } | null {
-  if (PRICING[model]) return PRICING[model];
-  const chave = Object.keys(PRICING).find((k) => model.startsWith(k) && SUFIXO_DE_VERSAO.test(model.slice(k.length)));
-  return chave ? PRICING[chave] : null;
-}
-
-function estimateCost(model: string, inputTokens: number, outputTokens: number): ChatUsage {
-  const p = priceFor(model);
-  if (!p) {
-    logger.warn('[ai/chat] modelo sem preço na tabela — custo não estimado', { model });
-    return { inputTokens, outputTokens, usdEstimate: 0, priced: false };
+function montarUsage(caps: Capacidades, uso: { entrada: number; entradaCache: number; saida: number }): ChatUsage {
+  const custo = custoDe(caps, uso);
+  if (!custo) {
+    logger.warn('[ai/chat] modelo sem preço na tabela — custo não estimado', { model: caps.model });
   }
   return {
-    inputTokens,
-    outputTokens,
-    usdEstimate: (inputTokens * p.input + outputTokens * p.output) / 1_000_000,
-    priced: true,
+    inputTokens: uso.entrada + uso.entradaCache,
+    outputTokens: uso.saida,
+    usdEstimate: custo?.total ?? 0,
+    priced: custo !== null,
+    entrada: uso.entrada,
+    entradaCache: uso.entradaCache,
+    saida: uso.saida,
+    custo,
   };
 }
 
 /**
- * Modelos que REJEITAM `temperature` com HTTP 400.
- *
- * Claude Opus 4.7+ e a família 5 removeram os parâmetros de sampling. Mandar
- * temperature pra eles não é "ignorado": derruba a requisição inteira. Como a
- * temperatura é um campo editável do agente na tela, o usuário pode salvar 0.7,
- * trocar o modelo pra Opus 5 e quebrar o atendimento sem nenhuma pista — por
- * isso o filtro é aqui, no adapter, e não na validação do formulário.
- */
-const NO_SAMPLING_PREFIXES = [
-  'claude-opus-5',
-  'claude-opus-4-8',
-  'claude-opus-4-7',
-  'claude-sonnet-5',
-  'claude-fable-5',
-  'claude-mythos-5',
-];
-
-/**
- * Modelos de RACIOCÍNIO da OpenAI: TODO gpt-5* (gpt-5, 5-mini, 5.1, 5.2, 5.4-mini…) e a série
- * o1..o9. Têm três diferenças de contrato, e cada uma é 400 se ignorada: `max_tokens` virou
- * `max_completion_tokens`, `temperature` não existe, e `reasoning_effort` passa a ser aceito
- * (menos no `-chat`, ver `esforcoDeRaciocinio`). O piloto com gpt-5 quebrava exatamente aqui.
- */
-const MODELO_DE_RACIOCINIO = /^(gpt-5|o[1-9])/;
-
-export function ehModeloDeRaciocinio(model: string): boolean {
-  return MODELO_DE_RACIOCINIO.test(model.trim().toLowerCase());
-}
-
-/**
- * O `reasoning_effort` que o modelo aceita, ou undefined (não manda o campo).
- * Os `-chat` (gpt-5-chat-latest) não raciocinam e recusam o campo. 'minimal' só existe no gpt-5
- * original: o 5.1+ e a série o* devolvem 400 — 'low' é o mais perto.
- */
-function esforcoDeRaciocinio(model: string, pedido: ReasoningEffort | null | undefined): ReasoningEffort | undefined {
-  const m = model.trim().toLowerCase();
-  if (!pedido || m.includes('-chat')) return undefined;
-  if (pedido === 'minimal' && !/^gpt-5(?!\.)/.test(m)) return 'low';
-  return pedido;
-}
-
-/**
- * Teto de `max_completion_tokens` nos modelos de raciocínio: o orçamento inclui os tokens de
- * PENSAR, que o lead nunca vê. O limite do agente (1024) é o da RESPOSTA — então vai 4x, com piso
- * de 8192; com 2048 o gpt-5 ainda gastava tudo pensando e devolvia `finish_reason: length` com
- * texto vazio.
+ * Teto de `max_completion_tokens` nos modelos que contam os tokens de PENSAR no limite: o limite
+ * do agente (1024) é o da RESPOSTA — então vai 4x, com piso de 8192; com 2048 o gpt-5 ainda
+ * gastava tudo pensando e devolvia `finish_reason: length` com texto vazio.
  */
 const PISO_COMPLETION_RACIOCINIO = 8192;
 const FATOR_COMPLETION_RACIOCINIO = 4;
 
-export function acceptsTemperature(model: string): boolean {
-  if (ehModeloDeRaciocinio(model)) return false;
-  return !NO_SAMPLING_PREFIXES.some((p) => model.startsWith(p));
+/** O `reasoning_effort` que o modelo aceita, ou undefined (não manda o campo). */
+function esforcoDeRaciocinio(caps: Capacidades, pedido: ReasoningEffort | null | undefined): ReasoningEffort | undefined {
+  if (!pedido) return undefined;
+  if (!caps.niveisRaciocinio.includes(pedido)) {
+    logger.warn('[ai/chat] nível de raciocínio fora da tabela do modelo — campo omitido', {
+      model: caps.model,
+      pedido,
+      aceitos: caps.niveisRaciocinio,
+    });
+    return undefined;
+  }
+  return pedido;
 }
 
 // ============================================
@@ -211,8 +146,14 @@ export async function chat(req: ChatRequest): Promise<ChatResult> {
   const model = req.model?.trim() || DEFAULT_MODEL[req.provider];
   const timeoutMs = req.timeoutMs ?? DEFAULT_TIMEOUT_MS;
 
-  if (req.provider === 'anthropic') return chatAnthropic(req, model, timeoutMs);
-  if (req.provider === 'openai') return chatOpenAI(req, model, timeoutMs);
+  if (req.provider === 'anthropic') return chatAnthropic(req, model, timeoutMs, await capacidadesDe(model, 'anthropic'));
+  if (req.provider === 'openai') {
+    const caps = await capacidadesDe(model, 'openai');
+    if (motorEfetivo({ accountId: req.accountId, motor: req.motor }) === 'responses') {
+      return chatResponses(req, model, timeoutMs, caps);
+    }
+    return chatOpenAI(req, model, timeoutMs, caps);
+  }
   throw new AppError(`Provider de IA desconhecido: ${req.provider}`, 400);
 }
 
@@ -223,7 +164,8 @@ export async function chat(req: ChatRequest): Promise<ChatResult> {
 async function chatOpenAI(
   req: ChatRequest,
   model: string,
-  timeoutMs: number
+  timeoutMs: number,
+  caps: Capacidades
 ): Promise<ChatResult> {
   const client = await getOpenAI(req.accountId, timeoutMs);
 
@@ -249,19 +191,19 @@ async function chatOpenAI(
   }
 
   const body: OpenAI.Chat.ChatCompletionCreateParamsNonStreaming = { model, messages };
-  const raciocina = ehModeloDeRaciocinio(model);
-  if (raciocina) {
+  // Parâmetros por capacidade (tabela), nunca por prefixo do nome.
+  if (caps.parametroLimite === 'max_completion_tokens') {
     body.max_completion_tokens = Math.max(
       (req.maxTokens ?? 1024) * FATOR_COMPLETION_RACIOCINIO,
       PISO_COMPLETION_RACIOCINIO
     );
-    const esforco = esforcoDeRaciocinio(model, req.reasoningEffort);
-    if (esforco) body.reasoning_effort = esforco;
-    // temperature NÃO vai: o modelo rejeita a requisição inteira.
   } else {
     body.max_tokens = req.maxTokens ?? 1024;
-    if (req.temperature !== undefined) body.temperature = req.temperature;
   }
+  if (caps.aceitaTemperature && req.temperature !== undefined) body.temperature = req.temperature;
+  const esforco = esforcoDeRaciocinio(caps, req.reasoningEffort);
+  // O SDK ainda tipa só até 'high'; a tabela (modelos_ia) é a fonte dos níveis aceitos.
+  if (esforco) body.reasoning_effort = esforco as OpenAI.Chat.ChatCompletionCreateParams['reasoning_effort'];
   if (req.tools?.length) {
     body.tools = req.tools.map((t) => ({
       type: 'function' as const,
@@ -284,12 +226,14 @@ async function chatOpenAI(
 
   let res = await client.chat.completions.create(body);
   let choice = res.choices[0];
-  let tokensDeEntrada = res.usage?.prompt_tokens ?? 0;
+  // prompt_tokens INCLUI os tokens em cache; separa para cobrar cada um no seu preço.
+  let tokensEmCache = res.usage?.prompt_tokens_details?.cached_tokens ?? 0;
+  let tokensDeEntrada = (res.usage?.prompt_tokens ?? 0) - tokensEmCache;
   let tokensDeSaida = res.usage?.completion_tokens ?? 0;
 
   // O raciocínio comeu o orçamento todo e não sobrou resposta (`length` com texto vazio): UMA nova
   // tentativa, pensando pouco e com o dobro de espaço. O que a primeira gastou é custo de verdade.
-  if (raciocina && choice?.finish_reason === 'length' && !(choice.message?.content ?? '').trim()) {
+  if (body.max_completion_tokens !== undefined && choice?.finish_reason === 'length' && !(choice.message?.content ?? '').trim()) {
     logger.warn('[ai/chat] raciocínio esgotou o limite sem resposta — repetindo uma vez com esforço baixo', {
       model,
       limite: body.max_completion_tokens,
@@ -298,11 +242,13 @@ async function chatOpenAI(
       ...body,
       max_completion_tokens: (body.max_completion_tokens ?? PISO_COMPLETION_RACIOCINIO) * 2,
     };
-    const esforcoBaixo = esforcoDeRaciocinio(model, 'low');
+    const esforcoBaixo = caps.niveisRaciocinio.includes('low') ? ('low' as const) : undefined;
     if (esforcoBaixo) segunda.reasoning_effort = esforcoBaixo;
     res = await client.chat.completions.create(segunda);
     choice = res.choices[0];
-    tokensDeEntrada += res.usage?.prompt_tokens ?? 0;
+    const emCache2 = res.usage?.prompt_tokens_details?.cached_tokens ?? 0;
+    tokensEmCache += emCache2;
+    tokensDeEntrada += (res.usage?.prompt_tokens ?? 0) - emCache2;
     tokensDeSaida += res.usage?.completion_tokens ?? 0;
   }
   const rawCalls = choice?.message?.tool_calls ?? [];
@@ -320,7 +266,7 @@ async function chatOpenAI(
       })),
     model: res.model || model,
     provider: 'openai',
-    usage: estimateCost(res.model || model, tokensDeEntrada, tokensDeSaida),
+    usage: montarUsage(caps, { entrada: tokensDeEntrada, entradaCache: tokensEmCache, saida: tokensDeSaida }),
     finishReason: choice?.finish_reason ?? 'unknown',
   };
 }
@@ -332,7 +278,8 @@ async function chatOpenAI(
 async function chatAnthropic(
   req: ChatRequest,
   model: string,
-  timeoutMs: number
+  timeoutMs: number,
+  caps: Capacidades
 ): Promise<ChatResult> {
   const client = await getAnthropic(req.accountId, timeoutMs);
 
@@ -376,8 +323,8 @@ async function chatAnthropic(
     messages,
   };
   if (req.system) body.system = req.system;
-  // Ver NO_SAMPLING_PREFIXES: mandar temperature pros modelos novos é 400.
-  if (req.temperature !== undefined && acceptsTemperature(model)) {
+  // Opus 4.7+/família 5 removeram o sampling: mandar temperature é 400 (aceitaTemperature da tabela).
+  if (req.temperature !== undefined && caps.aceitaTemperature) {
     body.temperature = req.temperature;
   }
   if (req.tools?.length) {
@@ -450,11 +397,12 @@ async function chatAnthropic(
     toolCalls,
     model: res.model || model,
     provider: 'anthropic',
-    usage: estimateCost(
-      res.model || model,
-      res.usage?.input_tokens ?? 0,
-      res.usage?.output_tokens ?? 0
-    ),
+    // Na Anthropic `input_tokens` já EXCLUI o cache; a escrita no cache entra como entrada normal.
+    usage: montarUsage(caps, {
+      entrada: (res.usage?.input_tokens ?? 0) + (res.usage?.cache_creation_input_tokens ?? 0),
+      entradaCache: res.usage?.cache_read_input_tokens ?? 0,
+      saida: res.usage?.output_tokens ?? 0,
+    }),
     finishReason: res.stop_reason ?? 'unknown',
   };
 }

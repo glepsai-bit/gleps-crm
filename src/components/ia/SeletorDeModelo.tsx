@@ -6,9 +6,11 @@
  * São duas peças porque o nível de raciocínio só existe para alguns modelos, e
  * quem decide onde ele entra no layout (e se entra) é a tela:
  *  - `SeletorDeModelo`: o Select, o campo do id em "Outro modelo…" e o preço.
- *  - `SeletorDeRaciocinio`: Mínimo / Baixo / Médio / Alto.
+ *  - `SeletorDeRaciocinio`: Nenhum / Mínimo / Baixo / Médio / Alto / Muito alto / Máximo.
  */
 import { useRef, useState } from 'react';
+import { useQuery } from '@tanstack/react-query';
+import { useAuth } from '@/contexts/AuthContext';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import {
@@ -19,7 +21,7 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { cn } from '@/lib/utils';
-import type { AiProviderName, NivelDeRaciocinio } from '@/services/ai.backend.service';
+import { aiService, type AiProviderName, type NivelDeRaciocinio } from '@/services/ai.backend.service';
 import {
   MODELOS_IA,
   NIVEIS_DE_RACIOCINIO,
@@ -138,9 +140,32 @@ interface SeletorDeRaciocinioProps {
   onChange: (nivel: NivelDeRaciocinio) => void;
   id: string;
   compacto?: boolean;
+  /** O modelo escolhido: com ele, o super admin vê só os níveis que a tabela de capacidades aceita. */
+  model?: string;
 }
 
-export function SeletorDeRaciocinio({ valor, onChange, id, compacto = false }: SeletorDeRaciocinioProps) {
+/**
+ * Níveis que o modelo aceita, para o super admin (lê `GET /api/admin/modelos`).
+ * Demais usuários veem a lista completa; o backend recusa o inválido com 400.
+ */
+function useNiveisAceitos(model: string | undefined): NivelDeRaciocinio[] | null {
+  const { user } = useAuth();
+  const superAdmin = (user as { role?: string } | null)?.role === 'super_admin';
+  const q = useQuery({
+    queryKey: ['admin', 'modelos'],
+    queryFn: () => aiService.listModelosAdmin(),
+    enabled: superAdmin && !!model,
+    staleTime: 5 * 60_000,
+  });
+  const linha = q.data?.find((m) => m.model === model?.trim());
+  return linha && linha.niveisRaciocinio.length > 0 ? linha.niveisRaciocinio : null;
+}
+
+export function SeletorDeRaciocinio({ valor, onChange, id, compacto = false, model }: SeletorDeRaciocinioProps) {
+  const aceitos = useNiveisAceitos(model);
+  const niveis = aceitos
+    ? NIVEIS_DE_RACIOCINIO.filter((n) => aceitos.includes(n.valor) || n.valor === valor)
+    : NIVEIS_DE_RACIOCINIO;
   return (
     <div className="space-y-1.5">
       <Label htmlFor={id} className={compacto ? 'text-xs' : undefined}>
@@ -154,7 +179,7 @@ export function SeletorDeRaciocinio({ valor, onChange, id, compacto = false }: S
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
-          {NIVEIS_DE_RACIOCINIO.map((n) => (
+          {niveis.map((n) => (
             <SelectItem key={n.valor} value={n.valor}>
               {n.rotulo}
             </SelectItem>

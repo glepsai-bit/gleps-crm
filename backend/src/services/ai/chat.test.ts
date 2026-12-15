@@ -22,7 +22,8 @@ vi.mock('../../utils/logger', () => ({
   logger: { warn: vi.fn(), info: vi.fn(), error: vi.fn(), debug: vi.fn() },
 }));
 
-import { chat, acceptsTemperature, sanitizeSchemaForStrictOutput, ehModeloDeRaciocinio, priceFor } from './chat';
+import { chat, sanitizeSchemaForStrictOutput } from './chat';
+import { capacidadesDe, custoDe, invalidarCacheDeCapacidades } from './capacidades';
 
 const ACCOUNT = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
 
@@ -45,15 +46,15 @@ const bodyEnviado = () => createMock.mock.calls[0][0];
 type No = Record<string, unknown>;
 const prop = (schema: No, nome: string): No => (schema.properties as Record<string, No>)[nome];
 
-describe('acceptsTemperature', () => {
-  it('modelos que aceitam sampling', () => {
-    expect(acceptsTemperature('claude-haiku-4-5-20251001')).toBe(true);
-    expect(acceptsTemperature('gpt-4o-mini')).toBe(true);
+describe('aceitaTemperature (tabela modelos_ia)', () => {
+  it('modelos que aceitam sampling', async () => {
+    expect((await capacidadesDe('claude-haiku-4-5-20251001', 'anthropic')).aceitaTemperature).toBe(true);
+    expect((await capacidadesDe('gpt-4o-mini', 'openai')).aceitaTemperature).toBe(true);
   });
 
-  it('família 5 e Opus 4.7+ rejeitam — mandar temperature é 400', () => {
+  it('família 5 e Opus 4.7+ rejeitam — mandar temperature é 400', async () => {
     for (const m of ['claude-opus-5', 'claude-sonnet-5', 'claude-opus-4-8', 'claude-fable-5']) {
-      expect(acceptsTemperature(m)).toBe(false);
+      expect((await capacidadesDe(m, 'anthropic')).aceitaTemperature, m).toBe(false);
     }
   });
 });
@@ -80,19 +81,90 @@ describe('OpenAI — modelos de raciocínio', () => {
 
   const corpo = () => openaiCreate.mock.calls[0][0];
 
-  it('ehModeloDeRaciocinio reconhece a família, sem pegar gpt-4o nem gpt-4.1', () => {
-    for (const m of ['gpt-5', 'gpt-5-mini', 'gpt-5-nano', 'o1', 'o3-mini', 'o4-mini', 'GPT-5-mini']) {
-      expect(ehModeloDeRaciocinio(m), m).toBe(true);
+  it('capacidadesDe: gpt-4.1, gpt-5.2, gpt-5.4-mini, gpt-6-luna, gpt-6.1-terra, carimbo de versão e nome inventado', async () => {
+    const g41 = await capacidadesDe('gpt-4.1', 'openai');
+    expect(g41).toMatchObject({ aceitaTemperature: true, parametroLimite: 'max_tokens', niveisRaciocinio: [], cadastrado: true, descontinuaEm: '2027-01-14', precoEntrada: 2, precoEntradaCache: 0.5, precoSaida: 8 });
+    const g52 = await capacidadesDe('gpt-5.2', 'openai');
+    expect(g52).toMatchObject({ aceitaTemperature: false, parametroLimite: 'max_completion_tokens', raciocinioComFerramentas: 'chat' });
+    expect(g52.niveisRaciocinio).toContain('low');
+    const g54 = await capacidadesDe('gpt-5.4-mini', 'openai');
+    expect(g54).toMatchObject({ raciocinioComFerramentas: 'responses', precoEntrada: 0.75, precoEntradaCache: 0.075, precoSaida: 4.5 });
+    const luna = await capacidadesDe('gpt-6-luna', 'openai');
+    expect(luna).toMatchObject({ aceitaTemperature: false, parametroLimite: 'max_completion_tokens', precoEntrada: 0.1, precoSaida: 0.5 });
+    expect(luna.niveisRaciocinio).toEqual(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
+    expect(await capacidadesDe('gpt-6.1-terra', 'openai')).toMatchObject({ precoEntrada: 1, precoSaida: 5, cadastrado: true });
+    // carimbo de versão casa com o nome base; sufixo que não é versão NÃO casa
+    expect(await capacidadesDe('gpt-5-mini-2025-08-07', 'openai')).toMatchObject({ precoEntrada: 0.25, cadastrado: true });
+    expect(await capacidadesDe('gpt-4.1-mini-2025-04-14', 'openai')).toMatchObject({ precoEntrada: 0.4 });
+    expect(await capacidadesDe('gpt-5.1-mini', 'openai')).toMatchObject({ cadastrado: false, precoEntrada: null });
+    // fora da tabela: padrão seguro de raciocínio, sem preço
+    expect(await capacidadesDe('gpt-9-inventado', 'openai')).toMatchObject({
+      cadastrado: false,
+      aceitaTemperature: false,
+      parametroLimite: 'max_completion_tokens',
+      precoEntrada: null,
+      raciocinioComFerramentas: 'responses',
+    });
+  });
+
+  it('modelo novo na tabela vale sem deploy (invalida o cache)', async () => {
+    const { prismaTest } = await import('../../test/setup');
+    await prismaTest.modeloIa.create({ data: { model: 'gpt-7-teste', parametroLimite: 'max_tokens', aceitaTemperature: true, precoEntrada: 1, precoSaida: 2 } });
+    try {
+      invalidarCacheDeCapacidades();
+      expect(await capacidadesDe('gpt-7-teste', 'openai')).toMatchObject({ cadastrado: true, aceitaTemperature: true });
+    } finally {
+      await prismaTest.modeloIa.delete({ where: { model: 'gpt-7-teste' } });
+      invalidarCacheDeCapacidades();
     }
-    // Qualquer sufixo/versão do gpt-5 e toda a série o1..o9 — o piloto novo cai aqui, não na lista fixa.
-    for (const m of ['gpt-5.1', 'gpt-5.2', 'gpt-5.4-mini', 'gpt-5.1-codex', 'gpt-5-chat-latest', 'gpt-5-2025-08-07', 'o3-pro', 'o1-preview', 'o4-mini-2025-04-16']) {
-      expect(ehModeloDeRaciocinio(m), m).toBe(true);
-      expect(acceptsTemperature(m), m).toBe(false);
+  });
+
+  it('gpt-6-luna: max_completion_tokens, sem temperature, reasoning_effort "low" e "max" passam', async () => {
+    for (const nivel of ['low', 'max'] as const) {
+      openaiCreate.mockReset();
+      openaiCreate.mockResolvedValue(respostaOpenAI('gpt-6-luna'));
+      await chat({ accountId: ACCOUNT, provider: 'openai', model: 'gpt-6-luna', temperature: 0.7, maxTokens: 1024, reasoningEffort: nivel, messages: [{ role: 'user', content: 'oi' }] });
+      const b = corpo();
+      expect(b.max_completion_tokens).toBe(8192);
+      expect(b.max_tokens).toBeUndefined();
+      expect(b.temperature).toBeUndefined();
+      expect(b.reasoning_effort).toBe(nivel);
     }
-    for (const m of ['gpt-4o-mini', 'gpt-4.1', 'gpt-4.1-nano', 'gpt-4o', 'gpt-4.5-preview', 'chatgpt-4o-latest', 'omni-moderation-latest']) {
-      expect(ehModeloDeRaciocinio(m), m).toBe(false);
-    }
-    expect(acceptsTemperature('gpt-5-mini')).toBe(false);
+  });
+
+  it('nome inventado: padrão seguro (max_completion_tokens, sem temperature, sem reasoning_effort se o spec não pediu)', async () => {
+    openaiCreate.mockResolvedValue(respostaOpenAI('gpt-9-inventado'));
+    await chat({ accountId: ACCOUNT, provider: 'openai', model: 'gpt-9-inventado', temperature: 0.7, messages: [{ role: 'user', content: 'oi' }] });
+    const b = corpo();
+    expect(b.max_completion_tokens).toBe(8192);
+    expect(b.max_tokens).toBeUndefined();
+    expect(b.temperature).toBeUndefined();
+    expect(b.reasoning_effort).toBeUndefined();
+  });
+
+  it('gpt-5.4-mini com "none": reasoning_effort none vai no corpo; sem o campo, não vai', async () => {
+    openaiCreate.mockResolvedValue(respostaOpenAI('gpt-5.4-mini'));
+    await chat({ accountId: ACCOUNT, provider: 'openai', model: 'gpt-5.4-mini', reasoningEffort: 'none', messages: [{ role: 'user', content: 'oi' }] });
+    expect(corpo().reasoning_effort).toBe('none');
+    openaiCreate.mockReset();
+    openaiCreate.mockResolvedValue(respostaOpenAI('gpt-5.4-mini'));
+    await chat({ accountId: ACCOUNT, provider: 'openai', model: 'gpt-5.4-mini', messages: [{ role: 'user', content: 'oi' }] });
+    expect(corpo().reasoning_effort).toBeUndefined();
+  });
+
+  it('usage: lê cached_tokens, separa entrada/cache/saída e calcula o custo com os três preços', async () => {
+    openaiCreate.mockResolvedValue({
+      choices: [{ message: { content: 'ok', tool_calls: [] }, finish_reason: 'stop' }],
+      model: 'gpt-4.1',
+      usage: { prompt_tokens: 1000, completion_tokens: 200, prompt_tokens_details: { cached_tokens: 600 } },
+    });
+    const r = await chat({ accountId: ACCOUNT, provider: 'openai', model: 'gpt-4.1', messages: [{ role: 'user', content: 'oi' }] });
+    expect(r.usage).toMatchObject({ entrada: 400, entradaCache: 600, saida: 200, inputTokens: 1000, outputTokens: 200, priced: true });
+    expect(r.usage.custo!.entrada).toBeCloseTo(0.0008, 8);
+    expect(r.usage.custo!.entradaCache).toBeCloseTo(0.0003, 8);
+    expect(r.usage.custo!.saida).toBeCloseTo(0.0016, 8);
+    expect(r.usage.custo!.total).toBeCloseTo(0.0027, 8);
+    expect(r.usage.usdEstimate).toBeCloseTo(0.0027, 8);
   });
 
   it('gpt-5-mini recebe max_completion_tokens (piso 8192) e reasoning_effort, e NÃO recebe temperature', async () => {
@@ -129,8 +201,8 @@ describe('OpenAI — modelos de raciocínio', () => {
       expect(b.max_completion_tokens, m).toBe(8192);
       expect(b.max_tokens, m).toBeUndefined();
       expect(b.temperature, m).toBeUndefined();
-      // 'minimal' só existe no gpt-5 original.
-      expect(b.reasoning_effort, m).toBe('low');
+      // 'minimal' só existe no gpt-5 original: nível fora da tabela do modelo não vai (a recusa é da validação).
+      expect(b.reasoning_effort, m).toBeUndefined();
     }
   });
 
@@ -177,10 +249,10 @@ describe('OpenAI — modelos de raciocínio', () => {
     expect(openaiCreate).toHaveBeenCalledTimes(1);
   });
 
-  it('série o*: "minimal" vira "low" (o4-mini não aceita minimal)', async () => {
+  it('série o*: nível fora da tabela ("minimal" no o4-mini) não vai — sem conversão silenciosa para "low"', async () => {
     openaiCreate.mockResolvedValue(respostaOpenAI('o4-mini'));
     await chat({ accountId: ACCOUNT, provider: 'openai', model: 'o4-mini', reasoningEffort: 'minimal', messages: [{ role: 'user', content: 'oi' }] });
-    expect(corpo().reasoning_effort).toBe('low');
+    expect(corpo().reasoning_effort).toBeUndefined();
   });
 
   it('gpt-4.1 continua com max_tokens + temperature, e ignora reasoningEffort', async () => {
@@ -208,27 +280,26 @@ describe('OpenAI — modelos de raciocínio', () => {
   });
 });
 
-describe('tabela de preços', () => {
-  it('vence o prefixo MAIS LONGO: o mini não é cobrado como o grande', () => {
-    expect(priceFor('gpt-4.1-mini-2025-04-14')).toEqual({ input: 0.4, output: 1.6 });
-    expect(priceFor('gpt-4.1-2025-04-14')).toEqual({ input: 2, output: 8 });
-    expect(priceFor('gpt-5-nano')).toEqual({ input: 0.05, output: 0.4 });
-    expect(priceFor('gpt-5')).toEqual({ input: 1.25, output: 10 });
-    expect(priceFor('o4-mini-2025-04-16')).toEqual({ input: 1.1, output: 4.4 });
-    expect(priceFor('gpt-4o-2024-08-06')).toEqual({ input: 2.5, output: 10 });
-    expect(priceFor('gpt-4o-mini')).toEqual({ input: 0.15, output: 0.6 });
-    expect(priceFor('modelo-desconhecido')).toBeNull();
+describe('custo (tabela modelos_ia)', () => {
+  it('custoDe usa os três preços; sem preço de entrada/saída devolve null (nunca 0)', async () => {
+    const g = await capacidadesDe('gpt-5.4-mini', 'openai');
+    const c = custoDe(g, { entrada: 1_000_000, entradaCache: 1_000_000, saida: 1_000_000 })!;
+    expect(c.entrada).toBeCloseTo(0.75, 8);
+    expect(c.entradaCache).toBeCloseTo(0.075, 8);
+    expect(c.saida).toBeCloseTo(4.5, 8);
+    expect(c.total).toBeCloseTo(5.325, 8);
+    expect(custoDe(await capacidadesDe('gpt-9-inventado', 'openai'), { entrada: 10, entradaCache: 0, saida: 10 })).toBeNull();
+    expect(custoDe(await capacidadesDe('gpt-5.4-nano', 'openai'), { entrada: 10, entradaCache: 0, saida: 10 })).toBeNull();
   });
 
-  it('o prefixo precisa de FRONTEIRA: gpt-5.1-mini / gpt-5.1 / gpt-5-pro não são o gpt-5 — sem preço, não chute', () => {
-    for (const m of ['gpt-5.1-mini', 'gpt-5.1', 'gpt-5.2', 'gpt-5.4-mini', 'gpt-5-pro', 'gpt-5-chat-latest', 'gpt-4o-audio-preview', 'o4-mini-deep-research']) {
-      expect(priceFor(m), m).toBeNull();
+  it('o prefixo precisa de FRONTEIRA: o mini não é cobrado como o grande; gpt-5.1-mini não é o gpt-5', async () => {
+    expect((await capacidadesDe('gpt-4.1-mini-2025-04-14', 'openai')).precoEntrada).toBe(0.4);
+    expect((await capacidadesDe('gpt-4.1-2025-04-14', 'openai')).precoEntrada).toBe(2);
+    expect((await capacidadesDe('gpt-4o-2024-08-06', 'openai')).precoEntrada).toBe(2.5);
+    expect((await capacidadesDe('claude-haiku-4-5-20251001', 'anthropic')).precoSaida).toBe(5);
+    for (const m of ['gpt-5.1-mini', 'gpt-5-pro', 'gpt-4o-audio-preview', 'o4-mini-deep-research']) {
+      expect((await capacidadesDe(m, 'openai')).cadastrado, m).toBe(false);
     }
-    // O carimbo de versão continua casando com a entrada.
-    expect(priceFor('gpt-5-mini-2025-08-07')).toEqual({ input: 0.25, output: 2 });
-    expect(priceFor('gpt-5-2025-08-07')).toEqual({ input: 1.25, output: 10 });
-    expect(priceFor('claude-haiku-4-5-20251001')).toEqual({ input: 1, output: 5 });
-    expect(priceFor('gpt-4o-mini-2024-07-18')).toEqual({ input: 0.15, output: 0.6 });
   });
 
   it('modelo de versão não listada volta priced:false com custo 0 (não vira cobrança)', async () => {
@@ -236,7 +307,7 @@ describe('tabela de preços', () => {
       chat: { completions: { create: vi.fn().mockResolvedValue({ choices: [{ message: { content: 'ok', tool_calls: [] }, finish_reason: 'stop' }], model: 'gpt-5.1-mini', usage: { prompt_tokens: 1000, completion_tokens: 500 } }) } },
     });
     const r = await chat({ accountId: ACCOUNT, provider: 'openai', model: 'gpt-5.1-mini', messages: [{ role: 'user', content: 'oi' }] });
-    expect(r.usage).toMatchObject({ priced: false, usdEstimate: 0, inputTokens: 1000, outputTokens: 500 });
+    expect(r.usage).toMatchObject({ priced: false, usdEstimate: 0, custo: null, inputTokens: 1000, outputTokens: 500, entrada: 1000, entradaCache: 0, saida: 500 });
   });
 
   it('toolChoice none na Anthropic vai como { type: "none" }', async () => {

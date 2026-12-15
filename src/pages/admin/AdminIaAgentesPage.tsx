@@ -57,6 +57,12 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 import { SeletorDeModelo, SeletorDeRaciocinio } from '@/components/ia/SeletorDeModelo';
 import { ehModeloDeRaciocinio, raciocinioParaSalvar } from '@/config/modelosIa';
+import {
+  AlertasDeModelo,
+  AvisoProvisionado,
+  ehProvisionado,
+  semModeloInalterado,
+} from '@/components/ia/AlertasDeModelo';
 import { useToast } from '@/hooks/use-toast';
 import {
   Plus,
@@ -206,15 +212,19 @@ export default function AdminIaAgentesPage() {
       }
     }
 
-    saveMutation.mutate({
+    const payload: AiAgentInput = {
       ...form,
       model: form.model?.trim() || null,
       raciocinio: raciocinioParaSalvar(form.model, form.raciocinio),
       description: form.description?.trim() || null,
       outputSchema,
-    });
+    };
+    // E8.1: salvar outro campo não pode tocar em modelo/raciocínio — só vão
+    // quando o admin os mudou. Agente novo manda tudo.
+    saveMutation.mutate(editing ? semModeloInalterado(payload, editing) : payload);
   };
 
+  const provisionado = ehProvisionado(editing);
   const status = statusQuery.data;
   const noProvider = status && !status.providers.openai && !status.providers.anthropic;
   const modelHasNoTemperature =
@@ -314,6 +324,7 @@ export default function AdminIaAgentesPage() {
                 </div>
               </CardHeader>
               <CardContent className="pt-0 space-y-2">
+                <AlertasDeModelo alertas={agent.alertasModelo} />
                 <div className="flex flex-wrap gap-1.5 text-xs">
                   <Badge variant="outline">{ROLE_LABEL[agent.role] ?? agent.role}</Badge>
                   <Badge variant="outline">
@@ -407,6 +418,10 @@ export default function AdminIaAgentesPage() {
               </p>
             </div>
 
+            {editing && <AlertasDeModelo alertas={editing.alertasModelo} />}
+            {provisionado && <AvisoProvisionado />}
+            {/* fieldset desabilitado trava Select (botão) e inputs de uma vez. */}
+            <fieldset disabled={provisionado} className="contents">
             <div className="grid gap-4 sm:grid-cols-2">
               <div className="space-y-1.5">
                 <Label htmlFor="ag-provider">Provedor</Label>
@@ -440,6 +455,7 @@ export default function AdminIaAgentesPage() {
               {ehModeloDeRaciocinio(form.model) && (
                 <div className="sm:col-span-2">
                   <SeletorDeRaciocinio
+                    model={form.model ?? ''}
                     id="ag-raciocinio"
                     valor={form.raciocinio}
                     onChange={(raciocinio) => setForm({ ...form, raciocinio })}
@@ -447,6 +463,7 @@ export default function AdminIaAgentesPage() {
                 </div>
               )}
             </div>
+            </fieldset>
 
             <div className="grid gap-4 sm:grid-cols-3">
               <div className="space-y-1.5">

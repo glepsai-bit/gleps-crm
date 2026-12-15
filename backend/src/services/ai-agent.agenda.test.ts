@@ -15,7 +15,7 @@ const prismaMock = vi.hoisted(() => ({
   message: { findMany: vi.fn(), count: vi.fn() },
 }));
 const exigirModeloMock = vi.hoisted(() => vi.fn());
-vi.mock('./ai/modelos', () => ({ exigirModeloValido: exigirModeloMock }));
+vi.mock('./ai/modelos', () => ({ exigirModeloValido: exigirModeloMock, exigirRaciocinioValido: vi.fn() }));
 vi.mock('../config/database', () => ({ prisma: prismaMock }));
 vi.mock('../utils/logger', () => ({
   logger: { warn: vi.fn(), info: vi.fn(), error: vi.fn(), debug: vi.fn() },
@@ -693,7 +693,7 @@ describe('raciocínio e validação do modelo', () => {
   });
 
   it('update: raciocinio fora da lista é recusado; válido ou null é gravado', async () => {
-    await expect(aiAgentService.update(ACC, 'ag-1', { raciocinio: 'turbo' as 'low' })).rejects.toThrow(/raciocinio precisa ser um de: minimal, low, medium, high/);
+    await expect(aiAgentService.update(ACC, 'ag-1', { raciocinio: 'turbo' as 'low' })).rejects.toThrow(/raciocinio precisa ser um de: none, minimal, low, medium, high, xhigh, max/);
     await aiAgentService.update(ACC, 'ag-1', { raciocinio: 'high' });
     expect(prismaMock.aiAgent.update.mock.calls[0][0].data).toEqual({ raciocinio: 'high' });
     await aiAgentService.update(ACC, 'ag-1', { raciocinio: null });

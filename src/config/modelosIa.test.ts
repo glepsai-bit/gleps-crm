@@ -153,12 +153,15 @@ describe('textoDoPreco', () => {
 });
 
 describe('raciocínio', () => {
-  it('Mínimo, Baixo, Médio e Alto, nessa ordem, com o valor que o backend entende', () => {
+  it('os sete níveis, nessa ordem, com o valor que o backend entende', () => {
     expect(NIVEIS_DE_RACIOCINIO).toEqual([
+      { valor: 'none', rotulo: 'Nenhum' },
       { valor: 'minimal', rotulo: 'Mínimo' },
       { valor: 'low', rotulo: 'Baixo' },
       { valor: 'medium', rotulo: 'Médio' },
       { valor: 'high', rotulo: 'Alto' },
+      { valor: 'xhigh', rotulo: 'Muito alto' },
+      { valor: 'max', rotulo: 'Máximo' },
     ]);
     expect(RACIOCINIO_PADRAO).toBe('low');
   });

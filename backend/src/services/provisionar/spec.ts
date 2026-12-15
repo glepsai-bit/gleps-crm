@@ -34,7 +34,7 @@ export const PAPEIS = ['sdr', 'recepcao', 'suporte'] as const;
 export type Papel = (typeof PAPEIS)[number];
 
 /** v1.1 — esforço de raciocínio (só os modelos que aceitam; o motor ignora nos outros). */
-export const RACIOCINIOS = ['minimal', 'low', 'medium', 'high'] as const;
+export const RACIOCINIOS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const;
 export type Raciocinio = (typeof RACIOCINIOS)[number];
 
 /** v1.1 — unidade de cobrança do item do catálogo. */

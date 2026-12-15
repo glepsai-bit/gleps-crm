@@ -5,9 +5,11 @@ import { ValidationError } from '../utils/errors';
 import {
   provisionarService,
   MAX_CONVERSAS_SIMULADAS,
+  MAX_CONVERSAS_ASSINCRONAS,
   MAX_TURNOS_SIMULADOS,
 } from '../services/provisionar.service';
 import { specSchema, parseEmPortugues, SEGMENTOS, type Segmento } from '../services/provisionar/spec';
+import { simulacoesService } from '../services/provisionar/simulacoes';
 import { conversasTeste } from '../services/provisionar/conversas-teste';
 
 /**
@@ -87,13 +89,15 @@ const simularSchema = z.object({
       })
     )
     .min(1, 'informe ao menos uma conversa')
-    .max(MAX_CONVERSAS_SIMULADAS, `no máximo ${MAX_CONVERSAS_SIMULADAS} conversas por lote`),
+    // O teto do modo síncrono (30) é conferido abaixo; o do job é o maior.
+    .max(MAX_CONVERSAS_ASSINCRONAS, `no máximo ${MAX_CONVERSAS_ASSINCRONAS} conversas por simulação`),
   maxTurnos: z
     .number({ invalid_type_error: 'maxTurnos precisa ser número' })
     .int()
     .min(1, 'maxTurnos vai de 1 a 12')
     .max(MAX_TURNOS_SIMULADOS, 'maxTurnos vai de 1 a 12')
     .optional(),
+  assincrono: z.boolean({ invalid_type_error: 'assincrono precisa ser true ou false' }).optional(),
 });
 
 export class ProvisionarController {
@@ -161,12 +165,57 @@ export class ProvisionarController {
     }
   }
 
-  /** POST /admin/provisionar/agente/:agentId/simular — body { conversas, maxTurnos? }. */
+  /**
+   * POST /admin/provisionar/agente/:agentId/simular — body { conversas, maxTurnos?, assincrono? }.
+   * Síncrono (padrão): ≤ 30 conversas, devolve o relatório. `assincrono: true`: ≤ 100
+   * conversas, 202 `{ jobId }` na hora.
+   */
   async simular(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
     try {
       const body = parseEmPortugues(simularSchema, req.body);
+      if (body.assincrono) {
+        await this.criarSimulacao(req, res, body);
+        return;
+      }
+      if (body.conversas.length > MAX_CONVERSAS_SIMULADAS) {
+        throw new ValidationError(
+          `no máximo ${MAX_CONVERSAS_SIMULADAS} conversas por chamada síncrona — use "assincrono": true (até ${MAX_CONVERSAS_ASSINCRONAS})`
+        );
+      }
       const relatorio = await provisionarService.simular(req.params.agentId as string, body.conversas, body.maxTurnos);
       res.json({ data: relatorio });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /** POST /admin/provisionar/agente/:agentId/simulacoes — mesmo corpo; sempre assíncrono. */
+  async simulacoesCriar(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const body = parseEmPortugues(simularSchema, req.body);
+      await this.criarSimulacao(req, res, body);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  private async criarSimulacao(req: AuthenticatedRequest, res: Response, body: z.infer<typeof simularSchema>): Promise<void> {
+    const agente = await provisionarService.agenteParaSimular(req.params.agentId as string);
+    const { jobId } = await simulacoesService.criar({
+      accountId: agente.accountId,
+      agentId: agente.agentId,
+      conversas: body.conversas,
+      maxTurnos: Math.min(body.maxTurnos ?? MAX_TURNOS_SIMULADOS, MAX_TURNOS_SIMULADOS),
+      atorId: req.user!.id,
+    });
+    res.status(202).json({ data: { jobId } });
+  }
+
+  /** GET /admin/provisionar/agente/:agentId/simulacoes/:jobId (e o alias /simular/:jobId). */
+  async simulacaoObter(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const jobId = parseEmPortugues(uuid('jobId'), req.params.jobId);
+      res.json({ data: await simulacoesService.obter(req.params.agentId as string, jobId) });
     } catch (error) {
       next(error);
     }

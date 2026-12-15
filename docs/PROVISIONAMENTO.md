@@ -7,10 +7,69 @@
 > seções), `provisionar/template-fluxo.ts` (grafo), `provisionar/conversas-teste.ts`
 > (bateria), `controllers/provisionar.controller.ts`, `routes/provisionar.routes.ts`,
 > `ai/modelos.ts` (validação de modelo), `utils/segredos.ts` (máscara),
-> migrations `0075_agente_spec` e `0076_agente_raciocinio`.
+> migrations `0075_agente_spec`, `0076_agente_raciocinio`, `0077_modelos_ia`, `0078_alertas_modelo`, `0079_simulacoes`
+> (v1.2: + `ai/capacidades.ts`, `provisionar/simulacoes.ts`, `provisionar/custo.ts`).
 
 ## Changelog
 
+**v1.2 — 15/12/2026 (onda 1, "destravar os agentes").** Aditivo: um spec v1/v1.1 sem campo
+novo provisiona e gera o MESMO prompt. Quebra de formato só no relatório do simulador (marcada).
+Migrations novas: `0077_modelos_ia` (tabela `modelos_ia`), `0078_alertas_modelo`, `0079_simulacoes` (jobs do simulador).
+
+### Modelos por capacidade (pacote 1A)
+- Os parâmetros da chamada ao modelo (temperature, max_tokens x max_completion_tokens, reasoning_effort) e os preços saem da tabela `modelos_ia`, editável pelo super admin sem deploy: `GET /api/admin/modelos` (tabela inteira) e `PUT /api/admin/modelos/:model` (upsert; campos aceitaTemperature, parametroLimite, niveisRaciocinio, raciocinioComFerramentas, aceitaVerbosity, precoEntrada, precoEntradaCache, precoSaida em US$ por 1M, descontinuaEm AAAA-MM-DD). O nome casa inteiro ou com carimbo de versão (`gpt-5-mini-2025-08-07` = `gpt-5-mini`). Modelo fora da tabela usa o padrão seguro: tratado como modelo de raciocínio (sem `temperature`, `max_completion_tokens`, `reasoning_effort` só se o spec pedir e só `none` com ferramentas), sem preço.
+- `gpt-6-luna` e `gpt-6.1-terra` funcionam: `max_completion_tokens`, sem `temperature`, níveis `none` a `max`.
+- `agente.raciocinio` aceita `none | minimal | low | medium | high | xhigh | max`, mas cada modelo aceita só os níveis da sua linha na tabela. No POST/PUT do provisionamento (e no PATCH manual do agente), modelo + raciocínio + ferramentas são conferidos: combinação que a API recusaria volta 400 `VALIDATION_ERROR` com mensagem iniciada por `agente.raciocinio:` (ex.: "o modelo gpt-5.4-mini não aceita raciocínio com ferramentas neste motor; use none ou omita o campo. Níveis aceitos: none.") e `details: { campo, model, niveisAceitos, raciocinioComFerramentas, cadastrado }`; nada é criado. Acabou a conversão silenciosa `minimal` -> `low`: nível que o modelo não tem é 400 com a lista. Campo omitido/null = padrão do modelo, sempre aceito. Hoje (motor Chat Completions) `gpt-5.4-mini`/`gpt-5.4-nano` e modelo fora da tabela só aceitam `none` ou omitido com ferramentas; `gpt-5`, `gpt-5-mini`, `gpt-5-nano`, `gpt-5.1`, `gpt-5.2`, `o3`, `o4-mini` e `gpt-6*` aceitam raciocínio com ferramentas; `gpt-4*` e `gpt-5-chat-latest` não aceitam nível nenhum.
+- Em tempo de conversa, nível fora da tabela do modelo (agente antigo) é omitido do corpo da chamada com aviso no log, em vez de virar 400 da OpenAI.
+- `GET /admin/provisionar/conta/:accountId` devolve também `modelos` (seção 6.8).
+- Custo: o `usage` do motor lê `prompt_tokens_details.cached_tokens` (OpenAI) / `cache_read_input_tokens` (Anthropic) e separa `entrada` (fora do cache), `entradaCache` e `saida`; `custo` = US$ por tipo e `total`. Sem preço de entrada ou saída na tabela, `custo` é `null` e o relatório do simulador mostra `custoUsd: null` (nunca 0). Sem preço de cache cadastrado, os tokens em cache são cobrados como entrada normal.
+
+### Motor pela API Responses (pacote 1C, atrás de chave)
+- Além de Chat Completions, o motor fala com a API **Responses** da OpenAI. Qual motor vale: `IA_MOTOR_CONTAS` (lista de contas, para canário) > `IA_MOTOR` global > padrão `chat`. Nada muda até a chave ser ligada.
+- Com `responses`: function tools (estritas quando o schema permite), saída pelo mesmo `json_schema`, `max_output_tokens`, `reasoning.effort` só nos níveis da tabela, `temperature` só se aceito. O raciocínio segue entre as chamadas de ferramenta do mesmo turno (`store:false` com itens cifrados por padrão; `IA_RESPONSES_STORE=true` usa `previous_response_id`). O histórico entre turnos continua vindo do banco, nunca de id guardado no provedor.
+- A validação de modelo + raciocínio considera o motor da conta: `gpt-5.4-mini` (e outros com `raciocinioComFerramentas: "responses"`) aceita `raciocinio: "low"` com ferramentas só quando a conta está no motor `responses`; no `chat`, continua 400 no provisionamento.
+- Para validar: ligar a conta no canário, `scripts/comparar.sh <agente> clinica gpt-5.4-mini:low gpt-6-luna:low` e a bateria `rodadas.sh` no `gpt-4.1` antes de ligar para todos.
+
+### Modelo descontinuado e tela que não troca modelo (pacote 1B)
+- **Alertas (E1.5).** Job diário (lease `modelos-alerta`) confere o modelo de cada agente com fluxo
+  `active`/`shadow` contra `/v1/models` da chave e contra `descontinuaEm` da tabela `modelos_ia`.
+  Situações: `sai_em_breve` (≤ 30 dias; `data` = dia anunciado) e `indisponivel`. Aparecem em
+  `alertasModelo[]` (`{ agentId, agente, model, situacao, data, diasRestantes }`) no
+  `GET /admin/provisionar/conta/:accountId` e no GET do agente da tela; cada alerta gera evento de
+  auditoria. (Migration `0078_alertas_modelo`.)
+- **Erro do modelo em produção.** 404/modelo inexistente (`modelo_indisponivel`) ou 400 de parâmetro
+  (`erro_modelo`) na chamada ao modelo **não derrubam o turno**: o lead recebe a mensagem de
+  transferência (`transferencia.mensagemAoCliente`), a conversa vai para humano, o motivo interno
+  fica no registro/evento e o admin é avisado.
+- **No simulador** o mesmo caminho: o turno volta `rota: "humano"` com
+  `motivoTransferencia: "modelo_indisponivel" | "erro_modelo"` e `erroDoModelo` (começo do erro do
+  provedor), e a conversa conta como `transferiu` — sem `erro`.
+- **PATCH de agente provisionado (E8.1).** Em agente com `specVersao > 0`, `model`/`raciocinio`
+  vazios ou ausentes são ignorados (a tela deixa de sobrescrever o modelo do spec); nunca se
+  aplica o padrão do provider a campo vazio; mudança **explícita** de modelo gera evento de
+  auditoria antes/depois. Na tela, modelo e raciocínio de agente provisionado ficam bloqueados
+  ("provisionado pelo kit; mudanças serão sobrescritas na próxima versão").
+
+### Simulador (pacote 1D)
+- **Simulação assíncrona (E6.1).** `POST /agente/:id/simular` com `"assincrono": true` (ou
+  `POST /agente/:id/simulacoes`, sempre assíncrona) devolve **202 `{ "data": { "jobId" } }`** na
+  hora; **até 100 conversas** por job (o modo síncrono segue em 30 e sem mudança). Consulta:
+  `GET /agente/:id/simulacoes/:jobId` (alias `GET /agente/:id/simular/:jobId`) →
+  `{ data: { jobId, agentId, status: "na_fila"|"rodando"|"pronto"|"erro", progresso: { feitas, total },
+  criadoEm, terminadoEm, relatorio?, erro? } }`. `relatorio` (só em `pronto`) é o mesmo formato do
+  síncrono. Uma simulação por vez por conta (as outras ficam `na_fila`), conversas
+  sequenciais; resultado guardado **≥ 7 dias** (limpeza a partir de 14). Se o servidor reiniciar
+  no meio, o job vira `erro` ("O servidor reiniciou…") no próximo GET — reenvie a bateria.
+  Mesmos 409 `IA_SEM_CHAVE` / 404 do síncrono, na criação.
+- **Nome do lead (E6.4).** Cada conversa aceita `contato: { nome? }`. Sem ele o contato é
+  **anônimo**: o `nome` da conversa é só rótulo do relatório e nunca chega ao modelo.
+- **Tokens e custo separados (E1.6/E6.2) — QUEBRA no relatório.** Por turno, por conversa e no
+  `resumo`: `tokens: { entrada, entradaCache, saida }` (`entrada` = fora do cache) e
+  `custoUsd: { entrada, entradaCache, saida, total } | null` (US$). Antes eram dois números
+  (`custoUsd`, `tokens`). **`custoUsd: null`** quando algum modelo do trecho não tem preço na tabela
+  — nunca 0; a conversa/resumo é `null` se qualquer turno for. Turno com erro não tem uso medido e
+  conta zero.
+- **`GET /admin/provisionar/conta/:accountId`** ganha `modelos` (1A) e `alertasModelo` (1B), abaixo.
 **15/12/2026 — nome do contato na simulação e termos vetados.** Spec continua **v1.1 e aditivo**.
 - **Spec**: `regras.nuncaDizer` (lista de termos, ≤ 30, 2–80 caracteres cada; padrão `[]`) — palavras
   e expressões que o cliente vetou ("sem compromisso", "gratuita"). Não entra no prompt: liga a
@@ -586,7 +645,8 @@ Versão inexistente → 404.
 (409 `IA_SEM_CHAVE`) e rebaixa qualquer outro fluxo `active` da conta para `draft`.
 
 ### 6.6 `POST /admin/provisionar/agente/:agentId/simular` — sombra, nada grava
-Body `{ "conversas": [ { "nome": "Pede humano", "mensagens": ["oi", "quero falar com uma pessoa"], "contato": { "nome": "Marina" } } ], "maxTurnos": 12 }`
+Body `{ "conversas": [ { "nome": "Pede humano", "mensagens": ["oi", "quero falar com uma pessoa"], "contato": { "nome": "Marina" } } ], "maxTurnos": 12, "assincrono": false }`
+— `assincrono: true` devolve um job (seção 6.6b).
 — `nome` é o **título do teste**: só identifica a conversa no relatório e **não vai ao agente** (15/12; antes
 ia como nome do lead). `contato.nome` (opcional, ≤ 80) é o nome do lead que o agente vê no bloco
 "QUEM É ESTA PESSOA"; sem ele, o contato não tem nome. `contato` só aceita `nome` (outra chave → 400).
@@ -600,7 +660,7 @@ contato). O id de horário é preso à conversa simulada: ela precisa chamar `co
 para ter um (seção 4.1). Depois de marcar, `minha_reuniao`, `remarcar` e `cancelar` enxergam a
 consulta do calendário em memória, e o bloco AGORA traz "CONSULTA MARCADA" como em produção.
 Cada conversa simulada começa vazia: não dá para iniciar uma já com consulta marcada. Depois de uma rota `humano` a conversa para (em produção quem responde é a pessoa).
-Erro num turno encerra só aquela conversa. Cada turno traz `toolCalls: [{ nome, argumentos,
+Erro num turno encerra só aquela conversa; modelo indisponível/recusado **não** é erro: vira `rota: "humano"` com `motivoTransferencia` (v1.2). Cada turno traz `toolCalls: [{ nome, argumentos,
 resultadoResumo }]` (v1.1 — antes era só o nome) e `efeitos` (`agendou` continua reportado). Desde 15/12, também `checagemDeSaida`: `null` quando nada foi
 devolvido ao modelo; senão `{ "regra": "termo_vetado", "termos": ["sem compromisso"], "resolveu": true,
 "respostaOriginal": "…" }`, e `resposta` já é a reescrita (seção 4.2).
@@ -613,12 +673,16 @@ curl -s -X POST $API/admin/provisionar/agente/$AGENT/simular -H "Authorization: 
 Resposta:
 ```json
 { "data": {
-  "resumo": { "conversas": 12, "transferidas": 4, "agendadas": 2, "comErro": 0, "custoUsd": 0.0183, "tokens": 48210 },
+  "resumo": { "conversas": 12, "transferidas": 4, "agendadas": 2, "comErro": 0,
+              "tokens": { "entrada": 31000, "entradaCache": 14000, "saida": 3210 },
+              "custoUsd": { "entrada": 0.0062, "entradaCache": 0.0007, "saida": 0.0114, "total": 0.0183 } },
   "conversas": [
     { "nome": "Pedido explícito de humano", "transferiu": true, "agendou": false, "erro": null,
+      "tokens": { "entrada": 3100, "entradaCache": 900, "saida": 120 },
+      "custoUsd": { "entrada": 0.0006, "entradaCache": 0.0001, "saida": 0.0009, "total": 0.0016 },
       "turnos": [
-        { "lead": "oi", "resposta": "Oi! Eu sou a Bia…", "rota": "respondeu", "resumo": "abriu contato", "toolCalls": [], "efeitos": {}, "custoUsd": 0.0007, "tokens": 1900 },
-        { "lead": "quero falar com uma pessoa", "resposta": "Vou te passar para a equipe, que resolve isso melhor do que eu — já te respondem por aqui.", "rota": "humano", "resumo": "pediu atendente", "toolCalls": [], "efeitos": {}, "custoUsd": 0.0008, "tokens": 2100 } ] },
+        { "lead": "oi", "resposta": "Oi! Eu sou a Bia…", "rota": "respondeu", "resumo": "abriu contato", "toolCalls": [], "efeitos": {}, "tokens": { "entrada": 1500, "entradaCache": 400, "saida": 60 }, "custoUsd": { "entrada": 0.0003, "entradaCache": 0.00004, "saida": 0.0005, "total": 0.0008 } },
+        { "lead": "quero falar com uma pessoa", "resposta": "Vou te passar para a equipe, que resolve isso melhor do que eu — já te respondem por aqui.", "rota": "humano", "resumo": "pediu atendente", "toolCalls": [], "efeitos": {}, "tokens": { "entrada": 1600, "entradaCache": 500, "saida": 60 }, "custoUsd": { "entrada": 0.0003, "entradaCache": 0.00006, "saida": 0.0005, "total": 0.0008 } } ] },
     { "nome": "Agendamento simples", "transferiu": false, "agendou": true, "erro": null,
       "turnos": [ …, { "lead": "sim, confirmo", "resposta": "Marcado para quinta…", "rota": "respondeu",
                       "toolCalls": [ { "nome": "agendar", "argumentos": {}, "resultadoResumo": "quinta, 16/10 às 10:00 com Dr. Carlos (simulado)" } ],
@@ -627,6 +691,28 @@ Resposta:
 Com `rota: "humano"`, `resposta` é a orientação que o agente escreveu (é o que o lead recebe
 antes da transferência); `null` quando ele não escreveu nada — aí o lead recebe
 `transferencia.mensagemAoCliente`.
+
+Formato de tokens/custo (v1.2): `tokens` = `{ entrada, entradaCache, saida }` (`entrada` é o que
+ficou FORA do cache); `custoUsd` = `{ entrada, entradaCache, saida, total }` em US$ ou **`null`**
+quando algum modelo do trecho não tem preço na tabela `modelos_ia` (turno, conversa e resumo; nunca
+0). Turno com erro não tem uso medido e conta zero.
+
+### 6.6b Simulação assíncrona (v1.2) — a bateria inteira numa chamada
+```sh
+JOB=$(curl -s -X POST $API/admin/provisionar/agente/$AGENT/simular -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -d "$(jq '. + {assincrono: true}' bateria.json)" | jq -r .data.jobId)
+curl -s $API/admin/provisionar/agente/$AGENT/simulacoes/$JOB -H "Authorization: Bearer $TOKEN"
+```
+`POST …/simular` com `assincrono: true` ou `POST …/simulacoes` (mesmo corpo) → **202**
+`{ "data": { "jobId": "…" } }`; ≤ **100** conversas. `GET …/simulacoes/:jobId` (alias
+`GET …/simular/:jobId`; jobId de outro agente = 404):
+```json
+{ "data": { "jobId": "…", "agentId": "…", "status": "rodando", "progresso": { "feitas": 17, "total": 55 },
+            "criadoEm": "2026-12-15T07:00:00.000Z", "terminadoEm": null } }
+```
+`status`: `na_fila` (há outra simulação da mesma conta rodando) → `rodando` → `pronto` (traz
+`relatorio`, o mesmo do síncrono) | `erro` (traz `erro`; reiniciar o servidor no meio também
+termina em `erro` — reenvie). Resultado fica ≥ 7 dias. Poll sugerido: a cada 5–10 s.
 
 ### 6.7 `GET /admin/provisionar/conversas-teste/:segmento`
 `clinica | estetica | academia | servicos | outro` → 12 conversas (6 do segmento + 6 comuns), cada uma
@@ -641,8 +727,15 @@ olhar no relatório. Segmento desconhecido → 400.
   "usuarios": [ { "id": "…", "nome": "Dr. Carlos", "email": "carlos@…", "role": "admin", "ativo": true } ],
   "inboxes": [ { "id": "…", "nome": "WhatsApp", "canal": "whatsapp", "ativa": true, "conectada": true, "estado": "open" } ],
   "ia": { "provider": "openai", "model": "gpt-4.1", "temChave": true, "temChaveOpenai": true, "temChaveAnthropic": false },
-  "agentes": [ { "id": "…", "nome": "Bia", "versao": 3, "flowStatus": "shadow" } ] } }
+  "agentes": [ { "id": "…", "nome": "Bia", "versao": 3, "flowStatus": "shadow" } ],
+  "modelos": [ { "model": "gpt-5.4-mini", "disponivelNaChave": true, "capacidades": { "model": "gpt-5.4-mini", "provider": "openai", "aceitaTemperature": false, "parametroLimite": "max_completion_tokens", "niveisRaciocinio": ["none","low","medium","high","xhigh"], "raciocinioComFerramentas": "responses", "aceitaVerbosity": true, "precoEntrada": 0.75, "precoEntradaCache": 0.075, "precoSaida": 4.5, "descontinuaEm": null, "cadastrado": true } } ],
+  "alertasModelo": [ { "agentId": "…", "agente": "Sofia", "model": "gpt-5-mini", "situacao": "indisponivel", "data": "2026-12-11", "diasRestantes": -4 } ] } }
 ```
+(v1.2; números do exemplo ilustrativos) `modelos`: o que a chave da conta enxerga (`/v1/models`) cruzado com a tabela de
+capacidades; `disponivelNaChave: null` = chave não consultável; `capacidades.cadastrado: false` =
+fora da tabela (padrão seguro, sem preço). `alertasModelo`: agentes com fluxo `active`/`shadow`
+cujo modelo `sai_em_breve` (≤ 30 dias) ou está `indisponivel`; `diasRestantes` negativo = a data já
+passou; vazio = tudo certo. Nenhum dos dois campos derruba a leitura se a consulta falhar (vêm `[]`).
 `ia.provider`/`ia.model` = o que o provisionamento usaria sem `agente.provider`/`model` no spec
 (OpenAI primeiro; `temChave` considera também a chave do servidor como fallback;
 `temChaveOpenai`/`temChaveAnthropic` só a da conta). `conta` é a mesma resposta de
@@ -717,16 +810,11 @@ spec): inexistente → **400** `A chave foi gravada, mas: Modelo "x" não existe
 - **Padrão**: `gpt-4.1` quando `agente.model` é omitido e o provider é OpenAI (venda). O PATCH
   manual do agente (`/ai/agents`) continua com o padrão do provider (`gpt-4o-mini`). Anthropic
   sem modelo → padrão do provider.
-- **Raciocínio**: para todo `gpt-5*` (5, 5-mini, 5.1, 5.2, 5.4-mini…) e a série `o1`–`o9` o motor
-  manda `max_completion_tokens` (4x o limite do agente, piso 8192) em vez de `max_tokens`, **não**
-  manda `temperature`, e passa `reasoning_effort` = `agente.raciocinio`
-  (`minimal | low | medium | high`; `minimal` só no gpt-5 original — nos demais vira `low`; os
-  `*-chat` não recebem o campo). Resposta `length` com texto vazio: repete UMA vez com `low` e o
-  dobro do limite. Nos outros modelos `raciocinio` é ignorado.
-- **Custo**: a tabela de preços do motor tem gpt-4.1, gpt-4.1-mini, gpt-4.1-nano, gpt-5, gpt-5-mini,
-  gpt-5-nano, o4-mini (valores públicos de 2026); o nome casa inteiro ou com carimbo de versão
-  (`gpt-5-mini-2025-08-07`) — `gpt-5.1-mini` **não** é o `gpt-5`. Modelo sem preço conhecido vem
-  com `priced: false` no `usage` (custo não é zero, é desconhecido).
+- **Capacidades e preços (v1.2)**: saem da tabela `modelos_ia` (ver "Modelos por capacidade" no
+  changelog), não mais do prefixo do nome. A descrição antiga (`max_completion_tokens` para todo
+  `gpt-5*`, `minimal` virando `low`, 7 preços fixos) **não vale mais**.
+- **Custo**: `usage` do chat traz `entrada` (fora do cache), `entradaCache`, `saida` e `custo`
+  (`null` sem preço); o relatório do simulador repassa (seção 6.6).
 
 ## 11. Segurança — máscara de segredos (v1.1)
 

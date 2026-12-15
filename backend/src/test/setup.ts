@@ -17,6 +17,7 @@ export const prismaTest = new PrismaClient({
  * limpeza correta mesmo se ordem nao estiver perfeita.
  */
 const TABLES_TO_TRUNCATE = [
+  'simulacoes',
   'warmup_messages',
   'warmup_conversations',
   'warmup_daily_stats',

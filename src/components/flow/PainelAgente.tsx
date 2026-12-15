@@ -40,6 +40,12 @@ import {
 import { agendaBackendService } from '@/services/agenda.backend.service';
 import { ehModeloDeRaciocinio, raciocinioParaSalvar } from '@/config/modelosIa';
 import { SeletorDeModelo, SeletorDeRaciocinio } from '@/components/ia/SeletorDeModelo';
+import {
+  AlertasDeModelo,
+  AvisoProvisionado,
+  ehProvisionado,
+  semModeloInalterado,
+} from '@/components/ia/AlertasDeModelo';
 import { useEtapasDoFunil, useTimesDaConta } from './CamposDoNo';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -629,9 +635,10 @@ export function PainelAgente({ agentId, onEscolher, onFechar }: Props) {
         agenda: rascunho.agenda.ativo ? rascunho.agenda : null,
         active: rascunho.active,
       };
+      // E8.1: salvar outro campo não toca em modelo/raciocínio (só vão se mudaram).
       return criando || !agentId
         ? aiService.createAgent(payload)
-        : aiService.updateAgent(agentId, payload);
+        : aiService.updateAgent(agentId, semModeloInalterado(payload, agente));
     },
     onSuccess: (salvo) => {
       // Duas chaves de propósito: o canvas lê 'ai-agents' (é de lá que saem as
@@ -952,7 +959,11 @@ export function PainelAgente({ agentId, onEscolher, onFechar }: Props) {
 
               <Separator />
 
+              {!criando && <AlertasDeModelo alertas={agente?.alertasModelo} />}
+              {!criando && ehProvisionado(agente) && <AvisoProvisionado />}
               {/* Empilhados: numa meia coluna de 340px o "nome — uso" do modelo não cabe no gatilho. */}
+              {/* fieldset desabilitado trava Select (botão) e inputs de uma vez (agente do kit). */}
+              <fieldset disabled={!criando && ehProvisionado(agente)} className="contents">
               <div className="space-y-3">
                 <div className="space-y-1.5">
                   <Label htmlFor="pa-provedor" className="text-xs">
@@ -989,6 +1000,7 @@ export function PainelAgente({ agentId, onEscolher, onFechar }: Props) {
                 />
                 {ehModeloDeRaciocinio(rascunho.model) && (
                   <SeletorDeRaciocinio
+                    model={rascunho.model ?? ''}
                     id="pa-raciocinio"
                     compacto
                     valor={rascunho.raciocinio}
@@ -996,6 +1008,7 @@ export function PainelAgente({ agentId, onEscolher, onFechar }: Props) {
                   />
                 )}
               </div>
+              </fieldset>
 
               <div className="grid grid-cols-3 gap-2">
                 <div className="space-y-1.5">

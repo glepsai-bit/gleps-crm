@@ -93,14 +93,17 @@ export function textoDoPreco(provider: AiProviderName, id: string): string | nul
  * que só manda `reasoning_effort` para estes — para os outros a OpenAI dá 400.
  */
 export function ehModeloDeRaciocinio(model: string | null | undefined): boolean {
-  return !!model && /^(gpt-5|o[1-9])/.test(model.trim().toLowerCase());
+  return !!model && /^(gpt-[56]|o[1-9])/.test(model.trim().toLowerCase());
 }
 
 export const NIVEIS_DE_RACIOCINIO: { valor: NivelDeRaciocinio; rotulo: string }[] = [
+  { valor: 'none', rotulo: 'Nenhum' },
   { valor: 'minimal', rotulo: 'Mínimo' },
   { valor: 'low', rotulo: 'Baixo' },
   { valor: 'medium', rotulo: 'Médio' },
   { valor: 'high', rotulo: 'Alto' },
+  { valor: 'xhigh', rotulo: 'Muito alto' },
+  { valor: 'max', rotulo: 'Máximo' },
 ];
 
 /** O nível que o seletor mostra (e salva) enquanto ninguém escolheu outro. */

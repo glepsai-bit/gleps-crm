@@ -391,6 +391,7 @@ const aiAgentNode: NodeDefinition = {
     const r = await aiAgentService.run({
       accountId: ctx.accountId,
       agentId,
+      tratarErroDeModelo: true,
       userMessage: texto,
       conversationId: ctx.conversationId,
       // As duas memórias entram no contexto do agente — e dos especialistas
@@ -417,6 +418,17 @@ const aiAgentNode: NodeDefinition = {
         objetivo_do_passo: str(c.objetivo),
       },
     });
+
+    // E1.5 — o modelo do agente falhou (descontinuado / parâmetro recusado): não
+    // há texto a repassar. O passo para com o motivo à vista (o admin já foi
+    // avisado pelo ai-agent.service) em vez de seguir adiante com saída vazia.
+    if (r.motivoTransferencia) {
+      return {
+        stop: true,
+        stopReason: r.motivoTransferencia,
+        output: { agente: agentId, modelo: r.model, motivo: r.motivoTransferencia, erro: r.erroDoModelo },
+      };
+    }
 
     // A saída estruturada vira variável de primeira classe: os nós seguintes
     // leem {{agente.etapa}}, {{agente.mensagem_de_resposta}} etc.
@@ -483,6 +495,7 @@ const aiAtender: NodeDefinition = {
     const r = await aiAgentService.run({
       accountId: ctx.accountId,
       agentId,
+      tratarErroDeModelo: true,
       userMessage: texto,
       conversationId: ctx.conversationId,
       memory: (ctx.vars.memoria ?? {}) as Record<string, unknown>,
@@ -501,6 +514,36 @@ const aiAtender: NodeDefinition = {
         objetivo_do_passo: str(c.objetivo),
       },
     });
+
+    // ---- MODELO FORA DO AR (E1.5) ----
+    //
+    // Descontinuado (404) ou parâmetro recusado (400): nunca silêncio. O lead
+    // recebe a mensagem de transferência do spec e sai pela porta `humano`
+    // (o bloco seguinte do fluxo atribui a conversa). O motivo interno fica em
+    // `output.motivo` e em `vars.transferencia.motivo` — o campo formal de
+    // motivo na conversa é da E3.1. O admin já foi avisado pelo ai-agent.service.
+    if (r.motivoTransferencia) {
+      const aviso = interpolate(str(c.mensagemAoTransferir), ctx.vars).trim();
+      if (aviso) await enviar(ctx, aviso);
+      return {
+        branch: 'humano',
+        vars: {
+          [saidaEm]: r.structured,
+          [`${saidaEm}_texto`]: '',
+          transferencia: { textoDoAgenteEnviado: false, motivo: r.motivoTransferencia },
+        },
+        output: {
+          rota: 'humano',
+          motivo: r.motivoTransferencia,
+          erro: r.erroDoModelo,
+          modelo: r.model,
+          texto: aviso || null,
+          textoDoAgenteEnviado: false,
+          simulado: ctx.shadow || undefined,
+          custoUsd: 0,
+        },
+      };
+    }
 
     const saida = (r.structured ?? { mensagem_de_resposta: r.text }) as Record<string, unknown>;
     const vars = { [saidaEm]: saida, [`${saidaEm}_texto`]: r.text };

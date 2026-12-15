@@ -14,7 +14,7 @@ export type AiProviderName = 'openai' | 'anthropic';
  * Quanto o modelo "pensa" antes de responder. Só vale nos modelos de raciocínio
  * (gpt-5*, o1..o9); nos outros o agente grava `null`.
  */
-export type NivelDeRaciocinio = 'minimal' | 'low' | 'medium' | 'high';
+export type NivelDeRaciocinio = 'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 export type AiAgentRole = 'classifier' | 'responder' | 'custom';
 export type KnowledgeDocStatus = 'pending' | 'indexing' | 'ready' | 'failed';
 
@@ -59,8 +59,22 @@ export interface AiAgent {
   subAgentIds: string[] | null;
   agenda: AiAgentAgenda | null;
   active: boolean;
+  /** Quantas versões do spec do kit já foram aplicadas; > 0 = agente provisionado. */
+  specVersao?: number;
+  /** E1.5 — modelo saindo do ar / indisponível (job diário). */
+  alertasModelo?: AlertaDeModelo[];
   createdAt: string;
   updatedAt: string;
+}
+
+export interface AlertaDeModelo {
+  agentId: string;
+  agente?: string;
+  model: string;
+  situacao: 'sai_em_breve' | 'indisponivel';
+  /** YYYY-MM-DD */
+  data: string | null;
+  diasRestantes?: number | null;
 }
 
 export interface AiAgentInput {
@@ -200,6 +214,14 @@ export const aiService = {
   },
 
   // ----- Agentes -----
+  /** Super admin: capacidades por modelo (níveis de raciocínio aceitos etc.). */
+  async listModelosAdmin(): Promise<{ model: string; niveisRaciocinio: NivelDeRaciocinio[] }[]> {
+    const res = await apiClient.get<DataEnvelope<{ model: string; niveisRaciocinio: NivelDeRaciocinio[] }[]>>(
+      '/api/admin/modelos'
+    );
+    return res.data ?? [];
+  },
+
   async listAgents(): Promise<AiAgent[]> {
     const res = await apiClient.get<DataEnvelope<AiAgent[]>>('/api/ai/agents');
     return res.data;

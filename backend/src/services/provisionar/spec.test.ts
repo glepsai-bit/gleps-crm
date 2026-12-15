@@ -180,7 +180,7 @@ describe('spec v1.1 — erros dos campos novos, em português e com caminho', ()
       servicos: [{ nome: 'X', valorPadrao: 10, unidade: 'cada' }],
     });
     expect(e).toContainEqual({ caminho: 'agente.papel', mensagem: 'papel precisa ser um de: sdr, recepcao, suporte' });
-    expect(e).toContainEqual({ caminho: 'agente.raciocinio', mensagem: 'raciocinio precisa ser um de: minimal, low, medium, high' });
+    expect(e).toContainEqual({ caminho: 'agente.raciocinio', mensagem: 'raciocinio precisa ser um de: none, minimal, low, medium, high, xhigh, max' });
     expect(e).toContainEqual({ caminho: 'servicos.0.unidade', mensagem: 'unidade precisa ser um de: sessao, mes, pacote, unidade, hora, avaliacao' });
     expect(e).toContainEqual({ caminho: 'vendas.objetivo', mensagem: 'vendas.objetivo precisa ser um de: agendar avaliacao, fechar, qualificar' });
   });

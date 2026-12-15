@@ -2277,6 +2277,32 @@ model AgentSpecVersion {
   @@map("agent_spec_versions")
 }
 
+/// Job de simulação assíncrona (E6.1). `conversas` é a bateria enviada;
+/// `relatorio` só existe com status 'pronto'. Sem FK: o job sobrevive ao agente
+/// pelo tempo de retenção e a limpeza é por data.
+model Simulacao {
+  id          String    @id @default(uuid()) @db.Uuid
+  accountId   String    @map("account_id") @db.Uuid
+  agentId     String    @map("agent_id") @db.Uuid
+  /// na_fila | rodando | pronto | erro
+  status      String    @default("na_fila") @db.VarChar(12)
+  feitas      Int       @default(0)
+  total       Int       @default(0)
+  conversas   Json
+  maxTurnos   Int       @default(12) @map("max_turnos")
+  relatorio   Json?
+  erro        String?
+  criadoPor   String?   @map("criado_por") @db.Uuid
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt   DateTime  @default(now()) @updatedAt @map("updated_at") @db.Timestamptz
+  terminadoEm DateTime? @map("terminado_em") @db.Timestamptz
+
+  @@index([accountId, status])
+  @@index([agentId])
+  @@index([createdAt])
+  @@map("simulacoes")
+}
+
 // ============================================
 // T-028 — MOTOR DE FLUXO DE ATENDIMENTO (Fase 2)
 // ============================================
@@ -2515,4 +2541,47 @@ model DisparoEnvio {
   @@index([conversationId])
   @@index([accountId, telefone])
   @@map("disparo_envios")
+}
+
+// ============================================
+// ALERTAS DE MODELO (backlog E1.5, migration 0078)
+// ============================================
+// Um por agente com fluxo no ar cujo modelo sai em breve ou ficou indisponível.
+// Reescrito pelo job diário (services/modelos-alerta.service.ts).
+model AlertaModelo {
+  agentId       String   @id @map("agent_id") @db.Uuid
+  accountId     String   @map("account_id") @db.Uuid
+  model         String   @db.VarChar(80)
+  situacao      String   @db.VarChar(20) // sai_em_breve | indisponivel
+  data          DateTime? @db.Date
+  detectadoEm   DateTime @default(now()) @map("detectado_em") @db.Timestamptz
+  atualizadoEm  DateTime @default(now()) @map("atualizado_em") @db.Timestamptz
+
+  @@index([accountId])
+  @@map("alertas_modelo")
+}
+
+// ============================================
+// CAPACIDADES POR MODELO (backlog E1.2, migration 0077)
+// ============================================
+// Parâmetros de chamada e preço de cada modelo, editáveis sem deploy
+// (PUT /api/admin/modelos/:model). Lida por services/ai/capacidades.ts.
+model ModeloIa {
+  model                    String    @id @db.VarChar(120)
+  provider                 String    @default("openai") @db.VarChar(20)
+  aceitaTemperature        Boolean   @default(false) @map("aceita_temperature")
+  /// max_tokens | max_completion_tokens
+  parametroLimite          String    @default("max_completion_tokens") @map("parametro_limite") @db.VarChar(30)
+  niveisRaciocinio         String[]  @default([]) @map("niveis_raciocinio")
+  /// chat | responses | nao
+  raciocinioComFerramentas String    @default("responses") @map("raciocinio_com_ferramentas") @db.VarChar(12)
+  aceitaVerbosity          Boolean   @default(false) @map("aceita_verbosity")
+  /// US$ por 1M de tokens; null = sem preço conhecido
+  precoEntrada             Decimal?  @map("preco_entrada") @db.Decimal(10, 4)
+  precoEntradaCache        Decimal?  @map("preco_entrada_cache") @db.Decimal(10, 4)
+  precoSaida               Decimal?  @map("preco_saida") @db.Decimal(10, 4)
+  descontinuaEm            DateTime? @map("descontinua_em") @db.Date
+  atualizadoEm             DateTime  @default(now()) @map("atualizado_em") @db.Timestamptz
+
+  @@map("modelos_ia")
 }

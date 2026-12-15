@@ -29,4 +29,9 @@ router.post('/agente/:agentId/reverter', (req, res, next) => provisionarControll
 router.post('/agente/:agentId/publicar', (req, res, next) => provisionarController.publicar(req, res, next));
 router.post('/agente/:agentId/simular', (req, res, next) => provisionarController.simular(req, res, next));
 
+// E6.1 — simulação assíncrona (POST /simular com { assincrono: true } faz o mesmo).
+router.post('/agente/:agentId/simulacoes', (req, res, next) => provisionarController.simulacoesCriar(req, res, next));
+router.get('/agente/:agentId/simulacoes/:jobId', (req, res, next) => provisionarController.simulacaoObter(req, res, next));
+router.get('/agente/:agentId/simular/:jobId', (req, res, next) => provisionarController.simulacaoObter(req, res, next));
+
 export default router;
