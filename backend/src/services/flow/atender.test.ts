@@ -22,6 +22,7 @@ const prismaMock = vi.hoisted(() => ({
   tag: { findFirst: vi.fn() },
   team: { findFirst: vi.fn() },
   flowRunStep: { create: vi.fn(), count: vi.fn() },
+  flowRun: { updateMany: vi.fn() },
 }));
 
 vi.mock('../../config/database', () => ({ prisma: prismaMock }));
@@ -34,6 +35,9 @@ vi.mock('../ai-agent.service', () => ({
   aiAgentService: { run: runAgentMock },
   AVAILABLE_TOOLS: {},
 }));
+
+const consentMock = vi.hoisted(() => ({ isOptedOut: vi.fn(), optOut: vi.fn() }));
+vi.mock('../whatsapp-consent.service', () => ({ whatsappConsentService: consentMock }));
 
 const sendMock = vi.hoisted(() => vi.fn());
 vi.mock('../whatsapp-send.service', () => ({ whatsappSendService: { send: sendMock } }));
@@ -113,6 +117,9 @@ beforeEach(() => {
   addLabelMock.mockResolvedValue(undefined);
   listOnlineMock.mockResolvedValue([]);
   pickAssigneeMock.mockResolvedValue(null);
+  prismaMock.flowRun.updateMany.mockResolvedValue({ count: 0 });
+  consentMock.isOptedOut.mockResolvedValue(false);
+  consentMock.optOut.mockResolvedValue({});
 });
 
 // ============================================
@@ -774,5 +781,163 @@ describe('o fluxo semeado', () => {
     // É decisão de negócio de cada cliente. Um padrão nosso seria palpite
     // sobre o negócio dele — e palpite que bloqueia atendimento.
     expect((atende!.config as { rotasSempreHumano: string[] }).rotasSempreHumano).toEqual([]);
+  });
+});
+
+// ============================================
+/*
+  E3.1 / E7.1 — a rota `encerrou` do schema provisionado.
+
+  A despedida sai ANTES do opt-out (depois dele o envio recusa). `pediu_parar`
+  tira o telefone das mensagens automáticas e cancela o follow-up; `sem_interesse`
+  e `concluido` só cancelam. Em sombra nada é gravado.
+*/
+describe('rota encerrou (E3.1 / E7.1)', () => {
+  const saida = (over: Record<string, unknown> = {}) => ({
+    intencao: 'recusa',
+    rota: 'encerrou',
+    motivo_transferencia: null,
+    motivo_encerramento: 'pediu_parar',
+    mensagem_de_resposta: 'Combinado, não te mando mais mensagem.',
+    resumo: 'Pediu para parar.',
+    ...over,
+  });
+
+  beforeEach(() => {
+    prismaMock.conversation.findFirst.mockResolvedValue({
+      assigneeId: null,
+      contact: { id: 'contato-1', telefone: '5511999990000' },
+    });
+    prismaMock.flowRun.updateMany.mockResolvedValue({ count: 1 });
+  });
+
+  it('pediu_parar: responde, sai pela porta encerrou, cancela o follow-up e registra o opt-out do telefone', async () => {
+    runAgentMock.mockResolvedValue(respostaAgente(saida()));
+
+    const r = await atender.execute(no(), ctx());
+
+    expect(r.branch).toBe('encerrou');
+    // A despedida sai primeiro...
+    expect(sendMock).toHaveBeenCalledWith('acc-1', expect.objectContaining({ content: 'Combinado, não te mando mais mensagem.' }));
+    // ...e só depois o opt-out.
+    expect(sendMock.mock.invocationCallOrder[0]).toBeLessThan(consentMock.optOut.mock.invocationCallOrder[0]);
+    expect(consentMock.optOut).toHaveBeenCalledWith(
+      'acc-1',
+      '5511999990000',
+      expect.objectContaining({ contactId: 'contato-1', source: 'agente_encerrou' })
+    );
+    // Só follow-up: o lembrete de reunião (agendaEventoId) fica.
+    const cancelamento = prismaMock.flowRun.updateMany.mock.calls[0][0];
+    expect(cancelamento.where).toMatchObject({
+      conversationId: 'conv-1',
+      accountId: 'acc-1',
+      status: 'sleeping',
+      agendaEventoId: null,
+    });
+    expect(cancelamento.data).toMatchObject({ status: 'skipped', stopReason: 'conversa_encerrada', runAfter: null });
+    expect(r.output).toMatchObject({
+      rota: 'encerrou',
+      intencao: 'recusa',
+      motivoEncerramento: 'pediu_parar',
+      encerramento: { motivo: 'pediu_parar', followupsCancelados: 1, optOut: 'registrado' },
+    });
+  });
+
+  it('sem_interesse e concluido: cancela o follow-up e NÃO registra opt-out', async () => {
+    for (const motivo of ['sem_interesse', 'concluido']) {
+      consentMock.optOut.mockClear();
+      runAgentMock.mockResolvedValue(respostaAgente(saida({ motivo_encerramento: motivo })));
+      const r = await atender.execute(no(), ctx());
+      expect(r.branch).toBe('encerrou');
+      expect(consentMock.optOut).not.toHaveBeenCalled();
+      expect(r.output).toMatchObject({ encerramento: { motivo, followupsCancelados: 1, optOut: null } });
+    }
+  });
+
+  it('telefone que já está fora não é regravado; sem telefone não quebra; falha no opt-out aparece no passo', async () => {
+    runAgentMock.mockResolvedValue(respostaAgente(saida()));
+    consentMock.isOptedOut.mockResolvedValue(true);
+    let r = await atender.execute(no(), ctx());
+    expect(consentMock.optOut).not.toHaveBeenCalled();
+    expect(r.output).toMatchObject({ encerramento: { optOut: 'ja_estava' } });
+
+    prismaMock.conversation.findFirst.mockResolvedValue({ assigneeId: null, contact: { id: 'c', telefone: null } });
+    r = await atender.execute(no(), ctx());
+    expect(r.branch).toBe('encerrou');
+    expect(r.output).toMatchObject({ encerramento: { optOut: 'sem_telefone' } });
+
+    prismaMock.conversation.findFirst.mockResolvedValue({ assigneeId: null, contact: { id: 'c', telefone: '5511999990000' } });
+    consentMock.isOptedOut.mockResolvedValue(false);
+    consentMock.optOut.mockRejectedValue(new Error('banco caiu'));
+    r = await atender.execute(no(), ctx());
+    expect(r.branch).toBe('encerrou');
+    expect(r.output).toMatchObject({ encerramento: { optOut: 'falhou' } });
+  });
+
+  it('em sombra (simulador, Testar): nada é gravado e o passo mostra o que aconteceria', async () => {
+    runAgentMock.mockResolvedValue(respostaAgente(saida()));
+    const r = await atender.execute(no(), ctx({ shadow: true }));
+    expect(r.branch).toBe('encerrou');
+    expect(consentMock.optOut).not.toHaveBeenCalled();
+    expect(prismaMock.flowRun.updateMany).not.toHaveBeenCalled();
+    expect(r.output).toMatchObject({ encerramento: { motivo: 'pediu_parar', optOut: 'simulado' } });
+  });
+
+  it('agente antigo (resolver_conversa, sem motivo): continua saindo por encerrou, só cancela o follow-up', async () => {
+    runAgentMock.mockResolvedValue(respostaAgente({ mensagem_de_resposta: 'Até mais!', resolver_conversa: true }));
+    const r = await atender.execute(no(), ctx());
+    expect(r.branch).toBe('encerrou');
+    expect(consentMock.optOut).not.toHaveBeenCalled();
+  });
+
+  it('respondeu e humano não tocam em follow-up nem em opt-out', async () => {
+    runAgentMock.mockResolvedValue(respostaAgente(saida({ rota: 'respondeu', motivo_encerramento: null })));
+    const r = await atender.execute(no(), ctx());
+    expect(r.branch).toBe('respondeu');
+    expect(prismaMock.flowRun.updateMany).not.toHaveBeenCalled();
+    expect(consentMock.optOut).not.toHaveBeenCalled();
+  });
+});
+
+// ============================================
+describe('rota humano com motivo e intenção (E3.1)', () => {
+  const humano = (over: Record<string, unknown> = {}) => ({
+    intencao: 'urgencia',
+    rota: 'humano',
+    motivo_transferencia: 'item_1',
+    motivo_encerramento: null,
+    mensagem_de_resposta: 'Procure o pronto-socorro. Já aviso a equipe.',
+    resumo: 'Urgência.',
+    ...over,
+  });
+  const noHumano = () => no({ rotasSempreHumano: ['humano'], enviarTextoAoTransferir: true });
+
+  it('registra o motivo no passo e na variável transferencia', async () => {
+    runAgentMock.mockResolvedValue(respostaAgente(humano()));
+    const r = await atender.execute(noHumano(), ctx());
+    expect(r.branch).toBe('humano');
+    expect(r.output).toMatchObject({ motivo: 'assunto_sempre_humano', motivoTransferencia: 'item_1', intencao: 'urgencia' });
+    expect(r.output).not.toHaveProperty('alertaTransferenciaIndevida');
+    expect(r.vars?.transferencia).toMatchObject({ motivo: 'item_1' });
+  });
+
+  it('motivo interno "verificador" (humano sem motivo duas vezes) vem do motor e é o que fica registrado', async () => {
+    runAgentMock.mockResolvedValue({
+      ...respostaAgente(humano({ motivo_transferencia: null, intencao: 'outro' })),
+      motivoInternoDeTransferencia: 'verificador',
+    });
+    const r = await atender.execute(noHumano(), ctx());
+    expect(r.branch).toBe('humano');
+    expect(r.output).toMatchObject({ motivoTransferencia: 'verificador' });
+  });
+
+  it('humano com intenção de agendar, dúvida, preço ou objeção por fora_do_escopo ganha o alerta; por regra do cliente (item_N), não', async () => {
+    runAgentMock.mockResolvedValue(respostaAgente(humano({ intencao: 'agendar', motivo_transferencia: 'fora_do_escopo' })));
+    let r = await atender.execute(noHumano(), ctx());
+    expect(r.output).toMatchObject({ alertaTransferenciaIndevida: true });
+
+    runAgentMock.mockResolvedValue(respostaAgente(humano({ intencao: 'preco', motivo_transferencia: 'item_2' })));
+    r = await atender.execute(noHumano(), ctx());
+    expect(r.output).not.toHaveProperty('alertaTransferenciaIndevida');
   });
 });

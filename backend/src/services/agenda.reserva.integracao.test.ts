@@ -149,14 +149,14 @@ describe('venda com agendamento em 3 turnos', () => {
     const c = await cenario();
     const conversa = await c.novaConversa();
     const nada = await agendaService.agendar({ accountId: c.account.id, agenda: c.agenda, ref: null, contactId: c.contato.id, conversationId: conversa.id, shadow: false });
-    expect(nada).toEqual({ ok: false, motivo: 'não há reserva pendente nesta conversa — consulte os horários, ofereça, e chame agendar com o id do horário escolhido' });
+    expect(nada).toEqual({ ok: false, motivo: 'não há reserva pendente nesta conversa — consulte os horários e chame reservar com o id do horário escolhido' });
 
     const { horarios } = await agendaService.consultarHorarios({ accountId: c.account.id, agenda: c.agenda, produtoId: c.produto.id, conversationId: conversa.id });
     await agendaService.reservar({ accountId: c.account.id, agenda: c.agenda, horarioId: horarios[0].id, contactId: c.contato.id, conversationId: conversa.id, shadow: false });
     const inventada = await agendaService.agendar({ accountId: c.account.id, agenda: c.agenda, ref: 'terça às 15h', contactId: c.contato.id, conversationId: conversa.id, shadow: false });
     expect(inventada).toEqual({
       ok: false,
-      motivo: `Não reconheci esse horário. Se o lead confirmou a reserva de ${horarios[0].rotulo}, chame agendar sem id; se quer outro horário, consulte de novo.`,
+      motivo: `Não reconheci esse horário. A reserva desta conversa é ${horarios[0].rotulo}: agendar sem id marca essa; para outro horário, consulte de novo.`,
     });
     // Nada foi marcado e a reserva continua de pé para o "sim" de verdade.
     expect(await prismaTest.calendarEvent.count({ where: { accountId: c.account.id, status: 'scheduled' } })).toBe(0);

@@ -8,6 +8,8 @@
  */
 
 import { describe, it, expect } from 'vitest';
+import { validateAgainstSchema, completarNulos } from '../ai/json-schema-lite';
+import { schemaEhEstrito } from '../ai/responses';
 import { montarPrompt, schemaDeSaida, linhaDoCatalogo, LIMITE_PROMPT_CHARS, PromptLongoDemaisError } from './prompt';
 import { validarSpec } from './spec';
 import { SPEC_MINIMO, SPEC_CLINICA, SPEC_SDR } from './fixtures.test-util';
@@ -63,7 +65,7 @@ describe('montarPrompt — spec completo (clínica, papel recepcao)', () => {
     expect(prompt).toContain('- Qual seu nome?');
     expect(prompt).toContain('ferramenta `lembrar`');
     expect(prompt).toContain('- motivo: motivo do contato');
-    expect(prompt).toContain('consulte a base de conhecimento antes de responder.');
+    expect(prompt).toContain('consulte a base quando a resposta não estiver neste prompt.');
     expect(prompt).toContain('É PROIBIDO dizer "vou confirmar com a equipe", "vou verificar e te retorno" ou qualquer promessa de retorno sem transferir');
     expect(prompt).toContain('transfira (rota "humano") explicando o motivo ao lead');
     expect(prompt).not.toContain('Diga que vai confirmar com a equipe');
@@ -72,38 +74,60 @@ describe('montarPrompt — spec completo (clínica, papel recepcao)', () => {
   it('AGENDA: o roteiro pelas ferramentas, a reserva guardada na conversa e a proibição de inventar horário', () => {
     expect(prompt).toContain('Nunca invente, calcule ou prometa horário');
     expect(prompt).toContain('`consultar_horarios`');
-    expect(prompt).toContain('só depois do sim explícito, `agendar`');
     expect(prompt).toContain('A reserva fica guardada na conversa');
     expect(prompt).toContain('menos de 2h de antecedência');
-    // Sem `agenda.exigirReserva` o roteiro é o de sempre, com o atalho do "sim" direto.
-    expect(prompt).toContain('→ ofereça até 3 opções com dia da semana e data → o lead escolhe → `reservar` → pergunte "confirmo?" →');
-    expect(prompt).toContain('Se ele já disse "sim" ao horário ofertado, `agendar` aceita o horário direto.');
-    expect(prompt).not.toContain('`agendar` só marca o que foi reservado');
+    // E4.1: nada de "peça o período", nada do atalho "agendar aceita o horário direto".
+    expect(prompt).not.toContain('peça o período');
+    expect(prompt).not.toContain('aceita o horário direto');
+    expect(prompt).not.toContain('Se ele já disse "sim"');
+    expect(prompt).toContain('se a pessoa disse dia ou período, consulte com ele; se não disse, consulte e ofereça as primeiras opções');
+    expect(prompt).toContain('consulte com `quantidade` 1 e reserve esse horário');
   });
 
   /*
-    02/12 — `agenda.exigirReserva`. Com a trava, a ferramenta recusa marcar sem
-    reserva: o prompt não pode continuar ensinando o atalho (o modelo medido
-    seguia o texto e pulava a reserva em 1 de cada 3 conversas). O roteiro
-    também passa a reservar de uma vez o horário que o lead já apontou.
+    Onda 2 / 2A — o fecho depende de o serviço agendável ter valor. A trava
+    (`agenda.exigirReserva`) é a ferramenta; o texto só diz o roteiro.
   */
-  it('AGENDA com agenda.exigirReserva: sem o atalho do "sim" direto, com o valor antes do "confirmo?" e a oferta direta', () => {
-    const comTrava = montarPrompt(validarSpec({ ...SPEC_CLINICA, agenda: { ...SPEC_CLINICA.agenda!, exigirReserva: true } }));
-    expect(comTrava).toContain(
-      'Roteiro: entenda o serviço → `consultar_horarios` (peça o período que a pessoa prefere: manhã, tarde, um dia) → se o lead já apontou um horário (o primeiro, o mais cedo, uma hora exata), reserve esse sem listar opções; senão, ofereça até 3 opções com dia da semana e data e espere a escolha → `reservar` → diga o valor do serviço, se ele tiver valor, e pergunte "confirmo?" → só depois do sim explícito, `agendar`.'
-    );
-    expect(comTrava).toContain(
-      'A reserva fica guardada na conversa: quando o lead confirmar na mensagem seguinte, chame `agendar` (sem precisar repetir a referência). `agendar` só marca o que foi reservado: sem reserva — ou, em serviço com valor, sem você ter informado esse valor ao lead depois de reservar — a ferramenta recusa.'
-    );
-    expect(comTrava).not.toContain('aceita o horário direto');
-    expect(comTrava).not.toContain('Se ele já disse "sim"');
-    // O resto da seção não muda.
-    expect(comTrava).toContain('Nunca invente, calcule ou prometa horário');
-    expect(comTrava).toContain('Para remarcar ou cancelar: `minha_reuniao` primeiro');
-    expect(comTrava).toContain('menos de 2h de antecedência');
-    // E só a seção AGENDA muda: tirando ela, os dois prompts são iguais.
-    const semAgenda = (texto: string) => texto.split('\n\n---\n\n').filter((bloco) => !bloco.startsWith('AGENDA')).join('|');
-    expect(semAgenda(comTrava)).toBe(semAgenda(prompt));
+  it('AGENDA: serviço com valor → dia, hora e valor e "pode marcar?"; sem valor → a escolha já é a confirmação; misto → os dois', () => {
+    const secao = (p: string) => p.split('\n\n---\n\n').find((b) => b.startsWith('AGENDA')) ?? '';
+    const soComValor = montarPrompt(validarSpec({ ...SPEC_CLINICA, servicos: [{ nome: 'Consulta', duracaoMinutos: 30, valorPadrao: 250 }] }));
+    const comValor = secao(soComValor);
+    expect(comValor).toContain('o lead escolhe → `reservar` → diga dia, hora e valor e pergunte se pode marcar → no sim, `agendar`');
+    expect(comValor).toContain('`agendar` só marca o que foi reservado e, em serviço com valor, só depois de você ter escrito esse valor ao lead em reais');
+    expect(comValor).not.toContain('a escolha de um horário oferecido já é a confirmação');
+
+    const servicos = (lista: unknown[]) => montarPrompt(validarSpec({ ...SPEC_CLINICA, servicos: lista }));
+    const gratis = secao(servicos([{ nome: 'Avaliação', duracaoMinutos: 30, valorPadrao: 0 }, { nome: 'Retorno', duracaoMinutos: 20 }]));
+    expect(gratis).toContain('a escolha de um horário oferecido já é a confirmação: `reservar` e `agendar` no mesmo turno');
+    expect(gratis).not.toContain('diga dia, hora e valor');
+
+    const misto = secao(servicos([{ nome: 'Avaliação', duracaoMinutos: 30, valorPadrao: 0 }, { nome: 'Consulta', duracaoMinutos: 30, valorPadrao: 250 }]));
+    expect(misto).toContain('Serviço com valor: o lead escolhe → `reservar` → diga dia, hora e valor');
+    expect(misto).toContain('Serviço sem valor: a escolha de um horário oferecido já é a confirmação');
+  });
+
+  it('E4.1: precedência do spec no topo das REGRAS e nenhuma frase fixa que contradiz o spec', () => {
+    const regras = prompt.split('\n\n---\n\n').find((b) => b.startsWith('REGRAS')) ?? '';
+    expect(regras.split('\n\n')[1]).toBe('Quando o spec deste cliente disser diferente deste texto padrão, vale o spec.');
+    const vendedor = montarPrompt(validarSpec({ ...SPEC_CLINICA, agente: { ...SPEC_CLINICA.agente, papel: 'sdr' } }));
+    for (const velha of [
+      'a pessoa precisa sentir que foi ouvida antes de ser encaminhada',
+      'explique que não é algo que você pode tratar e ofereça a equipe',
+      'a pergunta sair do seu escopo depois de uma tentativa honesta',
+      'Em urgência de saúde, oriente a procurar atendimento de emergência',
+      'Não repita o que a pessoa acabou de dizer',
+      'consulte a base de conhecimento antes de responder',
+      'sem pular para a oferta',
+      'registre e ofereça retomar depois',
+    ]) {
+      expect(prompt).not.toContain(velha);
+      expect(vendedor).not.toContain(velha);
+    }
+    expect(vendedor).toContain('pule a etapa cujo dado a pessoa já deu');
+    expect(vendedor).toContain('aceite e deixe a porta aberta');
+    expect(prompt).toContain('diga que não pode avaliar isso por mensagem e ofereça o próximo passo do roteiro');
+    expect(prompt).toContain('querer agendar, perguntar preço ou ter dúvida não é motivo de transferência');
+    expect(prompt).toContain('Não parafraseie o que a pessoa disse');
   });
 
   it('REGRAS: nunca responder, sempre transferir, limites e links', () => {
@@ -121,7 +145,7 @@ describe('montarPrompt — spec completo (clínica, papel recepcao)', () => {
     // ("pode ir separando seus documentos"). Quem espera só aguarda: a equipe responde na conversa.
     expect(prompt).toContain('o motivo (sem detalhe técnico) e que a equipe responde por aqui; a pessoa só aguarda. Ex.:');
     expect(prompt).not.toContain('o que fazer enquanto espera');
-    expect(prompt).toContain('oriente a procurar atendimento de emergência ou pronto-socorro agora');
+    expect(prompt).toContain('Na urgência, transfira de imediato com a orientação que o briefing deste cliente der, sem perguntar sobre sintoma.');
     expect(prompt).toContain('Esse texto é enviado à pessoa antes da transferência. Se você não escrever nada, o sistema manda: "Vou chamar alguém da equipe para te ajudar, um instante."');
     expect(prompt).not.toContain('não escreva despedida');
   });
@@ -270,12 +294,75 @@ describe('limite de tamanho', () => {
   });
 });
 
-describe('schemaDeSaida', () => {
-  it('rota fechada em respondeu|humano, resumo opcional, mensagem com rota humano = orientação', () => {
+describe('schemaDeSaida (E3.1)', () => {
+  type Prop = { type: unknown; enum?: unknown[]; description: string };
+  const props = (s: ReturnType<typeof schemaDeSaida>) => s.properties as unknown as Record<string, Prop>;
+  const specComRegras = validarSpec({
+    ...SPEC_MINIMO,
+    regras: { sempreTransferir: ['Cobrança ou pagamento em atraso', 'Reclamação grave'] },
+  });
+
+  it('seis campos na ordem do contrato, todos obrigatórios e objeto fechado (modo estrito)', () => {
     const s = schemaDeSaida();
-    expect((s.properties.rota as { enum: string[] }).enum).toEqual(['respondeu', 'humano']);
-    expect(s.required).toEqual(['mensagem_de_resposta', 'rota']);
-    expect(s.properties).toHaveProperty('resumo');
-    expect(s.properties.mensagem_de_resposta.description).toContain('1–2 frases de orientação');
+    const ordem = ['intencao', 'rota', 'motivo_transferencia', 'motivo_encerramento', 'mensagem_de_resposta', 'resumo'];
+    expect(Object.keys(s.properties)).toEqual(ordem);
+    expect(s.required).toEqual(ordem);
+    expect(s.additionalProperties).toBe(false);
+    expect(schemaEhEstrito(s)).toBe(true);
+  });
+
+  it('rota: respondeu | humano | encerrou; intenção e motivo de encerramento são enums fechados', () => {
+    const p = props(schemaDeSaida());
+    expect(p.rota.enum).toEqual(['respondeu', 'humano', 'encerrou']);
+    expect(p.intencao.enum).toEqual(['agendar', 'duvida', 'preco', 'objecao', 'recusa', 'urgencia', 'saudacao', 'outro']);
+    expect(p.motivo_encerramento.type).toEqual(['string', 'null']);
+    expect(p.motivo_encerramento.enum).toEqual(['pediu_parar', 'sem_interesse', 'concluido', null]);
+  });
+
+  it('motivo_transferencia: item_N por item de sempreTransferir + fora_do_escopo + null; sem o spec, só fora_do_escopo', () => {
+    const p = props(schemaDeSaida(specComRegras));
+    expect(p.motivo_transferencia.type).toEqual(['string', 'null']);
+    expect(p.motivo_transferencia.enum).toEqual(['item_1', 'item_2', 'fora_do_escopo', null]);
+    // O modelo precisa saber o que cada chave quer dizer.
+    expect(p.motivo_transferencia.description).toContain('item_1 = Cobrança ou pagamento em atraso');
+    expect(props(schemaDeSaida()).motivo_transferencia.enum).toEqual(['fora_do_escopo', null]);
+  });
+
+  it('os motivos internos do motor não entram no enum do modelo', () => {
+    const enumDoModelo = props(schemaDeSaida(specComRegras)).motivo_transferencia.enum;
+    for (const interno of ['modelo_indisponivel', 'erro_modelo', 'verificador']) {
+      expect(enumDoModelo).not.toContain(interno);
+    }
+  });
+
+  it('o validador do motor aceita o schema: compatível com a saída antiga (só rota/mensagem/resumo) depois de completar os nulos', () => {
+    const s = schemaDeSaida(specComRegras);
+    const valida = (v: unknown) => validateAgainstSchema(completarNulos(v, s), s).valid;
+    const base = { intencao: 'duvida', rota: 'respondeu', mensagem_de_resposta: 'oi', resumo: 'x' };
+    expect(valida(base)).toBe(true);
+    expect(valida({ ...base, rota: 'humano', motivo_transferencia: 'item_2' })).toBe(true);
+    expect(valida({ ...base, rota: 'humano', motivo_transferencia: 'verificador' })).toBe(false);
+    expect(valida({ ...base, rota: 'encerrou', motivo_encerramento: 'pediu_parar' })).toBe(true);
+    expect(valida({ ...base, rota: 'encerrou', motivo_encerramento: 'cansei' })).toBe(false);
+    expect(valida({ ...base, intencao: 'preco_tratamento' })).toBe(false);
+  });
+
+  it('a mensagem com rota humano continua sendo a orientação', () => {
+    expect(props(schemaDeSaida()).mensagem_de_resposta.description).toContain('1–2 frases de orientação');
+  });
+});
+
+describe('FORMATO (E3.1 / E4.1): sem caixa alta e com a linha do encerrou', () => {
+  const formato = montarPrompt(validarSpec(SPEC_MINIMO)).split('FORMATO DA RESPOSTA')[1];
+
+  it('manda usar encerrou quando a pessoa pedir para parar ou disser que não tem interesse', () => {
+    expect(formato).toContain('Use "encerrou" quando a pessoa pedir para não receber mais mensagens');
+    expect(formato).toContain('disser que não tem interesse');
+    expect(formato).toContain('motivo_transferencia');
+  });
+
+  it('o tom é normal: nada de "É PROIBIDO" nem "Responda SEMPRE"', () => {
+    expect(formato).not.toContain('PROIBIDO');
+    expect(formato).not.toContain('SEMPRE');
   });
 });

@@ -254,12 +254,12 @@ export function formatHitsForPrompt(
     return motivo === 'busca_indisponivel'
       ? 'BASE DE CONHECIMENTO — indisponível nesta mensagem.\n' +
           'Não foi possível consultar o material do negócio agora. NÃO afirme preço, ' +
-          'prazo, política ou condição de memória: diga que vai confirmar e retorna.'
+          'prazo, política ou condição de memória: essa informação não está disponível aqui; diga isso em uma frase e siga com o próximo passo.'
       : 'BASE DE CONHECIMENTO — nenhum trecho relevante para esta mensagem.\n' +
           'Isso não quer dizer que a informação não exista: pode ser que a busca não ' +
           'tenha casado. Se o assunto aparece no índice acima, use a ferramenta de ' +
-          'busca com outras palavras. Se não achar, diga que vai confirmar — nunca ' +
-          'invente preço, prazo ou política.';
+          'busca com outras palavras. Se não achar, essa informação não está disponível aqui; ' +
+          'diga isso em uma frase e siga com o próximo passo — nunca invente preço, prazo ou política.';
   }
   const blocks = hits.map(
     (h, i) => `[${i + 1}] (fonte: ${h.docTitle || 'sem título'})\n${h.content}`
@@ -267,7 +267,7 @@ export function formatHitsForPrompt(
   return (
     'BASE DE CONHECIMENTO — trechos relevantes para esta mensagem.\n' +
     'Use apenas o que estiver aqui como fato sobre o negócio; se a resposta não estiver ' +
-    'nestes trechos, diga que vai verificar em vez de inventar.\n\n' +
+    'nestes trechos, essa informação não está disponível aqui: diga isso em uma frase e siga com o próximo passo, sem inventar.\n\n' +
     blocks.join('\n\n---\n\n')
   );
 }

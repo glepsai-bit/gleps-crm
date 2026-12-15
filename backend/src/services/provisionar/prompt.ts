@@ -19,14 +19,21 @@
  * base, etapas reais) o `ai-agent.service` acrescenta em tempo de execução.
  */
 
-import type { SpecV1 } from './spec';
+import { servicosAgendaveis, type SpecV1 } from './spec';
+import {
+  INTENCOES,
+  ROTAS,
+  MOTIVOS_DE_ENCERRAMENTO,
+  MOTIVO_FORA_DO_ESCOPO,
+  chavesDeTransferencia,
+} from '../ai/saida-do-agente';
 import { FOLLOWUP_PROMPT_HINT } from '../flow/followup-graph';
 
 /** Teto do prompt gerado. Acima disso o operador precisa encurtar o briefing. */
 export const LIMITE_PROMPT_CHARS = 30_000;
 
 const TOM: Record<SpecV1['agente']['tom'], string> = {
-  acolhedor: 'acolhedor e próximo — a pessoa precisa sentir que foi ouvida antes de ser encaminhada',
+  acolhedor: 'acolhedor e próximo — reaja em meia frase ao ponto principal e siga para o próximo passo',
   direto: 'direto e objetivo — responde o que foi perguntado, sem rodeio nem floreio',
   formal: 'formal e cortês — trata por "você", sem gíria, sem intimidade',
   descontraido: 'descontraído e leve — conversa como gente, sem perder a clareza',
@@ -160,7 +167,7 @@ function secaoComoAtender(spec: SpecV1): string {
     );
   }
   blocos.push(
-    'Se a pergunta for sobre o negócio (preço, horário, convênio, como funciona), consulte a base de conhecimento antes de responder.'
+    'Se a pergunta for sobre o negócio (preço, horário, convênio, como funciona), consulte a base quando a resposta não estiver neste prompt.'
   );
   blocos.push(
     'Não está na base nem aqui? Diga com clareza que não tem essa informação. Se é algo que só a equipe responde, transfira (rota "humano") explicando o motivo ao lead. É PROIBIDO dizer "vou confirmar com a equipe", "vou verificar e te retorno" ou qualquer promessa de retorno sem transferir: você não volta depois, e a pessoa fica esperando.'
@@ -175,7 +182,7 @@ function secaoComoVender(spec: SpecV1): string {
   const blocos: string[] = [`Objetivo da conversa: ${OBJETIVO_DE_VENDA[objetivo]}.`];
   const roteiro = v && v.roteiro.length > 0 ? v.roteiro : ROTEIRO_PADRAO;
   blocos.push(
-    `Roteiro (siga a ordem; avance só quando a etapa anterior estiver cumprida, sem pular para a oferta):\n${numerada(roteiro)}`
+    `Roteiro (siga o roteiro; pule a etapa cujo dado a pessoa já deu e, quando ela já trouxe o interesse, vá para a oferta):\n${numerada(roteiro)}`
   );
   if (v && v.gatilhos.length > 0) {
     blocos.push(`Quando oferecer (gatilhos — ao ver um deles, é hora de propor o próximo passo):\n${lista(v.gatilhos)}`);
@@ -187,7 +194,7 @@ function secaoComoVender(spec: SpecV1): string {
   if (v?.fechamento?.trim()) {
     blocos.push(`Fechamento: ${v.fechamento.trim()}`);
   }
-  blocos.push('Nunca pressione: uma oferta por vez, e se a pessoa disser que não é o momento, registre e ofereça retomar depois.');
+  blocos.push('Nunca pressione: se a pessoa disser que não é o momento, aceite e deixe a porta aberta.');
   return `COMO VENDER\n\n${blocos.join('\n\n')}`;
 }
 
@@ -198,20 +205,25 @@ function celula(texto: string): string {
 
 function secaoAgenda(spec: SpecV1): string {
   if (!spec.agenda.ativo) return '';
-  // `agenda.exigirReserva`: o atalho "agendar aceita o horário direto" sai do
-  // texto (a ferramenta passa a recusar), e o roteiro manda reservar de uma
-  // vez o horário que o lead já apontou. Desligado, o texto é o de sempre.
-  const linhas = spec.agenda.exigirReserva
-    ? [
-        'Você marca horário pelas ferramentas de agenda. Nunca invente, calcule ou prometa horário por conta própria.',
-        'Roteiro: entenda o serviço → `consultar_horarios` (peça o período que a pessoa prefere: manhã, tarde, um dia) → se o lead já apontou um horário (o primeiro, o mais cedo, uma hora exata), reserve esse sem listar opções; senão, ofereça até 3 opções com dia da semana e data e espere a escolha → `reservar` → diga o valor do serviço, se ele tiver valor, e pergunte "confirmo?" → só depois do sim explícito, `agendar`.',
-        'A reserva fica guardada na conversa: quando o lead confirmar na mensagem seguinte, chame `agendar` (sem precisar repetir a referência). `agendar` só marca o que foi reservado: sem reserva — ou, em serviço com valor, sem você ter informado esse valor ao lead depois de reservar — a ferramenta recusa.',
-      ]
-    : [
-        'Você marca horário pelas ferramentas de agenda. Nunca invente, calcule ou prometa horário por conta própria.',
-        'Roteiro: entenda o serviço → `consultar_horarios` (peça o período que a pessoa prefere: manhã, tarde, um dia) → ofereça até 3 opções com dia da semana e data → o lead escolhe → `reservar` → pergunte "confirmo?" → só depois do sim explícito, `agendar`.',
-        'A reserva fica guardada na conversa: quando o lead confirmar na mensagem seguinte, chame `agendar` (sem precisar repetir a referência). Se ele já disse "sim" ao horário ofertado, `agendar` aceita o horário direto.',
-      ];
+  // O fecho depende de o serviço ter valor: com valor, o lead ouve dia, hora e
+  // valor antes do "pode marcar?"; sem valor, escolher o horário oferecido já é
+  // a confirmação. A trava (`agenda.exigirReserva`) garante o que o texto pede.
+  const agendaveis = servicosAgendaveis(spec);
+  const comValor = agendaveis.some((s) => (s.valorPadrao ?? 0) > 0);
+  const semValor = agendaveis.some((s) => !((s.valorPadrao ?? 0) > 0));
+  const fechoComValor = 'o lead escolhe → `reservar` → diga dia, hora e valor e pergunte se pode marcar → no sim, `agendar`';
+  const fechoSemValor = 'a escolha de um horário oferecido já é a confirmação: `reservar` e `agendar` no mesmo turno';
+  const fecho =
+    comValor && semValor
+      ? `Serviço com valor: ${fechoComValor}. Serviço sem valor: ${fechoSemValor}`
+      : comValor
+        ? fechoComValor
+        : fechoSemValor;
+  const linhas = [
+    'Você marca horário pelas ferramentas de agenda. Nunca invente, calcule ou prometa horário por conta própria.',
+    `Roteiro: entenda o serviço → \`consultar_horarios\` (se a pessoa disse dia ou período, consulte com ele; se não disse, consulte e ofereça as primeiras opções) → ofereça até 3 opções com dia da semana e data (se ela pediu "o primeiro" ou "o mais cedo", consulte com \`quantidade\` 1 e reserve esse horário) → ${fecho}.`,
+    'A reserva fica guardada na conversa: quando o lead confirmar na mensagem seguinte, chame `agendar` sem id. `agendar` só marca o que foi reservado e, em serviço com valor, só depois de você ter escrito esse valor ao lead em reais; sem isso a ferramenta recusa.',
+  ];
   linhas.push(
     'Se a ferramenta disser que o horário acabou de ser ocupado ou que a reserva venceu, consulte de novo e ofereça outros — não diga que marcou.',
     'Depois de marcar, confirme dia e horário exatos e avise que a pessoa recebe um lembrete.',
@@ -225,12 +237,15 @@ function secaoAgenda(spec: SpecV1): string {
   return `AGENDA\n\n${linhas.join('\n')}`;
 }
 
+/** Declara quem vence quando o spec e o texto padrão divergem. */
+export const PRECEDENCIA_DO_SPEC = 'Quando o spec deste cliente disser diferente deste texto padrão, vale o spec.';
+
 function secaoRegras(spec: SpecV1): string {
   const r = spec.regras;
   const blocos: string[] = [];
   if (r.nuncaResponder.length > 0) {
     blocos.push(
-      `NUNCA responda sobre (mesmo que insistam — explique que não é algo que você pode tratar e ofereça a equipe):\n${lista(r.nuncaResponder)}`
+      `NUNCA responda sobre (mesmo que insistam — diga que não pode avaliar isso por mensagem e ofereça o próximo passo do roteiro):\n${lista(r.nuncaResponder)}`
     );
   }
   if (r.sempreTransferir.length > 0) {
@@ -245,13 +260,13 @@ function secaoRegras(spec: SpecV1): string {
     );
   }
   if (blocos.length === 0) return '';
-  return `REGRAS\n\n${blocos.join('\n\n')}`;
+  return `REGRAS\n\n${[PRECEDENCIA_DO_SPEC, ...blocos].join('\n\n')}`;
 }
 
 function secaoTransferencia(spec: SpecV1): string {
   const linhas = [
-    'Transfira (rota "humano") quando: o lead pedir explicitamente uma pessoa; houver reclamação, urgência ou situação delicada; a pergunta sair do seu escopo depois de uma tentativa honesta; ou qualquer item de "sempre transferir" aparecer.',
-    'Ao transferir, escreva em mensagem_de_resposta 1 ou 2 frases de orientação para a pessoa: o motivo (sem detalhe técnico) e que a equipe responde por aqui; a pessoa só aguarda. Ex.: "Vou te passar para a equipe, que resolve isso melhor do que eu — já te respondem por aqui." Em urgência de saúde, oriente a procurar atendimento de emergência ou pronto-socorro agora, antes de qualquer outra coisa.',
+    'Transfira (rota "humano") quando: o lead pedir explicitamente uma pessoa; houver reclamação, urgência ou situação delicada; a pessoa insistir num pedido que você não pode atender, depois de você responder com o que tem e voltar ao assunto uma vez (querer agendar, perguntar preço ou ter dúvida não é motivo de transferência); ou qualquer item de "sempre transferir" aparecer.',
+    'Ao transferir, escreva em mensagem_de_resposta 1 ou 2 frases de orientação para a pessoa: o motivo (sem detalhe técnico) e que a equipe responde por aqui; a pessoa só aguarda. Ex.: "Vou te passar para a equipe, que resolve isso melhor do que eu — já te respondem por aqui." Na urgência, transfira de imediato com a orientação que o briefing deste cliente der, sem perguntar sobre sintoma.',
     `Esse texto é enviado à pessoa antes da transferência. Se você não escrever nada, o sistema manda: "${spec.transferencia.mensagemAoCliente.trim()}"`,
     'Em `resumo`, deixe para a equipe o que a pessoa quer e o que já foi combinado.',
   ];
@@ -265,7 +280,7 @@ function secaoEstilo(): string {
       '- Português do Brasil, sem emoji, sem markdown, sem lista com marcadores na mensagem ao lead.',
       '- Curto: até 3 frases por mensagem, como quem digita no WhatsApp.',
       '- Uma pergunta por vez. Nunca duas perguntas na mesma mensagem.',
-      '- Não repita o que a pessoa acabou de dizer nem o que já está na memória.',
+      '- Não parafraseie o que a pessoa disse; use em meia frase só o que justifica o próximo passo. Não repita o que está na memória nem pergunta já respondida.',
       '- Não prometa prazo, resultado ou desconto que não esteja nas informações acima.',
       '- Áudio não transcrito: peça para escrever.',
     ].join('\n')
@@ -292,10 +307,16 @@ function secaoFollowup(spec: SpecV1): string {
 function secaoFormato(): string {
   return (
     'FORMATO DA RESPOSTA\n\n' +
-    'Responda SEMPRE em JSON com estes campos:\n' +
+    'Responda sempre em JSON com estes campos, nesta ordem:\n' +
+    '- intencao: o que a pessoa quer neste turno (agendar, duvida, preco, objecao, recusa, urgencia, saudacao ou outro).\n' +
+    '- rota: "respondeu" quando você atendeu; "humano" quando a conversa precisa de uma pessoa; "encerrou" quando a conversa acabou.\n' +
+    '- motivo_transferencia: só com rota "humano" — obrigatório, a chave que diz por quê; nas outras rotas, null.\n' +
+    '- motivo_encerramento: só com rota "encerrou" — pediu_parar, sem_interesse ou concluido; nas outras rotas, null.\n' +
     '- mensagem_de_resposta: o texto que vai para o lead. Com rota "humano", são as 1–2 frases de orientação enviadas antes da transferência.\n' +
-    '- rota: "respondeu" quando você atendeu; "humano" quando a conversa precisa de uma pessoa.\n' +
-    '- resumo: uma frase para a equipe com o que o lead quer e o estado da conversa.'
+    '- resumo: uma frase para a equipe com o que o lead quer e o estado da conversa.\n' +
+    'Use "encerrou" quando a pessoa pedir para não receber mais mensagens (pediu_parar) ou disser que não tem interesse (sem_interesse); ' +
+    'concluido é para a conversa que terminou com tudo resolvido. Nunca use "respondeu" para dizer que vai parar de mandar mensagem: ' +
+    'a promessa só vale com "encerrou".'
   );
 }
 
@@ -333,26 +354,68 @@ export class PromptLongoDemaisError extends Error {
   }
 }
 
-/** O schema de saída do agente provisionado: rota fechada + resumo pra equipe. */
-export function schemaDeSaida() {
+/**
+ * O schema de saída do agente provisionado (E3.1): intenção, rota fechada,
+ * motivos e resumo pra equipe. Cumpre o modo ESTRITO (`json_schema` strict):
+ * objeto fechado, todos os campos obrigatórios, e o que só vale em uma rota é
+ * `["string","null"]` com `null` no enum.
+ *
+ * `motivo_transferencia` é gerado do spec: uma chave por item de
+ * `regras.sempreTransferir` (`item_N`, ver `chavesDeTransferencia`) mais
+ * `fora_do_escopo`. Sem o spec, só `fora_do_escopo`. Os motivos internos do
+ * motor (`modelo_indisponivel`, `erro_modelo`, `verificador`) ficam de fora.
+ */
+export function schemaDeSaida(spec?: Pick<SpecV1, 'regras'>) {
+  const itens = spec?.regras?.sempreTransferir ?? [];
+  const chaves = chavesDeTransferencia(itens);
+  const motivos = [...chaves, MOTIVO_FORA_DO_ESCOPO];
+  const legenda = [
+    ...chaves.map((k, i) => `${k} = ${String(itens[i]).trim().slice(0, 80)}`),
+    `${MOTIVO_FORA_DO_ESCOPO} = a pessoa insiste num pedido que você não pode atender`,
+  ].join('; ');
   return {
     type: 'object',
+    additionalProperties: false,
     properties: {
+      intencao: {
+        type: 'string',
+        enum: [...INTENCOES],
+        description: 'O que a pessoa quer neste turno.',
+      },
+      rota: {
+        type: 'string',
+        enum: [...ROTAS],
+        description:
+          '"respondeu" = você atendeu; "humano" = precisa de uma pessoa da equipe; "encerrou" = a pessoa pediu para parar, não tem interesse ou a conversa terminou.',
+      },
+      motivo_transferencia: {
+        type: ['string', 'null'],
+        enum: [...motivos, null],
+        description: `Só com rota = humano (obrigatório); null nas outras rotas. ${legenda}.`,
+      },
+      motivo_encerramento: {
+        type: ['string', 'null'],
+        enum: [...MOTIVOS_DE_ENCERRAMENTO, null],
+        description:
+          'Só com rota = encerrou; null nas outras rotas. pediu_parar = pediu para não receber mais mensagens; sem_interesse = disse que não tem interesse; concluido = tudo resolvido.',
+      },
       mensagem_de_resposta: {
         type: 'string',
         description:
           'O que responder ao lead, pronto para o WhatsApp. Com rota = humano: 1–2 frases de orientação, enviadas antes da transferência.',
-      },
-      rota: {
-        type: 'string',
-        enum: ['respondeu', 'humano'],
-        description: '"respondeu" = você atendeu; "humano" = precisa de uma pessoa da equipe.',
       },
       resumo: {
         type: 'string',
         description: 'Uma frase para a equipe: o que o lead quer e onde a conversa está.',
       },
     },
-    required: ['mensagem_de_resposta', 'rota'],
+    required: [
+      'intencao',
+      'rota',
+      'motivo_transferencia',
+      'motivo_encerramento',
+      'mensagem_de_resposta',
+      'resumo',
+    ],
   };
 }

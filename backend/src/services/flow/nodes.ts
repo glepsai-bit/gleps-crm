@@ -16,6 +16,8 @@ import { logger } from '../../utils/logger';
 import { safeFetch } from '../../utils/ssrf-guard';
 import { conversationService } from '../conversation.service';
 import { whatsappSendService } from '../whatsapp-send.service';
+import { whatsappConsentService } from '../whatsapp-consent.service';
+import { INTENCOES_DE_TRANSFERENCIA_INDEVIDA } from '../ai/saida-do-agente';
 import { agentAvailabilityService } from '../agent-availability.service';
 import { attachmentStorageService } from '../attachment-storage.service';
 import { teamService } from '../team.service';
@@ -550,6 +552,13 @@ const aiAtender: NodeDefinition = {
 
     const rota = typeof saida.rota === 'string' ? saida.rota : null;
     const resposta = str(saida.mensagem_de_resposta, r.text).trim();
+    // E3.1 — campos novos do schema provisionado. Agente antigo não os traz: null.
+    const intencao = typeof saida.intencao === 'string' ? saida.intencao : null;
+    const motivoDaTransferencia =
+      r.motivoInternoDeTransferencia ??
+      (typeof saida.motivo_transferencia === 'string' && saida.motivo_transferencia ? saida.motivo_transferencia : null);
+    const motivoDoEncerramento =
+      typeof saida.motivo_encerramento === 'string' && saida.motivo_encerramento ? saida.motivo_encerramento : null;
 
     // ---- TRAVA DE ASSUNTO SEMPRE-HUMANO ----
     //
@@ -578,10 +587,17 @@ const aiAtender: NodeDefinition = {
         branch: 'humano',
         // Quem vem depois (o bloco "Avisar o lead" do template) lê daqui se
         // o lead já foi avisado pelo próprio agente.
-        vars: { ...vars, transferencia: { textoDoAgenteEnviado } },
+        vars: {
+          ...vars,
+          transferencia: { textoDoAgenteEnviado, ...(motivoDaTransferencia ? { motivo: motivoDaTransferencia } : {}) },
+        },
         output: {
           rota,
           motivo: 'assunto_sempre_humano',
+          // E3.1 — por que (a chave do schema, ou o motivo interno `verificador`) e com que intenção.
+          intencao,
+          motivoTransferencia: motivoDaTransferencia,
+          ...alertaDeTransferenciaIndevida(intencao, motivoDaTransferencia, ctx),
           // `texto` é o que o lead REALMENTE recebeu — o texto do agente (se
           // ligado) ou o aviso de transferência. É por esta chave que o
           // simulador descobre o que foi dito; sem ela o lead recebia o aviso
@@ -643,11 +659,24 @@ const aiAtender: NodeDefinition = {
       ? 'agendou'
       : (rotaPropria ?? (pediuHumano ? 'humano' : encerrou ? 'encerrou' : (rota ?? 'respondeu')));
 
+    // ---- ENCERROU (E3.1 / E7.1) ----
+    //
+    // A resposta de despedida já saiu acima (o opt-out vem DEPOIS dela: depois
+    // do opt-out o envio recusa). Aqui o código cancela o que ainda estava
+    // agendado e, com `pediu_parar`, tira o telefone das mensagens automáticas.
+    const encerramento =
+      branch === 'encerrou' ? await tratarEncerramento(ctx, motivoDoEncerramento) : null;
+
     return {
       branch,
       vars: reuniao ? { ...vars, agenda: reuniao } : vars,
       output: {
         texto: resposta.slice(0, 1000),
+        intencao,
+        motivoTransferencia: branch === 'humano' ? motivoDaTransferencia : undefined,
+        motivoEncerramento: branch === 'encerrou' ? motivoDoEncerramento : undefined,
+        ...(branch === 'humano' ? alertaDeTransferenciaIndevida(intencao, motivoDaTransferencia, ctx) : {}),
+        ...(encerramento ? { encerramento } : {}),
         ...etapaResultado,
         ...(etapaDaAgenda ? { etapaDaAgenda } : {}),
         rota,
@@ -665,6 +694,101 @@ const aiAtender: NodeDefinition = {
     };
   },
 };
+
+/**
+ * E3.1 — transferência com intenção de quem queria ser atendido (agendar, dúvida,
+ * preço, objeção) é a transferência que provavelmente não devia ter acontecido.
+ * Não bloqueia: marca no passo e no log para a medição. Só vale com motivo que
+ * não seja o de uma regra de `sempreTransferir` (item_N) — quem transfere por
+ * regra do cliente transfere certo mesmo perguntando preço.
+ */
+function alertaDeTransferenciaIndevida(
+  intencao: string | null,
+  motivo: string | null,
+  ctx: NodeContext
+): { alertaTransferenciaIndevida?: true } {
+  if (!intencao || !INTENCOES_DE_TRANSFERENCIA_INDEVIDA.includes(intencao)) return {};
+  if (motivo && /^item_\d+$/.test(motivo)) return {};
+  logger.warn('[flow] transferência com intenção de atendimento', {
+    conversationId: ctx.conversationId,
+    intencao,
+    motivo,
+  });
+  return { alertaTransferenciaIndevida: true };
+}
+
+/**
+ * E7.1 — a conversa foi encerrada pelo agente (rota `encerrou`).
+ *
+ * - Cancela os toques de follow-up que ainda dormiam na conversa (a mensagem do
+ *   lead já cancela os do turno anterior; isto fecha a corrida com o worker e
+ *   qualquer outro run dormindo). O lembrete de reunião (run ancorado a evento)
+ *   NÃO é follow-up e fica.
+ * - `pediu_parar`: opt-out do telefone — o envio (follow-up, disparo, campanha)
+ *   já consulta `isOptedOut`. `sem_interesse` e `concluido`: só o cancelamento.
+ *
+ * Falhar aqui não derruba o passo (a conversa tem que fechar), mas o resultado
+ * volta em `output.encerramento` para a tela de execuções mostrar.
+ */
+async function tratarEncerramento(
+  ctx: NodeContext,
+  motivo: string | null
+): Promise<{
+  motivo: string | null;
+  followupsCancelados: number;
+  optOut: 'registrado' | 'ja_estava' | 'simulado' | 'sem_telefone' | 'falhou' | null;
+}> {
+  const pediuParar = motivo === 'pediu_parar';
+  if (ctx.shadow) {
+    return { motivo, followupsCancelados: 0, optOut: pediuParar ? 'simulado' : null };
+  }
+
+  let followupsCancelados = 0;
+  try {
+    const r = await prisma.flowRun.updateMany({
+      where: {
+        conversationId: ctx.conversationId,
+        accountId: ctx.accountId,
+        status: 'sleeping',
+        agendaEventoId: null,
+        id: { not: ctx.runId },
+      },
+      data: { status: 'skipped', stopReason: 'conversa_encerrada', runAfter: null, resumeNodeId: null, finishedAt: new Date() },
+    });
+    followupsCancelados = r.count;
+  } catch (err) {
+    logger.warn('[flow] não foi possível cancelar o follow-up ao encerrar', {
+      conversationId: ctx.conversationId,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+
+  if (!pediuParar) return { motivo, followupsCancelados, optOut: null };
+
+  try {
+    const conversa = await prisma.conversation.findFirst({
+      where: { id: ctx.conversationId, accountId: ctx.accountId },
+      select: { contact: { select: { id: true, telefone: true } } },
+    });
+    const telefone = conversa?.contact?.telefone;
+    if (!telefone) return { motivo, followupsCancelados, optOut: 'sem_telefone' };
+    if (await whatsappConsentService.isOptedOut(ctx.accountId, telefone)) {
+      return { motivo, followupsCancelados, optOut: 'ja_estava' };
+    }
+    await whatsappConsentService.optOut(ctx.accountId, telefone, {
+      contactId: conversa?.contact?.id,
+      source: 'agente_encerrou',
+      reason: 'Pediu para parar de receber mensagens (agente: encerrou/pediu_parar)',
+    });
+    return { motivo, followupsCancelados, optOut: 'registrado' };
+  } catch (err) {
+    logger.error('[flow] pediu_parar: o opt-out NÃO foi registrado', {
+      conversationId: ctx.conversationId,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return { motivo, followupsCancelados, optOut: 'falhou' };
+  }
+}
 
 /**
  * Aplica uma etapa do FUNIL REAL à conversa — ou recusa, se ela não existe.

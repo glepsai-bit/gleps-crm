@@ -36,7 +36,7 @@ describe('spec v1 — aceita e normaliza', () => {
   it('o mínimo passa e ganha os defaults (agenda off, funil padrão, transferência, follow-up off)', () => {
     const s = validarSpec(SPEC_MINIMO);
     expect(s.agenda.ativo).toBe(false);
-    expect(s.agenda.exigirReserva).toBe(false);
+    expect(s.agenda.exigirReserva).toBe(false); // sem serviço agendável com valor
     expect(s.funil).toEqual({ etapaAoAtender: 'Em atendimento', etapaAoAgendar: 'Agendado', etapaAoTransferir: 'Com humano' });
     expect(s.transferencia.mensagemAoCliente).toContain('um instante');
     expect(s.followup.ativo).toBe(false);
@@ -55,18 +55,39 @@ describe('spec v1 — aceita e normaliza', () => {
   });
 
   /*
-    02/12 — `agenda.exigirReserva`: a trava para marcar. Opcional e desligada
-    por padrão: nenhum spec que já existe muda de comportamento.
+    `agenda.exigirReserva`: a trava para marcar. Opcional; ausente, é calculada
+    (onda 2): ligada quando algum serviço agendável tem valor.
   */
-  it('agenda.exigirReserva é opcional, nasce false e aceita true/false', () => {
-    expect(validarSpec(SPEC_CLINICA).agenda.exigirReserva).toBe(false);
-    expect(validarSpec(SPEC_SDR).agenda.exigirReserva).toBe(false);
-    const com = (valor: unknown) => ({ ...SPEC_CLINICA, agenda: { ...SPEC_CLINICA.agenda!, exigirReserva: valor } });
-    expect(validarSpec(com(true)).agenda.exigirReserva).toBe(true);
+  it('agenda.exigirReserva: ausente é calculado pelo valor dos serviços agendáveis; true/false explícito vence', () => {
+    // SPEC_CLINICA tem serviço agendável com valorPadrao > 0.
+    expect(validarSpec(SPEC_CLINICA).agenda.exigirReserva).toBe(true);
+    const com = (valor: unknown, servicos?: unknown[]) => ({
+      ...SPEC_CLINICA,
+      ...(servicos ? { servicos } : {}),
+      agenda: { ...SPEC_CLINICA.agenda!, exigirReserva: valor },
+    });
+    const semCampo = (servicos: unknown[]) => {
+      const { exigirReserva: _x, ...agenda } = SPEC_CLINICA.agenda! as Record<string, unknown>;
+      return { ...SPEC_CLINICA, servicos, agenda };
+    };
+    const gratis = [{ nome: 'Avaliação', duracaoMinutos: 30, valorPadrao: 0 }];
+    const semValor = [{ nome: 'Avaliação', duracaoMinutos: 30 }];
+    const soNaoAgendavel = [{ nome: 'Pacote', valorPadrao: 900, duracaoMinutos: 60, agendavel: false }, { nome: 'Avaliação', duracaoMinutos: 30 }];
+    expect(validarSpec(semCampo(gratis)).agenda.exigirReserva).toBe(false);
+    expect(validarSpec(semCampo(semValor)).agenda.exigirReserva).toBe(false);
+    expect(validarSpec(semCampo(soNaoAgendavel)).agenda.exigirReserva).toBe(false);
+    expect(validarSpec(semCampo([...gratis, { nome: 'Consulta', duracaoMinutos: 30, valorPadrao: 150 }])).agenda.exigirReserva).toBe(true);
+    // Explícito vence nos dois sentidos.
     expect(validarSpec(com(false)).agenda.exigirReserva).toBe(false);
+    expect(validarSpec(com(true, gratis)).agenda.exigirReserva).toBe(true);
+    expect(validarSpec(SPEC_SDR).agenda.exigirReserva).toBe(validarSpec(SPEC_SDR).servicos.some((x) => x.agendavel && (x.valorPadrao ?? 0) > 0));
+    expect(validarSpec(com(true)).agenda.exigirReserva).toBe(true);
+    // Idempotente: o spec já resolvido volta igual.
+    const uma = validarSpec(semCampo([...gratis, { nome: 'Consulta', duracaoMinutos: 30, valorPadrao: 150 }]));
+    expect(validarSpec(uma).agenda.exigirReserva).toBe(true);
     // O resto da agenda não muda por causa do campo.
     const { exigirReserva: _ligada, ...resto } = validarSpec(com(true)).agenda;
-    const { exigirReserva: _desligada, ...original } = validarSpec(SPEC_CLINICA).agenda;
+    const { exigirReserva: _desligada, ...original } = validarSpec(com(false)).agenda;
     expect(resto).toEqual(original);
 
     // Só booleano: "sim", 1 e null não ligam a trava por engano.

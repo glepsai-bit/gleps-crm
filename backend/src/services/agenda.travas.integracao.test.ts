@@ -145,7 +145,7 @@ async function turno(
 
 /** As ofertas como o modelo as lê no resultado de `consultar_horarios`. */
 function lerOfertas(saida: string): { id: string; rotulo: string; profissional: string }[] {
-  return [...saida.matchAll(/^- id (\S+) \| (.+?) \| com (.+)$/gm)].map((m) => ({ id: m[1], rotulo: m[2], profissional: m[3] }));
+  return [...saida.matchAll(/^\d+\. (.+?) \| com (.+?) \| id (\S+)$/gm)].map((m) => ({ id: m[3], rotulo: m[1], profissional: m[2] }));
 }
 
 const eventos = (c: Cenario, status?: 'held' | 'scheduled' | 'cancelled') =>
@@ -161,16 +161,16 @@ const mensagem = (
 ) => comRetry(() => prismaTest.message.create({ data: { conversationId, senderType, content, createdAt, ...extra } }));
 
 const JA_MARCADO = (rotulo: string, servico = 'Consulta') =>
-  `JÁ ESTÁ MARCADO: ${rotulo} com Dr. Carlos (${servico}). Não marque de novo; confirme ao lead o dia e a hora. Se o lead quer MUDAR o horário desta consulta, use remarcar.`;
+  `JÁ ESTÁ MARCADO: ${servico}, ${rotulo}, Dr. Carlos. Não marque de novo; confirme ao lead o dia e a hora. Se ele pedir outro horário, use remarcar.`;
 /** `agendar` sem alvo em agente de mais de um serviço: a mesma resposta, com a saída para o outro serviço. */
 const JA_MARCADO_SEM_ALVO = (rotulo: string, servico = 'Consulta') =>
   `${JA_MARCADO(rotulo, servico)} Se ele quer marcar OUTRO SERVIÇO, consulte os horários desse serviço e chame reservar.`;
 const ID_DESCONHECIDO = 'NÃO reservei: esse id não veio da última consulta. Consulte os horários de novo e use o id exatamente como veio.';
-const SEM_RESERVA = 'NÃO marquei: reserve o horário e confirme com o lead antes de marcar. Não diga ao lead que está marcado.';
+const SEM_RESERVA = 'NÃO marquei: reserve o horário e informe o valor antes de marcar.';
 const SEM_VALOR =
   'NÃO marquei: informe o valor ao lead e peça a confirmação antes de marcar. ' +
   'O valor de Consulta é R$ 250,00 — escreva assim, em reais. ' +
-  'A reserva continua guardada; não diga ao lead que está marcado.';
+  'A reserva continua guardada.';
 
 beforeEach(() => calendarioSombra.__limparTudo());
 
@@ -192,7 +192,8 @@ describe('A — id de horário só vale se foi oferecido nesta conversa', () => 
       produtoId: c.produto.id,
       conversationId: conversa.id,
     });
-    expect(horarios.map((h) => h.id)).toEqual(ofertas.map((o) => o.id));
+    // A ferramenta mostra no máximo 3 (padrão de `quantidade`): são os primeiros.
+    expect(horarios.slice(0, ofertas.length).map((h) => h.id)).toEqual(ofertas.map((o) => o.id));
     const [oferecido, outroLivre] = horarios;
 
     // 1. O que foi medido: o modelo reescreve o id para "a hora certa". No
@@ -235,12 +236,11 @@ describe('B — trava para marcar (agenda.exigirReserva)', () => {
     const conversa = await c.novaConversa();
     const t = await turno(c, conversa, { exigirReserva: true });
 
-    // Os três textos deixam de citar o atalho; a oferta manda reservar o horário já apontado.
+    // Os textos deixam de citar o atalho; o resultado da consulta é só dado.
     const consulta = await t.chamar('consultar_horarios', { servico: 'Consulta' });
-    expect(consulta).toContain(
-      'Se o lead já apontou um horário (o primeiro, o mais cedo, uma hora exata), reserve esse sem listar opções. Senão, ofereça até 3. Se o lead escolher um, chame reservar com o id:'
-    );
-    expect(consulta).not.toContain('agendar com o id direto');
+    expect(consulta).toMatch(/^Horários livres para Consulta \(\d+ min\):\n1\. /);
+    expect(consulta).toContain('Validade: ');
+    expect(consulta).not.toMatch(/Ofereça|ofereça|id direto|chame/);
     const agendar = t.tools.find((x) => x.name === 'agendar')!;
     expect(agendar.description).not.toContain('numa chamada só');
     expect(agendar.parameters).toEqual({ type: 'object', properties: {} });
@@ -254,7 +254,7 @@ describe('B — trava para marcar (agenda.exigirReserva)', () => {
 
     // Controle: sem o campo, é o atalho de sempre.
     const semTrava = await turno(c, conversa);
-    expect(await semTrava.chamar('consultar_horarios', { servico: 'Consulta' })).toContain('se ele já disser "sim" a um deles, chame agendar com o id direto');
+    expect(await semTrava.chamar('consultar_horarios', { servico: 'Consulta' })).toBe(consulta);
     expect(await semTrava.chamar('agendar', { id: oferta.id })).toMatch(/^Marcado: /);
     expect(await eventos(c, 'scheduled')).toBe(1);
   });
@@ -268,7 +268,8 @@ describe('B — trava para marcar (agenda.exigirReserva)', () => {
     // A reserva já diz ao modelo qual valor informar, escrito como a conferência reconhece.
     const reservou = await t.chamar('reservar', { horario_id: oferta.id });
     expect(reservou).toMatch(/^Reservado por 5 min: /);
-    expect(reservou).toContain('Diga ao lead o valor (R$ 250,00) e pergunte se confirma. A reserva fica guardada nesta conversa: quando ele confirmar, chame agendar.');
+    expect(reservou).toContain('Valor do serviço: R$ 250,00. A reserva fica guardada nesta conversa; agendar sem id marca esta reserva.');
+    expect(reservou).not.toMatch(/Diga|Pergunte/);
 
     const reserva = await prismaTest.calendarEvent.findFirstOrThrow({ where: { accountId: c.account.id, status: 'held' } });
     const depois = (segundos: number) => new Date(reserva.createdAt.getTime() + segundos * 1000);
@@ -324,7 +325,7 @@ describe('B — trava para marcar (agenda.exigirReserva)', () => {
     const t2 = await turno(c, outra, { exigirReserva: true });
     const [livre] = lerOfertas(await t2.chamar('consultar_horarios', { servico: 'Consulta' }));
     const semValor = await t2.chamar('reservar', { horario_id: livre.id });
-    expect(semValor).toContain('Pergunte ao lead se confirma. A reserva fica guardada nesta conversa: quando ele confirmar, chame agendar.');
+    expect(semValor).toContain('A reserva fica guardada nesta conversa; agendar sem id marca esta reserva.');
     expect(semValor).not.toContain('R$');
     expect(await t2.chamar('agendar')).toMatch(/^Marcado: /);
   });
@@ -381,14 +382,14 @@ describe('C — estado depois de marcar', () => {
 
     const novas = lerOfertas(await t.chamar('consultar_horarios', { servico: 'Consulta' }));
     const remarcou = await t.chamar('remarcar', { horario_id: novas[0].id });
-    expect(remarcou).toBe(`Remarcado: de ${oferta.rotulo} para ${novas[0].rotulo} com Dr. Carlos. Confirme o novo horário ao lead.`);
+    expect(remarcou).toBe(`Remarcado: de ${oferta.rotulo} para ${novas[0].rotulo} com Dr. Carlos.`);
     // O estado acompanha a remarcação, e continua sendo UMA consulta.
     expect(await agendaService.consultasMarcadas({ accountId: c.account.id, conversationId: conversa.id, shadow: false })).toMatchObject([{ rotulo: novas[0].rotulo }]);
     expect(await eventos(c, 'scheduled')).toBe(1);
 
     // Id que não veio da consulta desta conversa não remarca.
     expect(await t.chamar('remarcar', { horario_id: 'aaaaaaaaaaaaaaaaaaaa' })).toBe(
-      'NÃO remarquei: esse id não veio da última consulta. Consulte os horários de novo e use o id exatamente como veio. Não diga ao lead que mudou.'
+      'NÃO remarquei: esse id não veio da última consulta. Consulte os horários de novo e use o id exatamente como veio.'
     );
 
     // Cancelou: o estado some e reservar volta a funcionar.
@@ -469,7 +470,7 @@ describe('remarcar — a consulta do serviço do horário novo; com a trava, sem
     // convertia em Limpeza.)
     const novas = lerOfertas(await t.chamar('consultar_horarios', { servico: 'Limpeza' }));
     expect(await t.chamar('remarcar', { horario_id: novas[0].id })).toBe(
-      `Remarcado: de ${paraLimpeza[0].rotulo} para ${novas[0].rotulo} com Dr. Carlos. Confirme o novo horário ao lead.`
+      `Remarcado: de ${paraLimpeza[0].rotulo} para ${novas[0].rotulo} com Dr. Carlos.`
     );
 
     const depois = await prismaTest.calendarEvent.findMany({ where: { accountId: c.account.id, status: 'scheduled' } });
@@ -508,19 +509,19 @@ describe('remarcar — a consulta do serviço do horário novo; com a trava, sem
     expect(await t.chamar('remarcar', { horario_id: paraLimpeza[0].id })).toBe(
       'NÃO remarquei: a consulta marcada é de Consulta e esse horário é de Limpeza — remarcar só muda o dia e a hora. ' +
         'Para mudar o horário da consulta, consulte os horários de Consulta. ' +
-        'Para marcar Limpeza, consulte os horários e chame reservar. Não diga ao lead que mudou.'
+        'Para marcar Limpeza, consulte os horários e chame reservar.'
     );
     expect(t.efeitos.remarcou).toBeUndefined();
     const intacta = await prismaTest.calendarEvent.findUniqueOrThrow({ where: { id: marcada.id } });
     expect(intacta).toMatchObject({ status: 'scheduled', productId: c.produto.id, startTime: marcada.startTime, endTime: marcada.endTime });
 
     // A Limpeza continua podendo ser marcada — pelo caminho da trava.
-    expect(await t.chamar('reservar', { horario_id: paraLimpeza[0].id })).toContain('Diga ao lead o valor (R$ 180,00) e pergunte se confirma.');
+    expect(await t.chamar('reservar', { horario_id: paraLimpeza[0].id })).toContain('Valor do serviço: R$ 180,00.');
 
     // Do mesmo serviço a trava não atrapalha: muda dia e hora, e a reserva da Limpeza segue de pé.
     const novas = lerOfertas(await t.chamar('consultar_horarios', { servico: 'Consulta' }));
     expect(await t.chamar('remarcar', { horario_id: novas[0].id })).toBe(
-      `Remarcado: de ${consulta.rotulo} para ${novas[0].rotulo} com Dr. Carlos. Confirme o novo horário ao lead.`
+      `Remarcado: de ${consulta.rotulo} para ${novas[0].rotulo} com Dr. Carlos.`
     );
     expect(t.efeitos.remarcou).toMatchObject({ rotulo: novas[0].rotulo });
     expect(await eventos(c, 'scheduled')).toBe(1);
@@ -541,7 +542,7 @@ describe('F.1 — em sombra, o ciclo inteiro enxerga a reunião do calendário e
     // B em sombra: sem reserva não marca; com reserva e sem o valor dito, também não.
     expect(await t.chamar('agendar', { id: ofertas[0].id })).toBe(SEM_RESERVA);
     const reservou = await t.chamar('reservar', { horario_id: ofertas[0].id });
-    expect(reservou).toContain('Diga ao lead o valor (R$ 250,00) e pergunte se confirma.');
+    expect(reservou).toContain('Valor do serviço: R$ 250,00.');
     expect(reservou).toContain('[simulação: nada foi gravado]');
     expect(await t.chamar('agendar')).toBe(SEM_VALOR);
     // O que o `run` anota ao fim do turno em sombra: a fala do agente ao lead.
@@ -568,13 +569,13 @@ describe('F.1 — em sombra, o ciclo inteiro enxerga a reunião do calendário e
     );
     expect(await t.chamar('remarcar', { horario_id: deOutraSimulacao })).toMatch(/^NÃO remarquei: esse id não veio da última consulta\./);
     expect(await t.chamar('remarcar', { horario_id: ofertas[1].id })).toBe(
-      `Remarcado: de ${ofertas[0].rotulo} para ${ofertas[1].rotulo} com Dr. Carlos. Confirme o novo horário ao lead. [simulação: nada foi gravado]`
+      `Remarcado: de ${ofertas[0].rotulo} para ${ofertas[1].rotulo} com Dr. Carlos. [simulação: nada foi gravado]`
     );
     expect(t.efeitos.remarcou).toMatchObject({ rotulo: ofertas[1].rotulo, simulado: true });
     expect(await t.chamar('minha_reuniao')).toBe(`Reunião marcada: ${ofertas[1].rotulo} com Dr. Carlos — Consulta. [simulação]`);
 
     // Cancelar: some a reunião, some o estado.
-    expect(await t.chamar('cancelar')).toBe(`Cancelado: ${ofertas[1].rotulo} com Dr. Carlos. Confirme ao lead e ofereça remarcar se fizer sentido. [simulação]`);
+    expect(await t.chamar('cancelar')).toBe(`Cancelado: ${ofertas[1].rotulo} com Dr. Carlos. [simulação]`);
     expect(await t.chamar('minha_reuniao')).toBe('Esta pessoa não tem reunião marcada.');
     expect(await agendaService.consultasMarcadas({ accountId: c.account.id, conversationId: null, chaveDeSombra: chave, shadow: true })).toEqual([]);
 

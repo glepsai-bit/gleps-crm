@@ -408,7 +408,7 @@ describe('reserva pendente da conversa', () => {
   it('sem ref e sem reserva: diz o que fazer, não "horário inválido"', async () => {
     porConversa(null);
     const r = await agendaService.agendar({ accountId: 'acc-1', agenda: AGENDA, ref: '', contactId: 'c-1', conversationId: 'conv-1', shadow: false, agora: AGORA });
-    expect(r).toEqual({ ok: false, motivo: 'não há reserva pendente nesta conversa — consulte os horários, ofereça, e chame agendar com o id do horário escolhido' });
+    expect(r).toEqual({ ok: false, motivo: 'não há reserva pendente nesta conversa — consulte os horários e chame reservar com o id do horário escolhido' });
   });
 
   it('ref inventada ("terça 15h") com reserva pendente: NÃO marca a reserva antiga — erro curto com as duas saídas', async () => {
@@ -418,7 +418,7 @@ describe('reserva pendente da conversa', () => {
     const r = await agendaService.agendar({ accountId: 'acc-1', agenda: AGENDA, ref: 'terça 15h', contactId: 'c-1', conversationId: 'conv-1', shadow: false, agora: AGORA });
     expect(r).toEqual({
       ok: false,
-      motivo: 'Não reconheci esse horário. Se o lead confirmou a reserva de quinta-feira, 01/10 às 10:00, chame agendar sem id; se quer outro horário, consulte de novo.',
+      motivo: 'Não reconheci esse horário. A reserva desta conversa é quinta-feira, 01/10 às 10:00: agendar sem id marca essa; para outro horário, consulte de novo.',
     });
     expect(prismaMock.calendarEvent.update).not.toHaveBeenCalled();
     expect(googleMock.criarEvento).not.toHaveBeenCalled();
@@ -473,7 +473,7 @@ describe('reserva pendente da conversa', () => {
     const tomado = await agendaService.agendar({ accountId: 'acc-1', agenda: AGENDA, ref: null, contactId: 'c-1', conversationId: 'conv-1', shadow: false, agora: AGORA });
     expect(tomado).toEqual({
       ok: false,
-      motivo: 'a reserva de quinta-feira, 01/10 às 10:00 venceu às 09:42 e o horário já não está livre — consulte os horários de novo e ofereça outro',
+      motivo: 'a reserva de quinta-feira, 01/10 às 10:00 venceu às 09:42 e o horário já não está livre — consulte os horários de novo',
     });
   });
 });
@@ -1047,7 +1047,7 @@ describe('B — exigirReserva: agendar só confirma a reserva pendente, e só co
     prismaMock.product.findMany.mockResolvedValue([{ id: 'p-botox', nome: 'Botox', duracaoMinutos: 30, valorPadrao }]);
   const agendar = (ref: string | null, agenda: typeof AGENDA & { exigirReserva?: boolean } = COM_TRAVA) =>
     agendaService.agendar({ accountId: 'acc-1', agenda, ref, contactId: 'c-1', conversationId: 'conv-1', shadow: false, agora: AGORA });
-  const SEM_RESERVA = { ok: false, codigo: 'sem_reserva', motivo: 'reserve o horário e confirme com o lead antes de marcar' };
+  const SEM_RESERVA = { ok: false, codigo: 'sem_reserva', motivo: 'reserve o horário e informe o valor antes de marcar' };
 
   beforeEach(() => {
     googleMock.criarEvento.mockResolvedValue({ googleEventId: 'g-novo', htmlLink: null });

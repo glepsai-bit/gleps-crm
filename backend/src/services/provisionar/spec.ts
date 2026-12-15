@@ -339,18 +339,16 @@ export const specSchema = z
           .max(168, 'antecedenciaMinimaHoras vai de 0 a 168')
           .optional()
           .default(2),
-        // TRAVA PARA MARCAR (02/12). Ligada: os textos deixam de citar o atalho
-        // "agendar com o id direto"; `agendar` só confirma a reserva pendente da
+        // TRAVA PARA MARCAR. Ligada: `agendar` só confirma a reserva pendente da
         // conversa; e serviço com `valorPadrao` > 0 só é marcado depois de o
         // agente ter dito esse valor ao lead numa mensagem posterior à reserva.
-        // Desligada (padrão): o comportamento de sempre.
-        exigirReserva: z
-          .boolean({ invalid_type_error: 'agenda.exigirReserva precisa ser true ou false' })
-          .optional()
-          .default(false),
+        // AUSENTE = calculado (onda 2): ligada quando algum serviço agendável
+        // tem `valorPadrao` > 0; `true`/`false` explícito vence. O que sai de
+        // `validarSpec` já traz o valor efetivo (ver `resolverExigirReserva`).
+        exigirReserva: z.boolean({ invalid_type_error: 'agenda.exigirReserva precisa ser true ou false' }).optional(),
       })
       .optional()
-      .default({ ativo: false, horarios: [], profissionais: [], antecedenciaMinimaHoras: 2, exigirReserva: false }),
+      .default({ ativo: false, horarios: [], profissionais: [], antecedenciaMinimaHoras: 2 }),
     triagem: z
       .object({
         perguntas: listaDeTextos(12, 200, 'pergunta de triagem'),
@@ -415,7 +413,25 @@ export const specSchema = z
         message: 'vendas só é aceito com agente.papel = "sdr" (o padrão é "recepcao")',
       });
     }
-  });
+  })
+  .transform((spec) => resolverExigirReserva(spec));
+
+/**
+ * `agenda.exigirReserva` efetivo: o que o spec disse (true/false) ou, ausente,
+ * ligado quando algum serviço AGENDÁVEL tem `valorPadrao` > 0 (preço vira
+ * reserva → valor dito → marcar). Idempotente: o spec já resolvido volta igual.
+ */
+export function exigirReservaEfetivo(spec: {
+  agenda: { exigirReserva?: boolean };
+  servicos: { agendavel: boolean; duracaoMinutos?: number | null; valorPadrao?: number | null }[];
+}): boolean {
+  if (typeof spec.agenda.exigirReserva === 'boolean') return spec.agenda.exigirReserva;
+  return spec.servicos.some((s) => s.agendavel && s.duracaoMinutos != null && (s.valorPadrao ?? 0) > 0);
+}
+
+function resolverExigirReserva<T extends { agenda: { exigirReserva?: boolean }; servicos: Parameters<typeof exigirReservaEfetivo>[0]['servicos'] }>(spec: T): T {
+  return { ...spec, agenda: { ...spec.agenda, exigirReserva: exigirReservaEfetivo(spec) } };
+}
 
 export type SpecV1 = z.infer<typeof specSchema>;
 /** O que o operador manda (antes dos defaults). */

@@ -68,6 +68,45 @@ function walk(value: unknown, schema: JsonSchema, path: string, errors: string[]
   }
 }
 
+/**
+ * Campo que aceita `null` e que o modelo omitiu vira `null`. O modo estrito
+ * (agente provisionado, E3.1) pede todo campo "opcional" como `["string","null"]`
+ * e obrigatório; um provedor sem modo estrito pode omitir o que é null — isso
+ * não deve custar uma rodada de autocorreção. Não altera o objeto recebido.
+ */
+export function completarNulos(value: unknown, schema: JsonSchema | null | undefined): unknown {
+  const props = schema?.properties as Record<string, JsonSchema> | undefined;
+  if (!props || !isPlainObject(value)) return value;
+  const out: Record<string, unknown> = { ...value };
+  for (const [key, sub] of Object.entries(props)) {
+    if (out[key] === undefined && normalizeTypes(sub?.type).includes('null')) out[key] = null;
+  }
+  return out;
+}
+
+/**
+ * Degradar, não lançar: campos do schema provisionado que não decidem nada
+ * (`intencao`, `resumo`) e que o modelo omitiu são completados — `intencao`
+ * com "outro" (se o enum tiver), `resumo` com "". Quem decide (`rota`,
+ * `mensagem_de_resposta`, motivos) continua obrigatório: omitir esses ainda
+ * dispara a autocorreção. Não altera o objeto recebido.
+ */
+export function completarOmitidos(value: unknown, schema: JsonSchema | null | undefined): unknown {
+  const props = schema?.properties as Record<string, JsonSchema> | undefined;
+  if (!props || !isPlainObject(value)) return value;
+  const out: Record<string, unknown> = { ...value };
+  // Só completa o que o schema EXIGE: campo opcional omitido já é válido.
+  const exigidos = new Set(Array.isArray(schema?.required) ? (schema!.required as string[]) : []);
+  const intencao = props.intencao;
+  if (out.intencao === undefined && exigidos.has('intencao') && intencao && Array.isArray(intencao.enum) && intencao.enum.includes('outro')) {
+    out.intencao = 'outro';
+  }
+  if (out.resumo === undefined && exigidos.has('resumo') && props.resumo && normalizeTypes(props.resumo.type).includes('string')) {
+    out.resumo = '';
+  }
+  return out;
+}
+
 function normalizeTypes(type: unknown): string[] {
   if (typeof type === 'string') return [type];
   if (Array.isArray(type)) return type.filter((t): t is string => typeof t === 'string');

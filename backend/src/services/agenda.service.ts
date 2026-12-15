@@ -249,7 +249,7 @@ function recusaPorIdDesconhecido(): RecusaDaAgenda {
 
 /** `agenda.exigirReserva`: `agendar` só confirma a reserva pendente da conversa. */
 function recusaPorFaltaDeReserva(): RecusaDaAgenda {
-  return { ok: false, codigo: 'sem_reserva', motivo: 'reserve o horário e confirme com o lead antes de marcar' };
+  return { ok: false, codigo: 'sem_reserva', motivo: 'reserve o horário e informe o valor antes de marcar' };
 }
 
 /** A consulta como o modelo a lê: "quinta-feira, 01/10 às 10:00 com Dra. Marina (Botox)". */
@@ -1238,13 +1238,13 @@ class AgendaService {
         return {
           ok: false,
           motivo: pendente
-            ? `Não reconheci esse horário. Se o lead confirmou a reserva de ${pendente.rotulo}, chame agendar sem id; se quer outro horário, consulte de novo.`
-            : 'Não reconheci esse horário e não há reserva pendente nesta conversa — consulte os horários de novo e chame agendar com o id do horário escolhido.',
+            ? `Não reconheci esse horário. A reserva desta conversa é ${pendente.rotulo}: agendar sem id marca essa; para outro horário, consulte de novo.`
+            : 'Não reconheci esse horário e não há reserva pendente nesta conversa — consulte os horários de novo e chame reservar com o id do horário escolhido.',
         };
       }
       return {
         ok: false,
-        motivo: 'não há reserva pendente nesta conversa — consulte os horários, ofereça, e chame agendar com o id do horário escolhido',
+        motivo: 'não há reserva pendente nesta conversa — consulte os horários e chame reservar com o id do horário escolhido',
       };
     }
 
@@ -1291,7 +1291,7 @@ class AgendaService {
     if (!v.ok) {
       if (viaPendente?.vencida) {
         const venceu = formatInTimeZone(viaPendente.expiraEm, await this.timezoneDaConta(params.accountId), 'HH:mm');
-        return { ok: false, motivo: `a reserva de ${viaPendente.rotulo} venceu às ${venceu} e o horário já não está livre — consulte os horários de novo e ofereça outro` };
+        return { ok: false, motivo: `a reserva de ${viaPendente.rotulo} venceu às ${venceu} e o horário já não está livre — consulte os horários de novo` };
       }
       return v;
     }

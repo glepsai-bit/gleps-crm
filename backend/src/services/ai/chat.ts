@@ -19,7 +19,7 @@ import { AppError } from '../../utils/errors';
 import { capacidadesDe, custoDe, DEFAULT_MODEL, NIVEIS_DE_RACIOCINIO, type Capacidades, type NivelRaciocinio } from './capacidades';
 import type { ChatUsage } from './usage';
 import { motorEfetivo, type MotorDeChamada } from './motor';
-import { chatResponses } from './responses';
+import { chatResponses, schemaEhEstrito } from './responses';
 
 const DEFAULT_TIMEOUT_MS = 60_000;
 
@@ -217,9 +217,10 @@ async function chatOpenAI(
       json_schema: {
         name: req.jsonSchema.name,
         schema: req.jsonSchema.schema,
-        // strict exige additionalProperties:false em todo nível do schema —
-        // o schema vem do usuário (campo do agente), então não dá pra garantir.
-        strict: false,
+        // strict exige additionalProperties:false e todas as props em `required`
+        // em todo nível. O schema vem do usuário (campo do agente), então só
+        // liga quando ele já cumpre (o do agente provisionado cumpre — E3.1).
+        strict: schemaEhEstrito(req.jsonSchema.schema),
       },
     };
   }

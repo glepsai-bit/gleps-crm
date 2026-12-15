@@ -184,7 +184,7 @@ export async function chatResponses(
     if (req.toolChoice === 'none') body.tool_choice = 'none';
   }
   if (req.jsonSchema) {
-    body.text = { format: { type: 'json_schema', name: req.jsonSchema.name, schema: req.jsonSchema.schema, strict: false } };
+    body.text = { format: { type: 'json_schema', name: req.jsonSchema.name, schema: req.jsonSchema.schema, strict: schemaEhEstrito(req.jsonSchema.schema) } };
   }
 
   const chamar = (b: Record<string, unknown>) =>

@@ -47,11 +47,15 @@ import {
   type MotivoSemTrechos,
   type BaseOverview,
 } from './ai/knowledge-index';
-import { validateAgainstSchema, extractJson } from './ai/json-schema-lite';
+import { validateAgainstSchema, extractJson, completarNulos, completarOmitidos } from './ai/json-schema-lite';
 import {
   lerRegrasDeSaida,
   conferirSaida,
+  conferirDecisao,
+  schemaPedeMotivoDeTransferencia,
+  MOTIVO_INTERNO_VERIFICADOR,
   type ChecagemDeSaida,
+  type ChecagemDaDecisao,
   type FalhaDeSaida,
 } from './ai/checagem-de-saida';
 import {
@@ -102,7 +106,7 @@ const MAX_TOOL_ROUNDS = 12;
 /** O que o modelo recebe no lugar do resultado quando o teto estoura. */
 const AVISO_DE_TETO =
   'Limite de ferramentas desta mensagem atingido. Responda ao lead agora com o que já tem; ' +
-  'se ainda faltar confirmar algo, diga que confirma na próxima mensagem.';
+  'se ainda faltar algo, essa informação não está disponível aqui: diga isso em uma frase e siga com o próximo passo.';
 /**
  * PRAZO DO TURNO. O nó do fluxo desiste do turno aos 120 s, mas desistir não cancela: o turno
  * órfão seguia em frente e enviava/agendava DEPOIS de o run ter sido marcado como falho. Aos
@@ -113,7 +117,7 @@ const AVISO_DE_TETO =
 export const PRAZO_DO_TURNO_MS = 100_000;
 const AVISO_DE_PRAZO =
   'O tempo desta mensagem acabou. Não use mais ferramentas: responda ao lead agora com o que já tem; ' +
-  'se ainda faltar confirmar algo, diga que confirma na próxima mensagem.';
+  'se ainda faltar algo, essa informação não está disponível aqui: diga isso em uma frase e siga com o próximo passo.';
 /**
  * Profundidade máxima de consulta entre agentes. 1 = o coordenador consulta o
  * especialista, e o especialista responde sozinho. Sem esse teto, dois agentes
@@ -284,6 +288,13 @@ export interface RunAgentResult {
    * Preenchido quando a resposta foi devolvida ao modelo para reescrever.
    */
   checagemDeSaida: ChecagemDeSaida | null;
+  /**
+   * E3.1 — regra `humano_sem_motivo`: o modelo escolheu a rota `humano` sem
+   * `motivo_transferencia`. Preenchido só quando a devolução aconteceu.
+   */
+  checagemDaDecisao?: ChecagemDaDecisao | null;
+  /** E3.1 — `verificador`: a segunda resposta também veio sem motivo; o nó transfere com este motivo e registra. */
+  motivoInternoDeTransferencia?: typeof MOTIVO_INTERNO_VERIFICADOR;
   /** E1.5 — só quando o modelo falhou e `tratarErroDeModelo` estava ligado: o lead vai para humano. */
   rota?: 'humano';
   motivoTransferencia?: MotivoDeErroDeModelo;
@@ -1147,7 +1158,7 @@ class AiAgentService {
       };
     }
 
-    let parsed = extractJson(res.text);
+    let parsed = completarOmitidos(completarNulos(extractJson(res.text), schema), schema);
     let check = validateAgainstSchema(parsed, schema);
     let attempts = 1;
 
@@ -1169,7 +1180,7 @@ class AiAgentService {
           '\n\nResponda de novo APENAS com o JSON válido, sem texto ao redor.',
       });
       res = await callModel();
-      parsed = extractJson(res.text);
+      parsed = completarOmitidos(completarNulos(extractJson(res.text), schema), schema);
       check = validateAgainstSchema(parsed, schema);
     }
 
@@ -1213,6 +1224,65 @@ class AiAgentService {
       );
     }
 
+    // CHECAGEM DA DECISÃO (E3.1, regra `humano_sem_motivo`). Rota `humano` sem
+    // `motivo_transferencia` é inválida: volta ao modelo UMA vez, com o JSON
+    // inteiro de novo (ele pode mudar de rota, e é a ideia). Sem ferramentas,
+    // como a reescrita acima. Na segunda falha a decisão fica a dele — humano —,
+    // mas o motivo vira o interno `verificador` e o resultado registra.
+    let checagemDaDecisao: ChecagemDaDecisao | null = null;
+    let motivoInternoDeTransferencia: typeof MOTIVO_INTERNO_VERIFICADOR | undefined;
+    const semMotivo = depth === 0 && schemaPedeMotivoDeTransferencia(schema) ? conferirDecisao(estruturado) : null;
+    if (semMotivo) {
+      const original = {
+        rota: typeof estruturado.rota === 'string' ? estruturado.rota : null,
+        motivo_transferencia:
+          typeof estruturado.motivo_transferencia === 'string' ? estruturado.motivo_transferencia : null,
+      };
+      let resolveu = false;
+      if (prazoEstourou()) {
+        logger.warn('[ai-agent] rota humano sem motivo, mas o prazo do turno acabou; sem devolução', {
+          agentId: agent.id,
+        });
+      } else {
+        logger.warn('[ai-agent] rota humano sem motivo_transferencia; devolvendo ao modelo uma vez', {
+          agentId: agent.id,
+        });
+        messages.push({ role: 'assistant', content: textoFinal });
+        messages.push({ role: 'user', content: semMotivo.devolucao });
+        try {
+          const segunda = await callModel({ semFerramentas: true });
+          const candidato = completarOmitidos(completarNulos(extractJson(segunda.text), schema), schema);
+          if (
+            candidato &&
+            typeof candidato === 'object' &&
+            validateAgainstSchema(candidato, schema).valid &&
+            conferirDecisao(candidato) === null
+          ) {
+            estruturado = candidato as Record<string, unknown>;
+            textoFinal = JSON.stringify(candidato);
+            resolveu = true;
+          }
+        } catch (err) {
+          logger.warn('[ai-agent] a devolução de humano_sem_motivo falhou', {
+            agentId: agent.id,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+      if (!resolveu) {
+        motivoInternoDeTransferencia = MOTIVO_INTERNO_VERIFICADOR;
+        logger.warn('[ai-agent] humano sem motivo nas duas respostas; transfere com motivo interno "verificador"', {
+          agentId: agent.id,
+        });
+      }
+      checagemDaDecisao = {
+        regra: 'humano_sem_motivo',
+        resolveu,
+        motivoInterno: resolveu ? null : MOTIVO_INTERNO_VERIFICADOR,
+        respostaOriginal: original,
+      };
+    }
+
     const falaAoLead = estruturado?.mensagem_de_resposta;
     anotarFalaEmSombra(typeof falaAoLead === 'string' && falaAoLead.trim() ? falaAoLead : textoFinal);
 
@@ -1228,6 +1298,8 @@ class AiAgentService {
       provider: res.provider,
       attempts,
       checagemDeSaida,
+      checagemDaDecisao,
+      motivoInternoDeTransferencia,
     };
   }
 

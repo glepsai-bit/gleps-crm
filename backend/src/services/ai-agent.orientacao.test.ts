@@ -136,7 +136,7 @@ describe('nível 1 — a trava anti-invenção não depende da busca dar certo',
 
     const s = system();
     expect(s).toContain('R$ 297');
-    expect(s).toContain('diga que vai verificar em vez de inventar');
+    expect(s).toContain('essa informação não está disponível aqui: diga isso em uma frase e siga com o próximo passo, sem inventar');
     expect(s).not.toContain('nenhum trecho relevante');
   });
 

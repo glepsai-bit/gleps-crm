@@ -26,7 +26,7 @@ import { logger } from '../utils/logger';
 import { AppError, ErrorCodes, NotFoundError, ValidationError } from '../utils/errors';
 import { aiAgentService } from './ai-agent.service';
 import type { ChatMessage } from './ai/chat';
-import type { ChecagemDeSaida } from './ai/checagem-de-saida';
+import type { ChecagemDeSaida, ChecagemDaDecisao } from './ai/checagem-de-saida';
 import type { AiProviderName } from './ai/client-factory';
 import { hasProvider } from './ai/client-factory';
 import { knowledgeService } from './knowledge.service';
@@ -120,6 +120,12 @@ export interface TurnoSimulado {
   lead: string;
   resposta: string | null;
   rota: string | null;
+  /** E3.1 — o que o lead quis neste turno (enum do schema); `null` em agente sem o campo. */
+  intencao?: string | null;
+  /** E3.1 — com rota `humano`: a chave do motivo (ou o interno `verificador` / de falha de modelo); senão `null`. */
+  motivo_transferencia?: string | null;
+  /** E3.1 — com rota `encerrou`: `pediu_parar` | `sem_interesse` | `concluido`; senão `null`. */
+  motivo_encerramento?: string | null;
   resumo: string | null;
   toolCalls: ChamadaSimulada[];
   efeitos: Record<string, unknown>;
@@ -137,6 +143,8 @@ export interface TurnoSimulado {
    * `respostaOriginal` guarda o que o modelo tinha escrito antes.
    */
   checagemDeSaida: ChecagemDeSaida | null;
+  /** E3.1 — regra `humano_sem_motivo`: preenchido só quando a rota `humano` veio sem motivo e foi devolvida ao modelo. */
+  checagemDaDecisao?: ChecagemDaDecisao | null;
   erro?: string;
 }
 
@@ -144,6 +152,8 @@ export interface ConversaDoRelatorio {
   nome: string;
   turnos: TurnoSimulado[];
   transferiu: boolean;
+  /** E3.1 — a conversa terminou na rota `encerrou` (a simulação para, como em `humano`). */
+  encerrou?: boolean;
   agendou: boolean;
   erro: string | null;
   tokens: TokensDoRelatorio;
@@ -154,6 +164,8 @@ export interface RelatorioDaSimulacao {
   resumo: {
     conversas: number;
     transferidas: number;
+    /** E3.1 — conversas que terminaram em `encerrou`. */
+    encerradas?: number;
     agendadas: number;
     comErro: number;
     tokens: TokensDoRelatorio;
@@ -243,7 +255,7 @@ class ProvisionarService {
       temperature: spec.agente.temperatura ?? 0.5,
       knowledgeBaseId: baseId,
       tools: ['lembrar', 'buscar_conhecimento'],
-      outputSchema: schemaDeSaida(),
+      outputSchema: schemaDeSaida(spec),
       memoryFields: spec.triagem.camposMemoria.map((c) => ({
         chave: c.chave,
         descricao: c.descricao,
@@ -647,6 +659,7 @@ class ProvisionarService {
     const resumo: RelatorioDaSimulacao['resumo'] = {
       conversas: lote.length,
       transferidas: 0,
+      encerradas: 0,
       agendadas: 0,
       comErro: 0,
       tokens: somarTokens(resultados.map((c) => c.tokens)),
@@ -654,6 +667,7 @@ class ProvisionarService {
     };
     for (const c of resultados) {
       if (c.transferiu) resumo.transferidas++;
+      if (c.encerrou) resumo.encerradas = (resumo.encerradas ?? 0) + 1;
       if (c.agendou) resumo.agendadas++;
       if (c.erro) resumo.comErro++;
     }
@@ -669,6 +683,7 @@ class ProvisionarService {
     const historia: ChatMessage[] = [];
     const turnos: TurnoSimulado[] = [];
     let transferiu = false;
+    let encerrou = false;
     let agendou = false;
     let erro: string | null = null;
     // O calendário em memória DESTA conversa: a reserva fingida de um turno
@@ -716,6 +731,17 @@ class ProvisionarService {
             lead,
             resposta,
             rota,
+            intencao: typeof saida.intencao === 'string' ? saida.intencao : null,
+            motivo_transferencia:
+              rota === 'humano'
+                ? typeof saida.motivo_transferencia === 'string' && saida.motivo_transferencia
+                  ? saida.motivo_transferencia
+                  : (r.motivoInternoDeTransferencia ?? r.motivoTransferencia ?? null)
+                : null,
+            motivo_encerramento:
+              rota === 'encerrou' && typeof saida.motivo_encerramento === 'string' && saida.motivo_encerramento
+                ? saida.motivo_encerramento
+                : null,
             resumo: typeof saida.resumo === 'string' ? saida.resumo : null,
             toolCalls: r.execucoesDeFerramentas.map((e) => ({
               nome: e.nome,
@@ -726,6 +752,7 @@ class ProvisionarService {
             tokens: uso.tokens,
             custoUsd: uso.custoUsd,
             checagemDeSaida: r.checagemDeSaida ?? null,
+            checagemDaDecisao: r.checagemDaDecisao ?? null,
             ...(r.motivoTransferencia ? { motivoTransferencia: r.motivoTransferencia, erroDoModelo: r.erroDoModelo } : {}),
           });
           if (r.efeitos.agendou) agendou = true;
@@ -737,6 +764,13 @@ class ProvisionarService {
           // do agente — não faz sentido continuar o roteiro.
           if (rota === 'humano') {
             transferiu = true;
+            break;
+          }
+          // Encerrou: em produção a conversa é resolvida (e, com `pediu_parar`,
+          // o telefone sai das mensagens automáticas) — o roteiro acaba aqui,
+          // como na transferência. O opt-out NÃO é gravado na simulação (sombra).
+          if (rota === 'encerrou') {
+            encerrou = true;
             break;
           }
         } catch (err) {
@@ -753,6 +787,7 @@ class ProvisionarService {
       nome: conversa.nome,
       turnos,
       transferiu,
+      encerrou,
       agendou,
       erro,
       tokens: somarTokens(turnos.map((t) => t.tokens)),
@@ -1079,8 +1114,9 @@ class ProvisionarService {
         ativo: true,
         profissionalIds,
         produtoIds: productIds,
-        // Só entra quando ligada: o agente sem a trava guarda o objeto de sempre.
-        ...(spec.agenda.exigirReserva ? { exigirReserva: true } : {}),
+        // O valor EFETIVO (explícito do spec, ou calculado pelo preço dos serviços), true ou false.
+        // Agente antigo, sem o campo gravado, fica desligado até ser provisionado de novo.
+        exigirReserva: spec.agenda.exigirReserva === true,
       },
       profissionais,
     };

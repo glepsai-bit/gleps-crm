@@ -7,9 +7,18 @@
  * paga). Aqui a resposta pronta é lida por código e, se quebra uma regra, volta
  * ao modelo UMA vez com a frase que diz o que mudar.
  *
- * Hoje há uma regra só — `termo_vetado`, ligada pelo campo `regras.nuncaDizer`
- * do spec. O formato (`conferirSaida` devolve a regra e a devolução) é o lugar
- * onde outras checagens de saída entram.
+ * Regras de hoje:
+ * - `termo_vetado`, ligada pelo campo `regras.nuncaDizer` do spec — confere o
+ *   TEXTO (`conferirSaida`); a reescrita troca só `mensagem_de_resposta`.
+ * - `humano_sem_motivo` (E3.1), ligada quando o schema de saída tem
+ *   `motivo_transferencia` — confere a DECISÃO (`conferirDecisao`); a devolução
+ *   pede o JSON de novo, porque quem escolheu `humano` sem dizer por quê pode
+ *   mudar de ideia. Na segunda falha o motor transfere com o motivo interno
+ *   `verificador` e registra.
+ *
+ * PONTO DE EXTENSÃO (E3.2–E3.4, verificador da rodada 2): regra nova = um
+ * valor em `RegraDeSaida` + uma função que devolve `FalhaDeSaida | null`, ligada
+ * em `ai-agent.service.ts` ao lado das duas que já estão.
  *
  * Módulo puro de propósito: sem banco, sem modelo, sem import de serviço — é o
  * que deixa testar a regra letra a letra e importar daqui sem arrastar nada.
@@ -28,7 +37,7 @@ export const MIN_TAMANHO_DO_TERMO = 2;
  */
 const JANELA_DA_NEGACAO = 24;
 
-export type RegraDeSaida = 'termo_vetado';
+export type RegraDeSaida = 'termo_vetado' | 'humano_sem_motivo';
 
 /** As regras de saída DESTE agente, lidas do spec gravado. Lista vazia = regra desligada. */
 export interface RegrasDeSaida {
@@ -143,4 +152,44 @@ export function conferirSaida(fala: string, regras: RegrasDeSaida): FalhaDeSaida
   const termos = termosVetadosNaResposta(fala, regras.nuncaDizer);
   if (termos.length === 0) return null;
   return { regra: 'termo_vetado', termos, devolucao: devolucaoPorTermoVetado(termos) };
+}
+
+/** O motivo interno gravado quando o modelo escolhe `humano` sem motivo duas vezes. */
+export const MOTIVO_INTERNO_VERIFICADOR = 'verificador';
+
+/** Frase que volta ao modelo quando a rota é `humano` e o motivo veio vazio ou fora do enum. */
+export const DEVOLUCAO_HUMANO_SEM_MOTIVO =
+  'Você escolheu a rota "humano" sem informar motivo_transferencia. Responda de novo, com o JSON completo: ' +
+  'se a conversa precisa mesmo de uma pessoa, preencha motivo_transferencia com uma das chaves permitidas; ' +
+  'se não precisa, use a rota "respondeu" e atenda a pessoa.';
+
+/**
+ * Confere a DECISÃO do modelo: rota `humano` exige `motivo_transferencia`
+ * preenchido. `null` = ok. Só vale para quem fala com o lead e cujo schema
+ * pede o campo — o chamador decide; aqui é a regra pura.
+ */
+export function conferirDecisao(saida: unknown): FalhaDeSaida | null {
+  if (!saida || typeof saida !== 'object' || Array.isArray(saida)) return null;
+  const { rota, motivo_transferencia: motivo } = saida as Record<string, unknown>;
+  if (rota !== 'humano') return null;
+  if (typeof motivo === 'string' && motivo.trim() !== '') return null;
+  return { regra: 'humano_sem_motivo', termos: [], devolucao: DEVOLUCAO_HUMANO_SEM_MOTIVO };
+}
+
+/** O schema de saída pede `motivo_transferencia`? Agente antigo/à mão: não, e a regra fica desligada. */
+export function schemaPedeMotivoDeTransferencia(schema: unknown): boolean {
+  if (!schema || typeof schema !== 'object') return false;
+  const props = (schema as { properties?: unknown }).properties;
+  return !!props && typeof props === 'object' && 'motivo_transferencia' in (props as object);
+}
+
+/** O que a regra `humano_sem_motivo` fez num turno — no resultado do agente e no relatório da simulação. */
+export interface ChecagemDaDecisao {
+  regra: 'humano_sem_motivo';
+  /** `true`: a segunda resposta veio válida (com motivo, ou em outra rota) e é a que vale. */
+  resolveu: boolean;
+  /** `verificador` quando não resolveu: o motor transfere com esse motivo, registrado. */
+  motivoInterno: typeof MOTIVO_INTERNO_VERIFICADOR | null;
+  /** A rota e o motivo que o modelo tinha escolhido antes da devolução. */
+  respostaOriginal: { rota: string | null; motivo_transferencia: string | null };
 }
