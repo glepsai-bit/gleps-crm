@@ -128,8 +128,10 @@ describe('as duas formas de memória convivem', () => {
         // Como estava gravado antes desta mudança.
         segmento: 'clínica',
         // Como passa a ser gravado. Migrar dado de cliente em produção seria
-        // risco desnecessário — as duas formas coexistem.
-        faturamento: { v: 'R$ 80 mil', por: 'Marcus', em: '2026-09-15T10:00:00Z' },
+        // risco desnecessário — as duas formas coexistem. Data RELATIVA (ontem):
+        // com data fixa, a memória vencia pela validade (MEMORIA_LONGA_DIAS) e
+        // saía do prompt, como manda a regra — e o teste quebrava sozinho.
+        faturamento: { v: 'R$ 80 mil', por: 'Marcus', em: new Date(Date.now() - 86_400_000).toISOString() },
       },
     });
 
@@ -138,7 +140,7 @@ describe('as duas formas de memória convivem', () => {
     expect(s).toContain('R$ 80 mil');
     // O envelope não vaza pro prompt — o agente vê o fato, não o metadado.
     expect(s).not.toContain('"por"');
-    expect(s).not.toContain('Marcus\"');
+    expect(s).not.toContain('Marcus"');
   });
 });
 

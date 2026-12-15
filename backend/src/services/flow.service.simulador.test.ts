@@ -196,17 +196,20 @@ describe('fidelidade: o contexto é o mesmo que o worker monta', () => {
     continua válido de propósito, e por isso está afirmado aqui também.
   */
   it('memória com autoria chega desembrulhada — senão o cliente recebe JSON', async () => {
+    // Data RELATIVA (ontem): com data fixa, a memória vencia pela validade de 60
+    // dias (MEMORIA_LONGA_DIAS), saía como manda a regra — e o teste quebrava sozinho.
+    const ontem = new Date(Date.now() - 86_400_000).toISOString();
     prismaMock.conversation.findFirst.mockResolvedValue({
       id: 'conv-teste',
       contactId: 'contato-1',
       inbox: { name: 'Simulador de atendimento' },
       customAttributes: {
-        etapa_roteiro: { v: 'diagnostico', por: 'Triagem', em: '2026-09-16T12:00:00.000Z' },
+        etapa_roteiro: { v: 'diagnostico', por: 'Triagem', em: ontem },
       },
     });
     prismaMock.contact.findFirst.mockResolvedValue({
       customAttributes: {
-        nome: { v: 'João', por: 'Marcus', em: '2026-09-16T12:00:00.000Z' },
+        nome: { v: 'João', por: 'Marcus', em: ontem },
         faturamento: 'R$ 80 mil', // formato antigo, sem autoria — tem que passar intacto
       },
     });
