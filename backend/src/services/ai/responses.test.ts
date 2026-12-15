@@ -69,6 +69,22 @@ describe('roteamento em chat()', () => {
     expect(responsesCreate).not.toHaveBeenCalled();
   });
 
+  it('sem flag: modelo que só raciocina com ferramentas pela Responses (gpt-5.4-*, gpt-6*) vai pra ela sozinho', async () => {
+    for (const model of ['gpt-5.4-mini', 'gpt-5.4-nano', 'gpt-6-luna', 'gpt-6.1-terra']) {
+      responsesCreate.mockClear();
+      completionsCreate.mockClear();
+      await chat({ accountId: ACCOUNT, provider: 'openai', model, reasoningEffort: 'low', tools: [ferramenta], messages: [{ role: 'user', content: 'oi' }] });
+      expect(responsesCreate, model).toHaveBeenCalledTimes(1);
+      expect(completionsCreate, model).not.toHaveBeenCalled();
+      expect(corpo().reasoning, model).toEqual({ effort: 'low' });
+    }
+    // gpt-5.2 raciocina com ferramentas no Chat Completions: fica lá.
+    completionsCreate.mockResolvedValue({ choices: [{ message: { content: 'x' }, finish_reason: 'stop' }], usage: {} });
+    responsesCreate.mockClear();
+    await chat({ accountId: ACCOUNT, provider: 'openai', model: 'gpt-5.2', reasoningEffort: 'low', tools: [ferramenta], messages: [{ role: 'user', content: 'oi' }] });
+    expect(responsesCreate).not.toHaveBeenCalled();
+  });
+
   it('override por chamada liga o Responses', async () => {
     const r = await chat({ accountId: ACCOUNT, provider: 'openai', model: 'gpt-5.4-mini', motor: 'responses', messages: [{ role: 'user', content: 'oi' }] });
     expect(responsesCreate).toHaveBeenCalledTimes(1);
@@ -187,10 +203,9 @@ describe('schemaEhEstrito', () => {
 });
 
 describe('validação de raciocínio com ferramentas segue o motor efetivo', () => {
-  it('gpt-5.4-mini low: 400 no chat, aceito no responses', async () => {
+  it('gpt-5.4-mini low: aceito sem flag (o modelo leva pra Responses); 400 só se forçar o chat', async () => {
     const p = { provider: 'openai' as const, model: 'gpt-5.4-mini', raciocinio: 'low', usaFerramentas: true, accountId: ACCOUNT };
-    await expect(exigirRaciocinioValido(p)).rejects.toThrow(/com ferramentas/);
-    process.env.IA_MOTOR_CONTAS = ACCOUNT;
     await expect(exigirRaciocinioValido(p)).resolves.toBeUndefined();
+    await expect(exigirRaciocinioValido({ ...p, motor: 'chat' })).rejects.toThrow(/com ferramentas/);
   });
 });

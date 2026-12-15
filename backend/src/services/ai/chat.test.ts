@@ -126,7 +126,7 @@ describe('OpenAI — modelos de raciocínio', () => {
     for (const nivel of ['low', 'max'] as const) {
       openaiCreate.mockReset();
       openaiCreate.mockResolvedValue(respostaOpenAI('gpt-6-luna'));
-      await chat({ accountId: ACCOUNT, provider: 'openai', model: 'gpt-6-luna', temperature: 0.7, maxTokens: 1024, reasoningEffort: nivel, messages: [{ role: 'user', content: 'oi' }] });
+      await chat({ accountId: ACCOUNT, provider: 'openai', motor: 'chat', model: 'gpt-6-luna', temperature: 0.7, maxTokens: 1024, reasoningEffort: nivel, messages: [{ role: 'user', content: 'oi' }] });
       const b = corpo();
       expect(b.max_completion_tokens).toBe(8192);
       expect(b.max_tokens).toBeUndefined();
@@ -147,11 +147,11 @@ describe('OpenAI — modelos de raciocínio', () => {
 
   it('gpt-5.4-mini com "none": reasoning_effort none vai no corpo; sem o campo, não vai', async () => {
     openaiCreate.mockResolvedValue(respostaOpenAI('gpt-5.4-mini'));
-    await chat({ accountId: ACCOUNT, provider: 'openai', model: 'gpt-5.4-mini', reasoningEffort: 'none', messages: [{ role: 'user', content: 'oi' }] });
+    await chat({ accountId: ACCOUNT, provider: 'openai', motor: 'chat', model: 'gpt-5.4-mini', reasoningEffort: 'none', messages: [{ role: 'user', content: 'oi' }] });
     expect(corpo().reasoning_effort).toBe('none');
     openaiCreate.mockReset();
     openaiCreate.mockResolvedValue(respostaOpenAI('gpt-5.4-mini'));
-    await chat({ accountId: ACCOUNT, provider: 'openai', model: 'gpt-5.4-mini', messages: [{ role: 'user', content: 'oi' }] });
+    await chat({ accountId: ACCOUNT, provider: 'openai', motor: 'chat', model: 'gpt-5.4-mini', messages: [{ role: 'user', content: 'oi' }] });
     expect(corpo().reasoning_effort).toBeUndefined();
   });
 
@@ -199,7 +199,7 @@ describe('OpenAI — modelos de raciocínio', () => {
     for (const m of ['gpt-5.2', 'gpt-5.4-mini']) {
       openaiCreate.mockReset();
       openaiCreate.mockResolvedValue(respostaOpenAI(m));
-      await chat({ accountId: ACCOUNT, provider: 'openai', model: m, temperature: 0.7, maxTokens: 1024, reasoningEffort: 'minimal', messages: [{ role: 'user', content: 'oi' }] });
+      await chat({ accountId: ACCOUNT, provider: 'openai', motor: 'chat', model: m, temperature: 0.7, maxTokens: 1024, reasoningEffort: 'minimal', messages: [{ role: 'user', content: 'oi' }] });
       const b = corpo();
       expect(b.max_completion_tokens, m).toBe(8192);
       expect(b.max_tokens, m).toBeUndefined();
@@ -288,7 +288,7 @@ describe('OpenAI — modelos de raciocínio', () => {
     for (const pedido of ['low', null] as const) {
       openaiCreate.mockReset();
       openaiCreate.mockResolvedValue(respostaOpenAI('gpt-6-luna'));
-      await chat({ accountId: ACCOUNT, provider: 'openai', model: 'gpt-6-luna', tools: UMA_TOOL, reasoningEffort: pedido, messages: [{ role: 'user', content: 'oi' }] });
+      await chat({ accountId: ACCOUNT, provider: 'openai', motor: 'chat', model: 'gpt-6-luna', tools: UMA_TOOL, reasoningEffort: pedido, messages: [{ role: 'user', content: 'oi' }] });
       expect(corpo().reasoning_effort).toBe('none');
     }
   });

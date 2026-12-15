@@ -184,7 +184,7 @@ export async function chat(req: ChatRequest): Promise<ChatResult> {
   if (req.provider === 'anthropic') return chatAnthropic(req, model, timeoutMs, await capacidadesDe(model, 'anthropic'));
   if (req.provider === 'openai') {
     const caps = await capacidadesDe(model, 'openai');
-    if (motorEfetivo({ accountId: req.accountId, motor: req.motor }) === 'responses') {
+    if (motorEfetivo({ accountId: req.accountId, motor: req.motor, raciocinioComFerramentas: caps.cadastrado ? caps.raciocinioComFerramentas : null }) === 'responses') {
       return chatResponses(req, model, timeoutMs, caps);
     }
     return chatOpenAI(req, model, timeoutMs, caps);

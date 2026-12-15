@@ -155,8 +155,8 @@ describe('raciocínio x modelo (E1.3)', () => {
     listMock.mockResolvedValue(pagina(['gpt-4.1', 'gpt-5.2', 'gpt-5.4-mini', 'gpt-6-luna', 'gpt-6.1-terra', 'gpt-5-mini', 'gpt-9-novo']));
   });
 
-  it('gpt-5.4-mini com "low" + ferramentas: 400 no campo agente.raciocinio, com os níveis aceitos', async () => {
-    const err = await pedir('gpt-5.4-mini', 'low').catch((e) => e);
+  it('gpt-5.4-mini com "low" + ferramentas forçado no motor chat: 400 no campo agente.raciocinio, com os níveis aceitos', async () => {
+    const err = await pedir('gpt-5.4-mini', 'low', { motor: 'chat' }).catch((e) => e);
     expect(err.statusCode).toBe(400);
     expect(err.code).toBe('VALIDATION_ERROR');
     expect(err.message).toContain('agente.raciocinio');
@@ -172,9 +172,15 @@ describe('raciocínio x modelo (E1.3)', () => {
     await expect(pedir('gpt-5.4-mini', 'low', { usaFerramentas: false })).resolves.toBeDefined();
   });
 
-  it('gpt-5.2 aceita low com ferramentas no chat; gpt-6* só pela Responses (retorno 15/12)', async () => {
+  it('modelo que só raciocina com ferramentas pela Responses vai pra ela sozinho: low/max passam sem flag', async () => {
+    await expect(pedir('gpt-5.4-mini', 'low')).resolves.toBeDefined();
+    await expect(pedir('gpt-6-luna', 'low')).resolves.toBeDefined();
+    await expect(pedir('gpt-6.1-terra', 'max')).resolves.toBeDefined();
+  });
+
+  it('gpt-5.2 aceita low com ferramentas no chat; gpt-6* forçado no chat é recusado (retorno 15/12)', async () => {
     await expect(pedir('gpt-5.2', 'low')).resolves.toBeDefined();
-    const err = await pedir('gpt-6-luna', 'low').catch((e) => e);
+    const err = await pedir('gpt-6-luna', 'low', { motor: 'chat' }).catch((e) => e);
     expect(err.statusCode).toBe(400);
     expect(err.details).toMatchObject({ campo: 'agente.raciocinio', raciocinioComFerramentas: 'responses' });
     await expect(pedir('gpt-6-luna', 'none')).resolves.toBeDefined();

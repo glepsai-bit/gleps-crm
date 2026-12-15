@@ -196,7 +196,7 @@ export async function exigirRaciocinioValido(p: {
   const problema = problemaDeRaciocinio(caps, p.raciocinio, {
     usaFerramentas: p.usaFerramentas ?? true,
     // Sem motor explícito, vale o que a conversa vai executar (flag IA_MOTOR / IA_MOTOR_CONTAS — ai/motor.ts).
-    motor: motorEfetivo({ accountId: p.accountId, motor: p.motor }),
+    motor: motorEfetivo({ accountId: p.accountId, motor: p.motor, raciocinioComFerramentas: caps.cadastrado ? caps.raciocinioComFerramentas : null }),
   });
   if (problema) {
     const campo = p.campo ?? 'raciocinio';
