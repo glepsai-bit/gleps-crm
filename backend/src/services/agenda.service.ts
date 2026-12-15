@@ -43,6 +43,7 @@ import {
 import { calendarioSombra } from './agenda/sombra';
 import { codificarHorario, decodificarHorario, type HorarioDecodificado, type VinculoDoHorario } from './agenda/horario-id';
 import { mencionaValor } from './agenda/valor';
+import { ofertaContem, validadeDaOferta, type HorarioDaOferta, type OfertaDaConversa } from './agenda/oferta';
 import { formatInTimeZone } from 'date-fns-tz';
 import { ptBR } from 'date-fns/locale';
 
@@ -151,7 +152,7 @@ export interface ConsultaMarcada {
  * próprio para o modelo (ver agenda/ferramentas.ts). Sem código, vale o
  * `motivo` na frase genérica de sempre.
  */
-export type CodigoDeRecusa = 'id_desconhecido' | 'ja_marcado' | 'sem_reserva' | 'sem_valor' | 'outro_servico';
+export type CodigoDeRecusa = 'id_desconhecido' | 'ja_marcado' | 'sem_reserva' | 'sem_valor' | 'outro_servico' | 'reserva_antiga';
 
 export interface RecusaDaAgenda {
   ok: false;
@@ -170,6 +171,8 @@ export interface RecusaDaAgenda {
   valor?: number;
   /** `outro_servico`: o serviço da consulta que está marcada. */
   servicoMarcado?: string;
+  /** `reserva_antiga`: o rótulo da reserva pendente, anterior à última consulta e fora da oferta. */
+  rotuloDaReserva?: string;
 }
 
 /** O que o agente pode marcar — o campo `agenda` dele, como o serviço enxerga. */
@@ -604,6 +607,17 @@ class AgendaService {
     const limite = Math.max(1, Math.min(params.limite ?? LIMITE_PADRAO_DE_OPCOES, 20));
     const avisos: string[] = [];
 
+    // A reserva desta conversa não ocupa o horário PARA ELA: a consulta nova
+    // que cobre o horário reservado volta a listá-lo (E2.6 — sem isto, quem
+    // reservou A e pediu "tem mais cedo?" perdia A da oferta e o "sim" a A
+    // virava "reserva anterior à última consulta"). Em sombra a reserva
+    // fingida nunca ocupou nada.
+    const pendenteDaConversa = params.conversationId && !params.shadow
+      ? await this.reservaPendente({ accountId: params.accountId, conversationId: params.conversationId, shadow: false, agora })
+      : null;
+    // Só a do MESMO serviço: a de outro serviço segura o profissional de verdade (reservar o outro nesse horário não cabe).
+    const propria = pendenteDaConversa && pendenteDaConversa.produtoId === params.produtoId ? pendenteDaConversa : null;
+
     const buscar = async (de: Date, ate: Date): Promise<HorarioOferecido[]> => {
       const todos: HorarioOferecido[] = [];
       for (const prof of profissionais) {
@@ -612,7 +626,8 @@ class AgendaService {
           prof,
           new Date(de.getTime() - DIA),
           new Date(ate.getTime() + DIA),
-          agora
+          agora,
+          propria?.reservaId
         );
         if (indisponivel) {
           if (!avisos.includes(indisponivel)) avisos.push(indisponivel);
@@ -782,6 +797,98 @@ class AgendaService {
       vencida: ev.holdExpiresAt <= agora,
       criadaEm: ev.createdAt,
     };
+  }
+
+  // ============================================
+  // A oferta de horários da conversa (E2.1)
+  // ============================================
+
+  /**
+   * Grava a oferta da conversa: a lista numerada que `consultar_horarios`
+   * acabou de devolver. A consulta nova SUBSTITUI a anterior. Em sombra vai
+   * para o calendário em memória; sem conversa (tela de regras, teste de
+   * agente) não há onde gravar e devolve `false`.
+   */
+  async gravarOferta(params: {
+    conversationId: string | null;
+    accountId: string;
+    chaveDeSombra?: string | null;
+    shadow: boolean;
+    horarios: HorarioDaOferta[];
+    timezone: string;
+    agora?: Date;
+  }): Promise<boolean> {
+    const consultadoEm = params.agora ?? new Date();
+    if (params.horarios.length === 0) return false;
+    const oferta: OfertaDaConversa = {
+      horarios: params.horarios,
+      consultadoEm,
+      validaAte: validadeDaOferta(consultadoEm, params.timezone),
+    };
+    if (params.shadow) {
+      const chave = params.chaveDeSombra ?? params.conversationId;
+      if (!chave) return false;
+      calendarioSombra.gravarOferta(chave, oferta);
+      return true;
+    }
+    if (!params.conversationId) return false;
+    const dados = {
+      accountId: params.accountId,
+      horarios: oferta.horarios as unknown as object,
+      consultadoEm: oferta.consultadoEm,
+      validaAte: oferta.validaAte,
+    };
+    await prisma.ofertaAgenda.upsert({
+      where: { conversationId: params.conversationId },
+      create: { conversationId: params.conversationId, ...dados },
+      update: dados,
+    });
+    return true;
+  }
+
+  /** A última oferta gravada desta conversa (vencida ou não — quem lê decide com `lerOferta`). */
+  async ofertaDaConversa(params: {
+    accountId: string;
+    conversationId: string | null;
+    chaveDeSombra?: string | null;
+    shadow: boolean;
+  }): Promise<OfertaDaConversa | null> {
+    if (params.shadow) {
+      const chave = params.chaveDeSombra ?? params.conversationId;
+      return chave ? calendarioSombra.oferta(chave) : null;
+    }
+    if (!params.conversationId) return null;
+    const o = await prisma.ofertaAgenda.findFirst({
+      where: { conversationId: params.conversationId, accountId: params.accountId },
+    });
+    if (!o || !Array.isArray(o.horarios)) return null;
+    return { horarios: o.horarios as unknown as HorarioDaOferta[], consultadoEm: o.consultadoEm, validaAte: o.validaAte };
+  }
+
+  /**
+   * O valor do serviço reservado já foi dito ao lead depois da reserva? (a
+   * mesma conferência da trava do valor, para a linha `valor_ja_informado`
+   * do <estado>.)
+   */
+  async valorJaDito(params: {
+    accountId: string;
+    conversationId: string | null;
+    chaveDeSombra?: string | null;
+    shadow: boolean;
+    pendente: ReservaPendente;
+    valor: number;
+    agora?: Date;
+  }): Promise<boolean> {
+    return this.valorFoiDito({
+      accountId: params.accountId,
+      conversationId: params.conversationId,
+      chaveDeSombra: params.chaveDeSombra ?? null,
+      shadow: params.shadow,
+      produtoId: params.pendente.produtoId,
+      valor: params.valor,
+      pendente: params.pendente,
+      agora: params.agora ?? new Date(),
+    });
   }
 
   // ============================================
@@ -1202,6 +1309,26 @@ class AgendaService {
       }
     } else if (ref) {
       h = decodificarHorario(ref, vinculo, params.agenda);
+    }
+
+    // TROCA DE HORÁRIO COM RESERVA PENDENTE (E2.6): `agendar` sem id e sem
+    // opção marca a reserva da conversa — mas se houve uma consulta DEPOIS
+    // dela e o horário reservado não está na oferta nova, o lead provavelmente
+    // mudou de ideia: o "sim" é ao horário novo, não ao da reserva antiga.
+    if (!ref && pendente) {
+      const oferta = await this.ofertaDaConversa({
+        accountId: params.accountId,
+        conversationId: params.conversationId,
+        chaveDeSombra,
+        shadow: params.shadow,
+      });
+      if (
+        oferta &&
+        oferta.consultadoEm.getTime() >= pendente.criadaEm.getTime() &&
+        !ofertaContem(oferta, pendente)
+      ) {
+        return { ok: false, codigo: 'reserva_antiga', motivo: 'a reserva pendente é anterior à última consulta', rotuloDaReserva: pendente.rotulo };
+      }
     }
 
     if (!h && !ref && pendente) {

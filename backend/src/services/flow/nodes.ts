@@ -432,6 +432,31 @@ const aiAgentNode: NodeDefinition = {
       };
     }
 
+    // E7.1 — o lead respondeu ao toque pedindo para parar (ou sem interesse): o
+    // agente devolveu a rota `encerrou`. Tratar como o bloco "Atender": cancela
+    // o que ainda dorme na conversa e, com `pediu_parar`, registra o opt-out. O
+    // fluxo PARA aqui — o toque seguinte (o texto desta rodada incluído) não sai.
+    if (r.structured?.rota === 'encerrou') {
+      const motivoDoEncerramento =
+        typeof r.structured.motivo_encerramento === 'string' && r.structured.motivo_encerramento
+          ? r.structured.motivo_encerramento
+          : null;
+      const encerramento = await tratarEncerramento(ctx, motivoDoEncerramento);
+      return {
+        stop: true,
+        stopReason: 'conversa_encerrada_pelo_agente',
+        vars: { [saidaEm]: r.structured, [`${saidaEm}_texto`]: '' },
+        output: {
+          agente: agentId,
+          modelo: r.model,
+          rota: 'encerrou',
+          motivoEncerramento: motivoDoEncerramento,
+          encerramento,
+          simulado: ctx.shadow || undefined,
+        },
+      };
+    }
+
     // A saída estruturada vira variável de primeira classe: os nós seguintes
     // leem {{agente.etapa}}, {{agente.mensagem_de_resposta}} etc.
     const valor = r.structured ?? { texto: r.text };
@@ -449,6 +474,7 @@ const aiAgentNode: NodeDefinition = {
         tokens: r.usage.inputTokens + r.usage.outputTokens,
         resposta: r.text.slice(0, 1000),
         estruturado: r.structured,
+        ...(r.verificador?.length ? { verificador: r.verificador } : {}),
       },
     };
   },
@@ -605,6 +631,7 @@ const aiAtender: NodeDefinition = {
           texto: textoEnviado || null,
           textoDoAgenteEnviado,
           ...(textoDoAgenteEnviado ? {} : { respostaDescartada: resposta.slice(0, 200) }),
+          ...(r.verificador?.length ? { verificador: r.verificador } : {}),
           custoUsd: Number(r.usage.usdEstimate.toFixed(6)),
         },
       };
@@ -680,6 +707,7 @@ const aiAtender: NodeDefinition = {
         ...etapaResultado,
         ...(etapaDaAgenda ? { etapaDaAgenda } : {}),
         rota,
+        ...(r.verificador?.length ? { verificador: r.verificador } : {}),
         saiuPor: branch,
         simulado: ctx.shadow || undefined,
         ferramentas: r.toolCalls.length > 0 ? r.toolCalls.map((t) => t.name) : undefined,

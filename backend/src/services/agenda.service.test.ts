@@ -20,6 +20,7 @@ const prismaMock = vi.hoisted(() => {
     contact: { findFirst: vi.fn() },
     message: { findMany: vi.fn() },
     flowRun: { updateMany: vi.fn() },
+    ofertaAgenda: { findFirst: vi.fn(), upsert: vi.fn() },
     calendarEvent,
     $executeRaw: vi.fn(),
     $transaction: vi.fn(),
@@ -91,6 +92,8 @@ beforeEach(() => {
   calendarioSombra.__limparTudo();
   prismaMock.$transaction.mockImplementation(async (fn: (tx: unknown) => Promise<unknown>) => fn(prismaMock));
   prismaMock.calendarEvent.updateMany.mockResolvedValue({ count: 0 });
+  // Nenhuma oferta gravada (E2.1/E2.6): `agendar` sem id não tem consulta posterior a conferir.
+  prismaMock.ofertaAgenda.findFirst.mockResolvedValue(null);
   contaPadrao();
 });
 

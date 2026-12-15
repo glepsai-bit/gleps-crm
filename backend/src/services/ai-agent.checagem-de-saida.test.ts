@@ -148,23 +148,39 @@ describe('checagem de saída — regras.nuncaDizer', () => {
     });
   });
 
-  it('a reescrita ainda traz termo vetado: não há segunda devolução — sai a reescrita, e a checagem diz que não resolveu', async () => {
-    chatMock.mockResolvedValueOnce(respostaChat('É sem compromisso.')).mockResolvedValueOnce(respostaChat('É gratuita e sem compromisso.'));
+  it('a reescrita ainda traz termo vetado (E3.3): não há segunda devolução — a frase com o termo sai, e a checagem diz que não resolveu', async () => {
+    chatMock
+      .mockResolvedValueOnce(respostaChat('É sem compromisso.'))
+      .mockResolvedValueOnce(respostaChat('Posso te explicar a avaliação. É gratuita e sem compromisso. Qual dia fica bom?'));
 
     const r = await rodar();
 
     expect(chatMock).toHaveBeenCalledTimes(2);
-    expect(r.text).toBe('É gratuita e sem compromisso.');
+    expect(r.text).toBe('Posso te explicar a avaliação. Qual dia fica bom?');
     expect(r.checagemDeSaida).toEqual({
       regra: 'termo_vetado',
       termos: ['sem compromisso'],
       resolveu: false,
       respostaOriginal: 'É sem compromisso.',
     });
-    expect(loggerMock.warn).toHaveBeenCalledWith(
-      '[ai-agent] a checagem de saída não resolveu; a resposta sai com termo vetado',
-      expect.objectContaining({ agentId: 'ag-1', termos: ['sem compromisso'] })
+    expect(r.verificador).toEqual([
+      { regra: 'termo_vetado', trecho: 'É gratuita e sem compromisso.', acao: 'frase_removida' },
+    ]);
+  });
+
+  it('2ª falha com a mensagem inteira vetada: a mensagem não sai, transfere com o motivo interno verificador e usa a mensagem fixa do spec', async () => {
+    prismaMock.aiAgent.findFirst.mockResolvedValue(
+      agente({ spec: { regras: { nuncaDizer: ['sem compromisso'] }, transferencia: { mensagemAoCliente: 'Vou chamar alguém da equipe.' } } })
     );
+    chatMock.mockResolvedValue(respostaChat('É sem compromisso.'));
+
+    const r = await rodar();
+
+    expect(chatMock).toHaveBeenCalledTimes(2);
+    expect(r.text).toBe('Vou chamar alguém da equipe.');
+    expect(r.structured).toMatchObject({ rota: 'humano', transferir_para_humano: true, mensagem_de_resposta: 'Vou chamar alguém da equipe.' });
+    expect(r.motivoInternoDeTransferencia).toBe('verificador');
+    expect(r.verificador).toEqual([{ regra: 'termo_vetado', trecho: 'É sem compromisso.', acao: 'transferiu' }]);
   });
 
   it('uma ida ao modelo só: termo negado logo antes, agente sem spec (feito à mão) e especialista consultado (depth 1)', async () => {
@@ -189,35 +205,37 @@ describe('checagem de saída — regras.nuncaDizer', () => {
     expect(r.checagemDeSaida).toBeNull();
   });
 
-  it('sem reescrita aproveitável (erro do provedor, texto vazio, prazo do turno acabado): sai a primeira resposta, sem derrubar o turno', async () => {
-    chatMock.mockResolvedValueOnce(respostaChat('É sem compromisso.')).mockRejectedValueOnce(new Error('provider caiu'));
+  it('sem reescrita aproveitável (erro do provedor, texto vazio, prazo do turno acabado): a frase vetada sai do texto, sem derrubar o turno', async () => {
+    chatMock
+      .mockResolvedValueOnce(respostaChat('Olá! A avaliação é sem compromisso.'))
+      .mockRejectedValueOnce(new Error('provider caiu'));
     let r = await rodar();
-    expect(r.text).toBe('É sem compromisso.');
-    expect(r.checagemDeSaida).toMatchObject({ resolveu: false, respostaOriginal: 'É sem compromisso.' });
+    expect(r.text).toBe('Olá!');
+    expect(r.checagemDeSaida).toMatchObject({ resolveu: false, respostaOriginal: 'Olá! A avaliação é sem compromisso.' });
 
     chatMock.mockReset();
-    chatMock.mockResolvedValueOnce(respostaChat('É sem compromisso.')).mockResolvedValueOnce(respostaChat('   '));
+    chatMock.mockResolvedValueOnce(respostaChat('Olá! É sem compromisso.')).mockResolvedValueOnce(respostaChat('   '));
     r = await rodar();
-    expect(r.text).toBe('É sem compromisso.');
+    expect(r.text).toBe('Olá!');
     expect(r.checagemDeSaida).toMatchObject({ resolveu: false });
 
     // Prazo acabado: a devolução nem acontece — mais uma ida ao modelo estouraria o tempo do nó do fluxo.
     chatMock.mockReset();
-    chatMock.mockResolvedValue(respostaChat('É sem compromisso.'));
+    chatMock.mockResolvedValue(respostaChat('Olá! É sem compromisso.'));
     r = await rodar({ prazoEm: Date.now() - 1000 });
     expect(chatMock).toHaveBeenCalledTimes(1);
-    expect(r.text).toBe('É sem compromisso.');
+    expect(r.text).toBe('Olá!');
     expect(r.checagemDeSaida).toMatchObject({ resolveu: false, termos: ['sem compromisso'] });
   });
 
-  it('com schema, reescrita fora do formato: fica a primeira resposta inteira', async () => {
+  it('com schema, reescrita fora do formato: vale a primeira resposta, só sem a frase vetada', async () => {
     prismaMock.aiAgent.findFirst.mockResolvedValue(agente({ outputSchema: SCHEMA }));
-    const primeira = { mensagem_de_resposta: 'É sem compromisso.', rota: 'respondeu' };
+    const primeira = { mensagem_de_resposta: 'Olá! É sem compromisso.', rota: 'respondeu' };
     chatMock.mockResolvedValueOnce(respostaChat(JSON.stringify(primeira))).mockResolvedValueOnce(respostaChat('sem JSON aqui'));
 
     const r = await rodar();
 
-    expect(r.structured).toEqual(primeira);
-    expect(r.checagemDeSaida).toMatchObject({ resolveu: false, respostaOriginal: 'É sem compromisso.' });
+    expect(r.structured).toEqual({ mensagem_de_resposta: 'Olá!', rota: 'respondeu' });
+    expect(r.checagemDeSaida).toMatchObject({ resolveu: false, respostaOriginal: 'Olá! É sem compromisso.' });
   });
 });

@@ -2303,6 +2303,25 @@ model Simulacao {
   @@map("simulacoes")
 }
 
+/// E2.1 — a oferta de horários da conversa: o que `consultar_horarios` devolveu por último.
+/// Uma linha por conversa (a consulta nova substitui a anterior). `horarios` é a lista
+/// numerada 1..N: [{ n, id, profissionalId, profissional, produtoId, servico, inicio }].
+/// Sem FK, como `Simulacao`: a limpeza é por data.
+model OfertaAgenda {
+  id             String   @id @default(uuid()) @db.Uuid
+  accountId      String   @map("account_id") @db.Uuid
+  conversationId String   @unique @map("conversation_id") @db.Uuid
+  horarios       Json
+  consultadoEm   DateTime @map("consultado_em") @db.Timestamptz
+  validaAte      DateTime @map("valida_ate") @db.Timestamptz
+  createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt      DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz
+
+  @@index([accountId])
+  @@index([updatedAt])
+  @@map("ofertas_agenda")
+}
+
 // ============================================
 // T-028 — MOTOR DE FLUXO DE ATENDIMENTO (Fase 2)
 // ============================================

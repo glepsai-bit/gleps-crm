@@ -23,6 +23,10 @@
  *   `agendar` só confirma a reserva pendente, e só depois de o valor do
  *   serviço ter sido dito ao lead.
  *
+ * Onda 2 / 2B — a OFERTA da conversa (a lista numerada da última consulta) é gravada
+ * pelo código; `reservar`/`agendar` aceitam `opcao` (o número do horário no bloco
+ * <estado>) e é o código que a resolve em horário. O modelo não copia id.
+ *
  * Onda 2 / 2A — o RESULTADO de uma ferramenta é só dado ou erro acionável.
  * Nunca instrução de conversa ("ofereça", "diga ao lead", "pergunte"): o
  * resultado chega por último e vencia o roteiro do spec. O que o modelo diz
@@ -36,6 +40,15 @@ import { formatInTimeZone, fromZonedTime } from 'date-fns-tz';
 import { resolverDia, minutosDoDia, nomeDoPeriodo, type Periodo } from './horarios';
 import { calendarioSombra } from './sombra';
 import { formatarValor } from './valor';
+import {
+  horarioDaOpcao,
+  lerOferta,
+  lerOpcao,
+  mandouOpcao,
+  recusaDeOpcao,
+  type HorarioDaOferta,
+} from './oferta';
+import { logger } from '../../utils/logger';
 
 export interface AgendaDoAgente {
   ativo: boolean;
@@ -216,7 +229,7 @@ export async function definicoesDasFerramentasDeAgenda(
         'pediu: o dia ("amanhã", "terça", "2026-10-20"), o período (manhã/tarde/noite) e/ou o horário ' +
         'desejado ("15:00"). Sem pedido, vêm opções dos períodos que têm vaga dos próximos dias. ' +
         '`quantidade` (1 a 3, padrão 3) limita quantos horários voltam: 1 quando o lead quer "o primeiro" ou "o mais cedo". ' +
-        'Pode chamar de novo com parâmetros diferentes se o lead mudar o pedido. ' +
+        'Pode chamar de novo com parâmetros diferentes se o lead mudar o pedido; a lista nova substitui a anterior. ' +
         `Serviços: ${listaDeServicos}. Profissionais: ${listaDeProfissionais}.`,
       parameters: {
         type: 'object',
@@ -260,13 +273,15 @@ export async function definicoesDasFerramentasDeAgenda(
       name: 'reservar',
       description:
         'Segura um horário por alguns minutos enquanto o lead confirma. Chame assim que o lead ' +
-        'ESCOLHER um dos horários devolvidos por consultar_horarios, antes de pedir a confirmação. ' +
-        'Use o id exatamente como veio. A reserva fica guardada NESTA CONVERSA: na mensagem seguinte, ' +
-        'quando o lead confirmar, basta chamar agendar sem id.',
+        'ESCOLHER um dos horários oferecidos, antes de pedir a confirmação. Use `opcao` com o número ' +
+        'do horário em <estado> (horarios_oferecidos). A reserva fica guardada NESTA CONVERSA e aparece ' +
+        'em reserva_pendente.',
       parameters: {
         type: 'object',
-        properties: { horario_id: { type: 'string', description: 'O id do horário escolhido.' } },
-        required: ['horario_id'],
+        properties: {
+          opcao: { type: 'integer', minimum: 1, description: 'O número do horário escolhido, como está em <estado>.' },
+          horario_id: { type: 'string', description: 'Alternativa a `opcao`: o id de um horário da última consulta.' },
+        },
       },
     },
     exigirReserva
@@ -276,25 +291,36 @@ export async function definicoesDasFerramentasDeAgenda(
           description:
             'Marca a reunião DE VERDADE na agenda de quem atende. Só chame depois de o lead confirmar ' +
             'explicitamente (sim, confirmo, pode marcar). Marca a reserva pendente desta conversa ' +
-            '(a que você fez com reservar — está no bloco AGORA); sem reserva, não marca: reserve antes. ' +
+            '(a que você fez com reservar — está em reserva_pendente no <estado>); sem reserva, não marca: reserve antes. ' +
             'Se o serviço tem valor, o lead precisa ter recebido esse valor numa mensagem sua, depois da ' +
             'reserva, antes de você marcar. Se a resposta disser que o horário acabou de ser ocupado, ' +
             'consulte de novo — não houve marcação.',
-          parameters: { type: 'object', properties: {} },
+          parameters: {
+            type: 'object',
+            properties: {
+              opcao: {
+                type: 'integer',
+                minimum: 1,
+                description: 'Opcional. Número do horário em <estado>; só marca se for o horário já reservado.',
+              },
+            },
+          },
         }
       : {
           name: 'agendar',
           description:
             'Marca a reunião DE VERDADE na agenda de quem atende. Só chame depois de o lead confirmar ' +
-            'explicitamente (sim, confirmo, pode marcar). SEM id, marca a reserva pendente desta conversa ' +
-            '(a que você fez com reservar — está no bloco AGORA). Se a resposta disser que o horário ' +
+            'explicitamente (sim, confirmo, pode marcar). SEM `opcao` e sem id, marca a reserva pendente desta conversa ' +
+            '(a que você fez com reservar — está em reserva_pendente no <estado>). Use `opcao` com o número do horário em ' +
+            '<estado> para marcar um dos horários oferecidos. Se a resposta disser que o horário ' +
             'acabou de ser ocupado, consulte de novo — não houve marcação.',
           parameters: {
             type: 'object',
             properties: {
+              opcao: { type: 'integer', minimum: 1, description: 'Opcional. Número do horário em <estado>.' },
               id: {
                 type: 'string',
-                description: 'Opcional. Id da reserva ou do horário. Omitido = a reserva pendente desta conversa.',
+                description: 'Opcional, alternativa a `opcao`: id da reserva ou do horário. Omitido = a reserva pendente desta conversa.',
               },
             },
           },
@@ -405,7 +431,35 @@ export async function executarFerramentaDeAgenda(
             : `Nenhum horário livre${dia ? ` em ${dia}` : ' nos próximos dias'} para este serviço.${dia ? ' Consulte de novo com outro dia.' : ''}`
         );
       } else {
+        // A OFERTA da conversa: o que ESTA consulta devolveu, numerado. A nova
+        // substitui a anterior. É o que o <estado> mostra e `opcao` resolve.
+        const oferta: HorarioDaOferta[] = mostrados.map((h, i) => ({
+          n: i + 1,
+          id: h.id,
+          profissionalId: h.profissionalId,
+          profissional: h.profissional,
+          produtoId: servico.id,
+          servico: servico.nome,
+          inicio: h.inicio.toISOString(),
+        }));
+        try {
+          await agendaService.gravarOferta({
+            accountId: ctx.accountId,
+            conversationId: ctx.conversationId,
+            chaveDeSombra,
+            shadow: ctx.shadow,
+            horarios: oferta,
+            timezone: catalogo.timezone,
+          });
+        } catch (err) {
+          logger.warn('[agenda] não foi possível gravar a oferta da conversa; `opcao` não resolve até a próxima consulta', {
+            conversationId: ctx.conversationId,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
         linhas.push(`Horários livres para ${servico.nome} (${servico.duracaoMinutos} min)${pedido ? ` — pedido: ${pedido}` : ''}:`);
+        // O número é o MESMO do <estado> (`opcao`); o id segue na linha para quem
+        // ainda o usa (`id` continua aceito) e para a consulta sem conversa.
         mostrados.forEach((h, i) => linhas.push(`${i + 1}. ${h.rotulo} | com ${h.profissional} | id ${h.id}`));
         linhas.push('Validade: os ids valem só nesta conversa; o horário é conferido de novo ao reservar.');
       }
@@ -414,10 +468,12 @@ export async function executarFerramentaDeAgenda(
     }
 
     case 'reservar': {
+      const alvo = await resolverAlvo('reservei', args, ctx, chaveDeSombra, catalogo.timezone);
+      if ('recusa' in alvo) return alvo.recusa;
       const r = await agendaService.reservar({
         accountId: ctx.accountId,
         agenda,
-        horarioId: texto(args.horario_id),
+        horarioId: alvo.id,
         contactId: ctx.contactId,
         conversationId: ctx.conversationId,
         shadow: ctx.shadow,
@@ -440,10 +496,17 @@ export async function executarFerramentaDeAgenda(
     }
 
     case 'agendar': {
+      // `opcao` vira o id do horário da oferta; sem ela, vale o `id` (ou a reserva pendente).
+      let ref = texto(args.id) || null;
+      if (mandouOpcao(args.opcao)) {
+        const alvo = await resolverAlvo('marquei', args, ctx, chaveDeSombra, catalogo.timezone);
+        if ('recusa' in alvo) return alvo.recusa;
+        ref = alvo.id;
+      }
       const r = await agendaService.agendar({
         accountId: ctx.accountId,
         agenda,
-        ref: texto(args.id) || null,
+        ref,
         contactId: ctx.contactId,
         conversationId: ctx.conversationId,
         shadow: ctx.shadow,
@@ -453,6 +516,12 @@ export async function executarFerramentaDeAgenda(
         if (r.codigo === 'ja_marcado' && r.marcada) return textoDeJaMarcado(r.marcada, r.semAlvo === true);
         if (r.codigo === 'sem_reserva') {
           return 'NÃO marquei: reserve o horário e informe o valor antes de marcar.';
+        }
+        if (r.codigo === 'reserva_antiga') {
+          return (
+            `NÃO marquei: a reserva pendente (${r.rotuloDaReserva ?? 'a reserva anterior'}) é anterior à última consulta. ` +
+            'Reserve o horário novo ou confirme com o lead qual dos dois ele quer.'
+          );
         }
         if (r.codigo === 'sem_valor') {
           return (
@@ -535,6 +604,37 @@ export async function executarFerramentaDeAgenda(
     default:
       return `Ferramenta "${nome}" não está disponível.`;
   }
+}
+
+/**
+ * O horário que o modelo apontou em `reservar`/`agendar`: `opcao` (o número do
+ * <estado>) resolvida contra a oferta VÁLIDA da conversa, ou o `id` de antes
+ * (que o serviço confere: assinado e preso à conversa). Opção fora da lista ou
+ * oferta vencida é recusa de dado, sem instrução de conversa.
+ */
+async function resolverAlvo(
+  verbo: 'reservei' | 'marquei',
+  args: Record<string, unknown>,
+  ctx: ContextoDeAgenda,
+  chaveDeSombra: string | null,
+  tz: string
+): Promise<{ id: string } | { recusa: string }> {
+  if (!mandouOpcao(args.opcao)) {
+    const id = typeof args.horario_id === 'string' ? args.horario_id.trim() : '';
+    if (id) return { id };
+    return { recusa: `NÃO ${verbo}: informe \`opcao\` com o número do horário em <estado>.` };
+  }
+  const opcao = lerOpcao(args.opcao);
+  const guardada = await agendaService.ofertaDaConversa({
+    accountId: ctx.accountId,
+    conversationId: ctx.conversationId,
+    chaveDeSombra,
+    shadow: ctx.shadow,
+  });
+  const leitura = lerOferta(guardada, new Date());
+  const h = horarioDaOpcao(leitura, opcao);
+  if (!h) return { recusa: recusaDeOpcao(verbo, opcao, leitura, tz) };
+  return { id: h.id };
 }
 
 /** "manha" | "tarde" | "noite" → período; "qualquer", vazio ou lixo → null. */

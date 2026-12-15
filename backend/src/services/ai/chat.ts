@@ -39,7 +39,12 @@ export interface ChatToolCall {
 }
 
 export interface ChatMessage {
-  role: 'user' | 'assistant' | 'tool';
+  /**
+   * `system` no fim do histórico: dado que o CÓDIGO calculou para este turno (o
+   * bloco <estado> da agenda). Fica depois do histórico para o prefixo do
+   * prompt continuar igual entre turnos (cache). Na Anthropic vai como `user`.
+   */
+  role: 'user' | 'assistant' | 'tool' | 'system';
   content: string;
   /** role='assistant' que pediu ferramentas */
   toolCalls?: ChatToolCall[];
@@ -186,7 +191,7 @@ async function chatOpenAI(
         })),
       });
     } else {
-      messages.push({ role: m.role as 'user' | 'assistant', content: m.content });
+      messages.push({ role: m.role as 'user' | 'assistant' | 'system', content: m.content });
     }
   }
 
@@ -305,7 +310,8 @@ async function chatAnthropic(
       }
       return { role: 'assistant' as const, content: blocks };
     }
-    return { role: m.role as 'user' | 'assistant', content: m.content };
+    // `system` (o <estado>) não existe na Messages API: vai como fala de usuário.
+    return { role: m.role === 'system' ? ('user' as const) : (m.role as 'user' | 'assistant'), content: m.content };
   });
 
   // A Messages API EXIGE que a primeira mensagem seja 'user' — começar com

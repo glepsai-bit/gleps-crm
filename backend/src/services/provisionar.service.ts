@@ -26,7 +26,7 @@ import { logger } from '../utils/logger';
 import { AppError, ErrorCodes, NotFoundError, ValidationError } from '../utils/errors';
 import { aiAgentService } from './ai-agent.service';
 import type { ChatMessage } from './ai/chat';
-import type { ChecagemDeSaida, ChecagemDaDecisao } from './ai/checagem-de-saida';
+import type { ChecagemDeSaida, ChecagemDaDecisao, RegistroDoVerificador } from './ai/checagem-de-saida';
 import type { AiProviderName } from './ai/client-factory';
 import { hasProvider } from './ai/client-factory';
 import { knowledgeService } from './knowledge.service';
@@ -129,6 +129,11 @@ export interface TurnoSimulado {
   resumo: string | null;
   toolCalls: ChamadaSimulada[];
   efeitos: Record<string, unknown>;
+  /**
+   * E2.1/E6.5 — o bloco <estado> que o código injetou depois do histórico neste turno
+   * (o texto exato que o modelo leu); `null` em agente sem agenda.
+   */
+  estado?: string | null;
   /** Só quando o motor transferiu por falha do modelo (`modelo_indisponivel` | `erro_modelo`). */
   motivoTransferencia?: string;
   /** O começo do erro do provedor, junto com `motivoTransferencia`. */
@@ -145,6 +150,13 @@ export interface TurnoSimulado {
   checagemDeSaida: ChecagemDeSaida | null;
   /** E3.1 — regra `humano_sem_motivo`: preenchido só quando a rota `humano` veio sem motivo e foi devolvida ao modelo. */
   checagemDaDecisao?: ChecagemDaDecisao | null;
+  /**
+   * E3.2–E3.4 / E6.5 — o que o verificador de saída fez no turno: uma entrada
+   * por regra quebrada, `{regra, trecho, acao}`; `[]` quando nada foi quebrado.
+   * `resposta` já é a fala que iria ao lead (refeita, sem a frase, ou a mensagem
+   * fixa da transferência).
+   */
+  verificador: RegistroDoVerificador[];
   erro?: string;
 }
 
@@ -753,6 +765,8 @@ class ProvisionarService {
             custoUsd: uso.custoUsd,
             checagemDeSaida: r.checagemDeSaida ?? null,
             checagemDaDecisao: r.checagemDaDecisao ?? null,
+            verificador: r.verificador ?? [],
+            estado: r.estado ?? null,
             ...(r.motivoTransferencia ? { motivoTransferencia: r.motivoTransferencia, erroDoModelo: r.erroDoModelo } : {}),
           });
           if (r.efeitos.agendou) agendou = true;
@@ -775,7 +789,7 @@ class ProvisionarService {
           }
         } catch (err) {
           erro = err instanceof Error ? err.message : String(err);
-          turnos.push({ lead, resposta: null, rota: null, resumo: null, toolCalls: [], efeitos: {}, tokens: { ...TOKENS_ZERO }, custoUsd: { ...CUSTO_ZERO }, checagemDeSaida: null, erro });
+          turnos.push({ lead, resposta: null, rota: null, resumo: null, toolCalls: [], efeitos: {}, tokens: { ...TOKENS_ZERO }, custoUsd: { ...CUSTO_ZERO }, checagemDeSaida: null, verificador: [], erro });
           break;
         }
       }

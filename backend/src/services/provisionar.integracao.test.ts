@@ -716,12 +716,16 @@ describe('POST /agente/:id/simular (sombra, nada grava)', () => {
     ]);
     expect(agenda.turnos[1].efeitos.agendou).toMatchObject({ simulado: true, servico: 'Consulta clínica', profissional: 'Dr. Carlos' });
     expect(agenda.turnos[1].resposta).toBe('Marcado! Você recebe um lembrete.');
+    // E6.5/2B: o relatório traz o <estado> que o modelo leu em cada turno (texto exato).
+    expect(agenda.turnos[0].estado).toMatch(/^<estado>\nfase: descoberta\n.*\n<\/estado>$/s);
+    expect(agenda.turnos[1].estado).toContain('<estado>');
 
     // O histórico da própria conversa simulada chega ao modelo no turno seguinte.
     const chamadaDoSegundoTurno = chatMock.mock.calls
       .map((c) => c[0] as { messages: { role: string; content: string }[]; system: string })
-      .find((c) => c.messages.at(-1)?.content === 'quero falar com humano');
-    expect(chamadaDoSegundoTurno?.messages.map((m) => [m.role, m.content])).toEqual([
+      .find((c) => c.messages.some((m) => m.role === 'user' && m.content === 'quero falar com humano'));
+    // (2B: o <estado> da agenda vai como mensagem de sistema no fim; aqui só a conversa.)
+    expect(chamadaDoSegundoTurno?.messages.filter((m) => m.role !== 'system').map((m) => [m.role, m.content])).toEqual([
       ['user', 'oi'],
       ['assistant', 'entendi: oi'],
       ['user', 'quero falar com humano'],
@@ -802,8 +806,9 @@ describe('POST /agente/:id/simular (sombra, nada grava)', () => {
     const confirmoDaA = chamadas.find(
       (c) => c.system.includes('- nome: Ana') && c.messages.some((m) => m.role === 'user' && m.content === 'sim, confirmo')
     );
-    expect(confirmoDaA?.system).toContain('RESERVA PENDENTE nesta conversa');
-    expect(confirmoDaA?.system).toContain('chame agendar (sem id)');
+    // 2B: o fato vem no <estado> (depois do histórico), não no prompt fixo.
+    expect(confirmoDaA?.system).not.toContain('RESERVA PENDENTE');
+    expect(confirmoDaA?.messages.find((m) => m.role === 'system')?.content).toMatch(/\nreserva_pendente: [^n].*Consulta clínica \(segura até às \d\d:\d\d\)\n/);
 
     // Sequencial: toda chamada da A vem antes de qualquer chamada da B.
     const ultimaDaA = chamadas.map((c, i) => (c.system.includes('- nome: Ana') ? i : -1)).filter((i) => i >= 0).pop()!;
@@ -921,24 +926,23 @@ describe('POST /agente/:id/simular (sombra, nada grava)', () => {
         'Se ele quer marcar OUTRO SERVIÇO, consulte os horários desse serviço e chame reservar.'
     );
     expect(conversa.turnos[3].efeitos.agendou).toBeUndefined();
-    // E o bloco AGORA desse turno já dizia que estava marcado.
+    // E o <estado> desse turno já dizia que estava marcado.
     const chamadas = chatMock.mock.calls.map((c) => c[0] as { system: string; messages: { role: string; content: string }[] });
     const turnoDoObrigada = chamadas.find((c) => c.messages.some((m) => m.role === 'user' && m.content === 'obrigada!'));
-    expect(turnoDoObrigada?.system).toContain(
-      `CONSULTA MARCADA nesta conversa: ${horario.rotulo} com Dr. Carlos (Consulta clínica). Não marque de novo. Se o lead confirmar outra vez ou agradecer, só repita dia e hora. ` +
-        'Se ele pedir para mudar ou desmarcar, use remarcar ou cancelar. ' +
-        // Agente de mais de um serviço: o bloco diz que a trava é por serviço.
-        'Outro serviço, se o lead pedir, pode ser marcado normalmente.'
-    );
+    const estadoDoObrigada = turnoDoObrigada?.messages.find((m) => m.role === 'system')?.content;
+    expect(estadoDoObrigada).toContain('fase: agendado');
+    expect(estadoDoObrigada).toMatch(/\nagendamento: .+, Dr\. Carlos, Consulta clínica \(marcado\)\n/);
+    expect(turnoDoObrigada?.system).not.toContain('CONSULTA MARCADA');
     // No turno do primeiro "confirmo" a reserva ainda estava pendente — e não havia consulta marcada.
     const turnoDoConfirmo = chamadas.find((c) => c.messages.some((m) => m.role === 'user' && m.content === 'sim, confirmo'));
-    expect(turnoDoConfirmo?.system).toContain('RESERVA PENDENTE nesta conversa');
-    expect(turnoDoConfirmo?.system).not.toContain('CONSULTA MARCADA');
+    const estadoDoConfirmo = turnoDoConfirmo?.messages.find((m) => m.role === 'system')?.content;
+    expect(estadoDoConfirmo).toMatch(/\nreserva_pendente: [^n]/);
+    expect(estadoDoConfirmo).toContain('agendamento: nenhum');
 
     // A ferramenta `agendar` que o modelo recebeu não tem mais o parâmetro id.
     const ferramentas = (chatMock.mock.calls[0][0] as { tools: { name: string; description: string; parameters: { properties: Record<string, unknown> } }[] }).tools;
     const agendar = ferramentas.find((t) => t.name === 'agendar')!;
-    expect(agendar.parameters.properties).toEqual({});
+    expect(Object.keys(agendar.parameters.properties)).toEqual(['opcao']);
     expect(agendar.description).toContain('sem reserva, não marca: reserve antes');
 
     // Sombra: nada gravado.
@@ -1066,7 +1070,8 @@ describe('POST /agente/:id/simular (sombra, nada grava)', () => {
   it('[K] regras.nuncaDizer: o spec grava os termos, a resposta com termo vetado volta UMA vez e o lead recebe a reescrita', async () => {
     const { token } = await superAdmin();
     const { account } = await contaCliente();
-    const spec = { ...SPEC_MINIMO, regras: { nuncaDizer: ['sem compromisso', 'gratuita'] } };
+    // `servicos[].valorPadrao` é a lista de valores que o verificador (E3.3) deixa o agente citar: sem ela, "R$ 150" quebraria a regra de valor.
+    const spec = { ...SPEC_MINIMO, servicos: [{ nome: 'Avaliação', valorPadrao: 150 }], regras: { nuncaDizer: ['sem compromisso', 'gratuita'] } };
     const criado = await request(app).post(`${ROTA}/agente`).set(authHeader(token)).send({ accountId: account.id, spec });
     expect(criado.status, JSON.stringify(criado.body)).toBe(201);
     const agentId = criado.body.data.agentId as string;
@@ -1108,7 +1113,7 @@ describe('POST /agente/:id/simular (sombra, nada grava)', () => {
     expect(chamadas[0].toolChoice).toBeUndefined();
     expect(chamadas[1].toolChoice).toBe('none');
     // O histórico do turno seguinte leva o que o lead recebeu, não o que foi devolvido.
-    expect(chamadas[2].messages.map((m) => [m.role, m.content])).toEqual([
+    expect(chamadas[2].messages.filter((m) => m.role !== 'system').map((m) => [m.role, m.content])).toEqual([
       ['user', 'nossa, R$ 150? vou pensar'],
       ['assistant', REESCRITA],
       ['user', 'é de graça?'],

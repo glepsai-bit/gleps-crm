@@ -16,13 +16,21 @@
  *   mudar de ideia. Na segunda falha o motor transfere com o motivo interno
  *   `verificador` e registra.
  *
- * PONTO DE EXTENSÃO (E3.2–E3.4, verificador da rodada 2): regra nova = um
- * valor em `RegraDeSaida` + uma função que devolve `FalhaDeSaida | null`, ligada
- * em `ai-agent.service.ts` ao lado das duas que já estão.
+ * VERIFICADOR DA RODADA 2 (E3.2–E3.4): regras sobre a FALA, plugáveis. Cada
+ * regra é uma função `(fala, contexto) => Achado[]` listada em `REGRAS_DA_FALA`;
+ * `verificarFala` roda todas e devolve os achados `{regra, trecho, devolucao}`.
+ * Regra nova = um valor em `RegraDeSaida` + uma função na lista. O motor
+ * (`ai-agent.service.ts`) soma TODOS os achados do turno numa regeneração só.
+ * - efeito anunciado sem ferramenta com sucesso (`marcado_sem_agendar`,
+ *   `reservei_sem_reserva`, `remarcado_sem_remarcar`, `cancelado_sem_cancelar`) — E3.2;
+ * - `termo_vetado` (agora com a 2ª falha: `removerFrases`) e `valor_nao_permitido` — E3.3;
+ * - `transferencia_mal_formada` — rota humano com >2 frases, "?" ou pedido de dado — E3.4.
  *
- * Módulo puro de propósito: sem banco, sem modelo, sem import de serviço — é o
+ * Módulo puro de propósito: sem banco, sem modelo, sem import de serviço (só `agenda/valor.ts`, também puro) — é o
  * que deixa testar a regra letra a letra e importar daqui sem arrastar nada.
  */
+
+import { valoresCitados, formatarValor } from '../agenda/valor';
 
 /** Tetos de `regras.nuncaDizer` no spec. O leitor do spec gravado corta nos mesmos. */
 export const MAX_TERMOS_VETADOS = 30;
@@ -37,7 +45,15 @@ export const MIN_TAMANHO_DO_TERMO = 2;
  */
 const JANELA_DA_NEGACAO = 24;
 
-export type RegraDeSaida = 'termo_vetado' | 'humano_sem_motivo';
+export type RegraDeSaida =
+  | 'termo_vetado'
+  | 'humano_sem_motivo'
+  | 'marcado_sem_agendar'
+  | 'reservei_sem_reserva'
+  | 'remarcado_sem_remarcar'
+  | 'cancelado_sem_cancelar'
+  | 'valor_nao_permitido'
+  | 'transferencia_mal_formada';
 
 /** As regras de saída DESTE agente, lidas do spec gravado. Lista vazia = regra desligada. */
 export interface RegrasDeSaida {
@@ -192,4 +208,368 @@ export interface ChecagemDaDecisao {
   motivoInterno: typeof MOTIVO_INTERNO_VERIFICADOR | null;
   /** A rota e o motivo que o modelo tinha escolhido antes da devolução. */
   respostaOriginal: { rota: string | null; motivo_transferencia: string | null };
+}
+
+
+// ============================================================================
+// VERIFICADOR DA RODADA 2 — regras sobre a fala (E3.2, E3.3, E3.4)
+// ============================================================================
+
+/** O que as ferramentas fizeram NESTE turno e o que a conversa já tinha antes dele. */
+export interface EfeitosDoTurno {
+  /** `agendar` terminou com sucesso. */
+  agendou: boolean;
+  /** `reservar` terminou com sucesso. */
+  reservou: boolean;
+  remarcou: boolean;
+  cancelou: boolean;
+  /** Havia reserva pendente (de turno anterior) quando o turno começou. */
+  reservaPendente: boolean;
+  /** A conversa já tinha agendamento marcado quando o turno começou. */
+  agendamentoExistente: boolean;
+}
+
+export const SEM_EFEITOS: EfeitosDoTurno = {
+  agendou: false,
+  reservou: false,
+  remarcou: false,
+  cancelou: false,
+  reservaPendente: false,
+  agendamentoExistente: false,
+};
+
+/** O que cada regra precisa saber do turno. */
+export interface ContextoDaFala {
+  /** A rota decidida (`humano` liga a regra da transferência). `null` = agente sem rota. */
+  rota: string | null;
+  /** Só `true` em quem tem a agenda ligada: sem agenda, "marcada" não é promessa de ferramenta. */
+  agendaLigada: boolean;
+  efeitos: EfeitosDoTurno;
+  /**
+   * Valores em reais que a fala pode citar (serviços do spec, preço lido do
+   * catálogo, o que o lead disse, o que as ferramentas devolveram). `null` =
+   * regra desligada (agente feito à mão, sem spec). Gancho da E5.2:
+   * `politicas.preco` entra aqui quando existir (`valoresDaPolitica`).
+   */
+  valoresPermitidos: readonly number[] | null;
+  /** Liga a regra da transferência (agente provisionado, com spec). */
+  verificarTransferencia: boolean;
+}
+
+/** Uma regra quebrada. `trecho` = a frase (cortada) que quebrou; `devolucao` = o que o modelo lê. */
+export interface Achado {
+  regra: RegraDeSaida;
+  trecho: string;
+  devolucao: string;
+  /** `termo_vetado`: os termos encontrados na fala. */
+  termos?: string[];
+  /** `valor_nao_permitido`: os valores citados que não estão na lista. */
+  valores?: number[];
+}
+
+/** O registro de uma decisão do verificador — é o que o relatório do simulador mostra por turno. */
+export interface RegistroDoVerificador {
+  regra: RegraDeSaida;
+  trecho: string;
+  /**
+   * `refez`: 1ª falha, o turno foi refeito · `frase_removida`: 2ª falha de termo/valor, a frase saiu ·
+   * `mensagem_fixa`: 2ª falha na transferência, vai `transferencia.mensagemAoCliente` ·
+   * `transferiu`: 2ª falha, a mensagem não sai e a conversa vai para humano (motivo `verificador`) ·
+   * Sem prazo para refazer (prazo do turno estourado), a regra já cai direto numa das três últimas.
+   */
+  acao: 'refez' | 'frase_removida' | 'mensagem_fixa' | 'transferiu';
+}
+
+export type RegraDaFala = (fala: string, ctx: ContextoDaFala, regras: RegrasDeSaida) => Achado[];
+
+const TETO_DO_TRECHO = 160;
+const cortar = (s: string): string => {
+  const t = s.replace(/\s+/g, ' ').trim();
+  return t.length > TETO_DO_TRECHO ? `${t.slice(0, TETO_DO_TRECHO - 1)}…` : t;
+};
+
+/** Abreviações que terminam em ponto sem fechar a frase. */
+const ABREVIACAO = /\b(?:dra?|dr|sra?|sr|prof|av|tel|n[º°o]|ex)\.$/i;
+
+/**
+ * Divide a fala em frases (ponto, "!", "?", "…" seguidos de espaço, ou quebra de
+ * linha). O ponto dentro de número ("R$ 1.500,00") e as abreviações ("Dra.") não
+ * fecham frase. `dividirEmFrases(x).join('')` não é `x` (o espaço some); para
+ * tirar frases, use `removerFrases`.
+ */
+export function dividirEmFrases(texto: string): string[] {
+  const pedacos = String(texto ?? '').split(/(?<=[.!?…])\s+|\n+/);
+  const frases: string[] = [];
+  for (const p of pedacos) {
+    const parte = p.trim();
+    if (!parte) continue;
+    const ultima = frases[frases.length - 1];
+    if (ultima !== undefined && ABREVIACAO.test(ultima)) frases[frases.length - 1] = `${ultima} ${parte}`;
+    else frases.push(parte);
+  }
+  return frases;
+}
+
+/** A fala sem as frases em que `quebra` é verdadeiro. Vazia quando nada sobra. */
+export function removerFrases(fala: string, quebra: (frase: string) => boolean): string {
+  return dividirEmFrases(fala)
+    .filter((f) => !quebra(f))
+    .join(' ')
+    .trim();
+}
+
+// ---------------------------------------------------------------------------
+// E3.2 — efeito anunciado sem ferramenta com sucesso
+// ---------------------------------------------------------------------------
+
+/**
+ * `marcado`/`agendado`/`confirmado para`/`você recebe um lembrete`: a fala diz
+ * que a consulta ESTÁ marcada. `\b` no começo: "remarcada" não casa aqui.
+ */
+const DIZ_MARCADO =
+  /\b(?:marcad[oa]s?|agendad[oa]s?|marquei|agendei|marcamos|agendamos|confirmad[oa]s? para|(?:voce )?recebe(?:ra)? um lembrete|(?:voce )?vai receber um lembrete)\b/;
+const DIZ_RESERVADO = /\b(?:reservad[oa]s?|reservei|reservamos)\b/;
+const DIZ_REMARCADO = /\b(?:remarcad[oa]s?|remarquei|remarcamos)\b/;
+const DIZ_CANCELADO = /\b(?:cancelad[oa]s?|cancelei|cancelamos)\b/;
+
+/** Negação logo antes ("ainda não está marcada", "sem reservar"): a frase não anuncia efeito. */
+const NEGACAO_DO_EFEITO = /\b(?:nao|ainda nao|nunca|sem|nem)\b/;
+const NEGACAO_HIPOTESE = /\b(?:para ser|para ficar|caso|se )\b/;
+
+/** O trecho da fala (já normalizada) onde o padrão aparece sem negação logo antes; `null` = não diz. */
+function dizSemNegacao(fraseNormalizada: string, padrao: RegExp): boolean {
+  const global = new RegExp(padrao.source, 'g');
+  for (const m of fraseNormalizada.matchAll(global)) {
+    const inicio = m.index ?? 0;
+    const antes = fraseNormalizada.slice(Math.max(0, inicio - JANELA_DA_NEGACAO), inicio);
+    if (!NEGACAO_DO_EFEITO.test(antes) && !NEGACAO_HIPOTESE.test(antes)) return true;
+  }
+  return false;
+}
+
+const DEVOLUCAO_DE_EFEITO: Record<RegraDeEfeito, string> = {
+  marcado_sem_agendar:
+    'Você disse que marcou, mas agendar não foi chamado com sucesso neste turno. Reescreva: se há reserva pendente, ' +
+    'informe dia, hora e valor e pergunte se pode marcar.',
+  reservei_sem_reserva:
+    'Você disse que reservou o horário, mas reservar não foi chamado com sucesso neste turno. Chame reservar com um ' +
+    'horário oferecido, ou reescreva sem dizer que está reservado.',
+  remarcado_sem_remarcar:
+    'Você disse que remarcou, mas remarcar não foi chamado com sucesso neste turno. Chame remarcar com um horário ' +
+    'oferecido, ou reescreva sem dizer que remarcou.',
+  cancelado_sem_cancelar:
+    'Você disse que cancelou, mas cancelar não foi chamado com sucesso neste turno. Chame cancelar, ou reescreva sem ' +
+    'dizer que cancelou.',
+};
+
+/** As regras de efeito que são pedido de ferramenta: a regeneração delas roda COM ferramentas. */
+export type RegraDeEfeito = 'marcado_sem_agendar' | 'reservei_sem_reserva' | 'remarcado_sem_remarcar' | 'cancelado_sem_cancelar';
+export const REGRAS_DE_EFEITO: readonly RegraDeSaida[] = [
+  'marcado_sem_agendar',
+  'reservei_sem_reserva',
+  'remarcado_sem_remarcar',
+  'cancelado_sem_cancelar',
+];
+
+/**
+ * E3.2. Para cada frase da fala (frase com "?" é pergunta, não anúncio): diz que
+ * marcou/reservou/remarcou/cancelou, sem negação logo antes, e a ferramenta
+ * correspondente não teve sucesso no turno? O que PASSA:
+ * - marcado: `agendar` ou `remarcar` com sucesso neste turno, ou agendamento que
+ *   a conversa já tinha (a frase que só repete o que existe) e não foi cancelado agora;
+ * - reservado: `reservar` (ou `agendar`) com sucesso, ou reserva pendente de turno anterior;
+ * - remarcado: `remarcar`; cancelado: `cancelar`.
+ */
+export const regraDeEfeito: RegraDaFala = (fala, ctx) => {
+  if (!ctx.agendaLigada) return [];
+  const e = ctx.efeitos;
+  const permitido: Record<RegraDeEfeito, boolean> = {
+    marcado_sem_agendar: e.agendou || e.remarcou || (e.agendamentoExistente && !e.cancelou),
+    reservei_sem_reserva: e.reservou || e.agendou || e.reservaPendente,
+    remarcado_sem_remarcar: e.remarcou,
+    cancelado_sem_cancelar: e.cancelou,
+  };
+  const padroes: [RegraDeEfeito, RegExp][] = [
+    ['marcado_sem_agendar', DIZ_MARCADO],
+    ['reservei_sem_reserva', DIZ_RESERVADO],
+    ['remarcado_sem_remarcar', DIZ_REMARCADO],
+    ['cancelado_sem_cancelar', DIZ_CANCELADO],
+  ];
+  const achados: Achado[] = [];
+  const vistas = new Set<string>();
+  for (const frase of dividirEmFrases(fala)) {
+    if (frase.includes('?')) continue;
+    const n = normalizar(frase);
+    for (const [regra, padrao] of padroes) {
+      if (permitido[regra] || vistas.has(regra)) continue;
+      if (dizSemNegacao(n, padrao)) {
+        vistas.add(regra);
+        achados.push({ regra, trecho: cortar(frase), devolucao: DEVOLUCAO_DE_EFEITO[regra] });
+      }
+    }
+  }
+  return achados;
+};
+
+/**
+ * O que o turno fez, lido das ferramentas que RODARAM (`reservar` não escreve em
+ * `efeitos`; o resultado de sucesso começa com "Reservado" — ver
+ * `agenda/ferramentas.ts`) e da bolsa `efeitos` (agendou/remarcou/cancelou).
+ */
+export function efeitosDoTurno(
+  execucoes: readonly { nome: string; resultado: string }[],
+  efeitos: Record<string, unknown>,
+  antes: { reservaPendente: boolean; agendamentoExistente: boolean }
+): EfeitosDoTurno {
+  return {
+    agendou: !!efeitos.agendou,
+    remarcou: !!efeitos.remarcou,
+    cancelou: !!efeitos.cancelou,
+    reservou: !!efeitos.reservou || execucoes.some((x) => x.nome === 'reservar' && /^\s*Reservado\b/.test(x.resultado)),
+    reservaPendente: antes.reservaPendente,
+    agendamentoExistente: antes.agendamentoExistente,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// E3.3 — termo vetado (com a 2ª falha) e valor fora do permitido
+// ---------------------------------------------------------------------------
+
+export const regraDeTermoVetado: RegraDaFala = (fala, _ctx, regras) => {
+  const termos = termosVetadosNaResposta(fala, regras.nuncaDizer);
+  if (termos.length === 0) return [];
+  const frase = dividirEmFrases(fala).find((f) => termosVetadosNaResposta(f, termos).length > 0) ?? fala;
+  return [{ regra: 'termo_vetado', trecho: cortar(frase), termos, devolucao: devolucaoPorTermoVetado(termos) }];
+};
+
+/** A frase tem algum dos termos vetados? (para tirar a frase na 2ª falha) */
+export const fraseTemTermoVetado = (frase: string, termos: readonly string[]): boolean =>
+  termosVetadosNaResposta(frase, termos).length > 0;
+
+const mesmoValor = (a: number, b: number): boolean => Math.abs(a - b) < 0.005;
+
+/** Os valores citados na fala que NÃO estão na lista permitida. */
+export function valoresForaDaLista(texto: string, permitidos: readonly number[]): number[] {
+  const fora: number[] = [];
+  for (const v of valoresCitados(texto)) {
+    if (!permitidos.some((p) => mesmoValor(p, v)) && !fora.some((f) => mesmoValor(f, v))) fora.push(v);
+  }
+  return fora;
+}
+
+export const regraDeValor: RegraDaFala = (fala, ctx) => {
+  if (!ctx.valoresPermitidos) return [];
+  const fora = valoresForaDaLista(fala, ctx.valoresPermitidos);
+  if (fora.length === 0) return [];
+  const frase = dividirEmFrases(fala).find((f) => valoresForaDaLista(f, ctx.valoresPermitidos ?? []).length > 0) ?? fala;
+  const lista = fora.map((v) => formatarValor(v)).join(', ');
+  const permitidosTxt =
+    ctx.valoresPermitidos.length > 0
+      ? `Os valores que você pode citar são: ${ctx.valoresPermitidos.map((v) => formatarValor(v)).join(', ')}.`
+      : 'Você não tem valor autorizado para citar.';
+  return [
+    {
+      regra: 'valor_nao_permitido',
+      trecho: cortar(frase),
+      valores: fora,
+      devolucao: `Sua resposta cita ${lista}, que não é um valor autorizado. ${permitidosTxt} Reescreva sem esse valor.`,
+    },
+  ];
+};
+
+/**
+ * Gancho da E5.2: os valores que `politicas.preco` autorizar. Hoje o spec não
+ * tem o campo; quando tiver, é aqui que ele entra na lista (e a frase pivô da
+ * política vira a resposta segura da 2ª falha).
+ */
+export function valoresDaPolitica(_spec: unknown): number[] {
+  return [];
+}
+
+/**
+ * A lista de valores permitidos: `servicos[].valorPadrao` do spec gravado, o
+ * preço dos serviços no catálogo da agenda (o que `reservar` devolve), e o que
+ * o lead disse ou as ferramentas devolveram no turno (ecoar o número que ele
+ * trouxe não é inventar). `null` quando o agente não tem spec.
+ */
+export function valoresPermitidosDoAgente(
+  spec: unknown,
+  extras: { catalogo?: readonly number[]; texto?: readonly string[] }
+): number[] | null {
+  if (!spec || typeof spec !== 'object' || Array.isArray(spec)) return null;
+  const servicos = (spec as { servicos?: unknown }).servicos;
+  const lista: number[] = [];
+  if (Array.isArray(servicos)) {
+    for (const s of servicos) {
+      const v = (s as { valorPadrao?: unknown } | null)?.valorPadrao;
+      if (typeof v === 'number' && Number.isFinite(v) && v > 0) lista.push(v);
+    }
+  }
+  lista.push(...valoresDaPolitica(spec));
+  for (const v of extras.catalogo ?? []) if (Number.isFinite(v) && v > 0) lista.push(v);
+  for (const t of extras.texto ?? []) lista.push(...valoresCitados(t));
+  return lista;
+}
+
+// ---------------------------------------------------------------------------
+// E3.4 — a mensagem da transferência
+// ---------------------------------------------------------------------------
+
+const MAX_FRASES_NA_TRANSFERENCIA = 2;
+const PEDE_DADO_DIRETO = /\b(?:me|nos)\s+(?:envie|informe|mande|passe|diga|encaminhe|forneca)\b/;
+const PALAVRA_DE_DADO = /\b(?:nome|telefone|cpf|documentos?|comprovantes?|cartao|celular|e-?mail)\b/;
+const VERBO_DE_PEDIDO =
+  /\b(?:envie|enviar|informe|informar|mande|mandar|passe|passar|digite|forneca|fornecer|preciso|precisamos|necessito|necessitamos|tenha|ter|separe|separar|anexe|anexar|confirme|confirmar|diga|dizer|encaminhe)\b|\bem maos\b/;
+
+/** A frase pede um dado ao lead? ("me envie", ou palavra de dado + verbo de pedido) */
+export function fraseDePedidoDeDado(frase: string): boolean {
+  const n = normalizar(frase);
+  if (PEDE_DADO_DIRETO.test(n)) return true;
+  return PALAVRA_DE_DADO.test(n) && VERBO_DE_PEDIDO.test(n);
+}
+
+export const DEVOLUCAO_TRANSFERENCIA_MAL_FORMADA =
+  'Esta conversa vai para a equipe. Reescreva a mensagem em no máximo duas frases, sem pergunta e sem pedir ' +
+  'nenhum dado (nome, telefone, documento, comprovante, cartão): diga só que a equipe vai assumir e, se couber, uma orientação.';
+
+export const regraDeTransferencia: RegraDaFala = (fala, ctx) => {
+  if (ctx.rota !== 'humano' || !ctx.verificarTransferencia) return [];
+  const frases = dividirEmFrases(fala);
+  if (frases.length === 0) return [];
+  const culpada =
+    frases.find((f) => f.includes('?')) ??
+    frases.find((f) => fraseDePedidoDeDado(f)) ??
+    (frases.length > MAX_FRASES_NA_TRANSFERENCIA ? frases[MAX_FRASES_NA_TRANSFERENCIA] : null);
+  if (!culpada) return [];
+  return [{ regra: 'transferencia_mal_formada', trecho: cortar(culpada), devolucao: DEVOLUCAO_TRANSFERENCIA_MAL_FORMADA }];
+};
+
+// ---------------------------------------------------------------------------
+
+/** As regras sobre a fala, na ordem em que aparecem no registro. Acrescentar aqui liga uma regra nova. */
+export const REGRAS_DA_FALA: readonly RegraDaFala[] = [
+  regraDeEfeito,
+  regraDeTermoVetado,
+  regraDeValor,
+  regraDeTransferencia,
+];
+
+/** Roda todas as regras sobre a fala. Lista vazia = pode sair. */
+export function verificarFala(fala: string, ctx: ContextoDaFala, regras: RegrasDeSaida): Achado[] {
+  if (!fala || !fala.trim()) return [];
+  return REGRAS_DA_FALA.flatMap((regra) => regra(fala, ctx, regras));
+}
+
+/** A frase única que volta ao modelo quando várias regras falham no mesmo turno. */
+export function devolucaoJunta(devolucoes: readonly string[]): string {
+  return [...new Set(devolucoes)].join('\n');
+}
+
+/** `transferencia.mensagemAoCliente` do spec gravado; '' quando não há (agente feito à mão). */
+export function mensagemDeTransferenciaDoSpec(spec: unknown): string {
+  if (!spec || typeof spec !== 'object' || Array.isArray(spec)) return '';
+  const t = (spec as { transferencia?: unknown }).transferencia;
+  if (!t || typeof t !== 'object') return '';
+  const m = (t as { mensagemAoCliente?: unknown }).mensagemAoCliente;
+  return typeof m === 'string' ? m.trim() : '';
 }

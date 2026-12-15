@@ -35,7 +35,7 @@ import type { AiProviderName } from './ai/client-factory';
 import { usageVazio, somarUsage } from './ai/usage';
 import { exigirModeloValido, exigirRaciocinioValido } from './ai/modelos';
 import { classificarErroDeModelo, type MotivoDeErroDeModelo } from './ai/erro-modelo';
-import { agendaService, type ReservaPendente, type ConsultaMarcada } from './agenda.service';
+import { agendaService } from './agenda.service';
 import { formatInTimeZone } from 'date-fns-tz';
 import {
   search,
@@ -50,13 +50,24 @@ import {
 import { validateAgainstSchema, extractJson, completarNulos, completarOmitidos } from './ai/json-schema-lite';
 import {
   lerRegrasDeSaida,
-  conferirSaida,
   conferirDecisao,
   schemaPedeMotivoDeTransferencia,
   MOTIVO_INTERNO_VERIFICADOR,
+  REGRAS_DE_EFEITO,
+  verificarFala,
+  efeitosDoTurno,
+  valoresPermitidosDoAgente,
+  valoresForaDaLista,
+  fraseTemTermoVetado,
+  removerFrases,
+  devolucaoJunta,
+  mensagemDeTransferenciaDoSpec,
   type ChecagemDeSaida,
   type ChecagemDaDecisao,
   type FalhaDeSaida,
+  type Achado,
+  type ContextoDaFala,
+  type RegistroDoVerificador,
 } from './ai/checagem-de-saida';
 import {
   lerHttpTools,
@@ -85,6 +96,7 @@ import {
 } from './agenda/ferramentas';
 import { agoraPorExtenso } from './agenda/horarios';
 import { calendarioSombra } from './agenda/sombra';
+import { formatarEstado, lerOferta } from './agenda/oferta';
 import { contextoDoDisparoParaAgente } from './disparo/contexto';
 
 export type AgentRole = 'classifier' | 'responder' | 'custom';
@@ -293,8 +305,18 @@ export interface RunAgentResult {
    * `motivo_transferencia`. Preenchido só quando a devolução aconteceu.
    */
   checagemDaDecisao?: ChecagemDaDecisao | null;
+  /**
+   * E3.2–E3.4 — o que o verificador de saída fez neste turno: uma entrada por
+   * regra quebrada, `{regra, trecho, acao}`. `[]` quando nada foi quebrado.
+   */
+  verificador?: RegistroDoVerificador[];
   /** E3.1 — `verificador`: a segunda resposta também veio sem motivo; o nó transfere com este motivo e registra. */
   motivoInternoDeTransferencia?: typeof MOTIVO_INTERNO_VERIFICADOR;
+  /**
+   * E2.1/E6.5 — o bloco <estado> que o código injetou depois do histórico neste
+   * turno (texto exato). `null` quando o agente não tem agenda.
+   */
+  estado?: string | null;
   /** E1.5 — só quando o modelo falhou e `tratarErroDeModelo` estava ligado: o lead vai para humano. */
   rota?: 'humano';
   motivoTransferencia?: MotivoDeErroDeModelo;
@@ -768,14 +790,17 @@ class AiAgentService {
     const agenda = lerAgendaDoAgente(agent.agenda);
     let ferramentasDeAgenda: ChatToolDef[] = [];
     let catalogoDeAgenda: CatalogoDoAgente | null = null;
-    // A RESERVA PENDENTE desta conversa entra no prompt a cada mensagem. É o
-    // que substitui a ref que o modelo tinha de carregar entre turnos — e
-    // perdia. Best-effort: falhar aqui não derruba o atendimento.
-    let reservaPendente: string | null = null;
-    // A CONSULTA JÁ MARCADA nesta conversa também. O resultado de `agendar`
-    // não chega ao turno seguinte (o histórico só leva as falas), e sem este
-    // estado o "confirmo sim" de quem já estava marcado virava segunda marcação.
-    let consultaMarcada: string | null = null;
+    // O ESTADO DA AGENDA (E2.1): oferta, reserva pendente, consulta marcada e
+    // valor já dito, calculados pelo CÓDIGO a cada turno e entregues como bloco
+    // <estado> DEPOIS do histórico. O histórico só leva as falas — sem isto o
+    // "o segundo" do lead virava id inventado, e o "confirmo" de quem já
+    // estava marcado virava segunda marcação. Best-effort: falhar numa leitura
+    // não derruba o atendimento (a linha sai como "nenhum").
+    let estadoDaAgenda: string | null = null;
+    // E3.2 — o que a conversa já tinha ANTES do turno: o verificador de efeito
+    // deixa passar a frase que só repete reserva/agendamento que existe.
+    let haReservaPendente = false;
+    let haAgendamentoMarcado = false;
     if (agenda) {
       try {
         const def = await definicoesDasFerramentasDeAgenda(input.accountId, agenda);
@@ -787,45 +812,72 @@ class AiAgentService {
           error: err instanceof Error ? err.message : String(err),
         });
       }
-      if (ferramentasDeAgenda.length > 0 && (input.conversationId || input.chaveDeSombra)) {
-        try {
-          const r = await agendaService.reservaPendente({
-            accountId: input.accountId,
-            conversationId: input.conversationId ?? null,
-            chaveDeSombra: input.chaveDeSombra ?? null,
-            shadow: input.shadow === true,
-          });
-          reservaPendente = r ? formatReservaPendente(r, timezone) : null;
-        } catch (err) {
-          logger.warn('[ai-agent] não foi possível ler a reserva pendente da conversa; seguindo sem', {
+      if (ferramentasDeAgenda.length > 0) {
+        const tzDaAgenda = catalogoDeAgenda?.timezone ?? timezone;
+        const lugar = {
+          accountId: input.accountId,
+          conversationId: input.conversationId ?? null,
+          chaveDeSombra: input.chaveDeSombra ?? null,
+          shadow: input.shadow === true,
+        };
+        const temOndeLer = Boolean(input.conversationId || input.chaveDeSombra);
+        const avisar = (o: string, err: unknown) =>
+          logger.warn(`[ai-agent] não foi possível ler ${o} da conversa; seguindo sem`, {
             conversationId: input.conversationId,
             error: err instanceof Error ? err.message : String(err),
           });
+        let pendente: Awaited<ReturnType<typeof agendaService.reservaPendente>> = null;
+        let marcadas: Awaited<ReturnType<typeof agendaService.consultasMarcadas>> = [];
+        let ofertaGuardada: Awaited<ReturnType<typeof agendaService.ofertaDaConversa>> = null;
+        if (temOndeLer) {
+          try {
+            pendente = await agendaService.reservaPendente(lugar);
+          } catch (err) {
+            avisar('a reserva pendente', err);
+          }
+          try {
+            marcadas = await agendaService.consultasMarcadas(lugar);
+          } catch (err) {
+            avisar('as consultas marcadas', err);
+          }
+          try {
+            ofertaGuardada = await agendaService.ofertaDaConversa(lugar);
+          } catch (err) {
+            avisar('a oferta de horários', err);
+          }
         }
-        try {
-          const marcadas = await agendaService.consultasMarcadas({
-            accountId: input.accountId,
-            conversationId: input.conversationId ?? null,
-            chaveDeSombra: input.chaveDeSombra ?? null,
-            shadow: input.shadow === true,
-          });
-          // Quantos serviços este agente marca de fato (o catálogo já filtrou os inativos).
-          const servicosDoAgente = catalogoDeAgenda?.servicos.length ?? agenda.produtoIds.length;
-          consultaMarcada = formatConsultaMarcada(marcadas, servicosDoAgente > 1);
-        } catch (err) {
-          logger.warn('[ai-agent] não foi possível ler as consultas marcadas da conversa; seguindo sem', {
-            conversationId: input.conversationId,
-            error: err instanceof Error ? err.message : String(err),
-          });
+        haReservaPendente = !!pendente;
+        haAgendamentoMarcado = marcadas.length > 0;
+        // O valor do serviço reservado já foi dito? Só tem o que conferir com reserva de serviço com preço.
+        let valorJaInformado: 'sim' | 'não' | 'não se aplica' = 'não se aplica';
+        const valorDoServico = pendente
+          ? (catalogoDeAgenda?.servicos.find((sv) => sv.id === pendente!.produtoId)?.valorPadrao ?? 0)
+          : 0;
+        if (pendente && valorDoServico > 0) {
+          try {
+            valorJaInformado = (await agendaService.valorJaDito({ ...lugar, pendente, valor: valorDoServico }))
+              ? 'sim'
+              : 'não';
+          } catch (err) {
+            avisar('o valor já informado', err);
+            valorJaInformado = 'não';
+          }
         }
+        const agoraDoEstado = new Date();
+        estadoDaAgenda = formatarEstado({
+          tz: tzDaAgenda,
+          agora: agoraDoEstado,
+          oferta: lerOferta(ofertaGuardada, agoraDoEstado),
+          pendente,
+          marcadas,
+          valorJaInformado,
+        });
       }
     }
 
     const system = this.buildSystemPrompt({
       agent,
       agora,
-      reservaPendente,
-      consultaMarcada,
       hits,
       camposDeMemoria,
       temFerramentaLembrar,
@@ -847,6 +899,10 @@ class AiAgentService {
     const messages: ChatMessage[] = [
       ...historico.messages,
       { role: 'user', content: userMessage },
+      // O <estado> da agenda vai no FIM, depois do histórico e da fala do lead:
+      // o prompt fixo (prefixo do cache) não muda entre turnos, e o dado novo
+      // fica onde o modelo olha para responder.
+      ...(estadoDaAgenda ? [{ role: 'system' as const, content: estadoDaAgenda }] : []),
     ];
 
     const tools: ChatToolDef[] = toolNames
@@ -1027,254 +1083,345 @@ class AiAgentService {
       return true;
     };
 
-    let res = await callModel();
     let contadas = 0;
 
-    // Rodadas de ferramenta, com teto: um agente que insiste em chamar a mesma
-    // ferramenta trava a conversa em vez de responder.
-    for (let round = 0; res.toolCalls.length > 0; round++) {
-      const semPrazo = prazoEstourou();
-      if (round >= MAX_TOOL_ROUNDS || contadas >= TETO_DE_FERRAMENTAS || semPrazo) {
-        // Teto (ou prazo). As chamadas pendentes recebem o aviso no lugar do
-        // resultado e a rodada final vai SEM ferramentas — senão o modelo
-        // devolvia outra chamada e o lead recebia texto vazio.
-        logger.warn(
-          semPrazo
-            ? '[ai-agent] prazo do turno estourou; pedindo resposta final'
-            : '[ai-agent] teto de ferramentas atingido; pedindo resposta final',
-          {
-            agentId: agent.id,
-            contadas,
-            rodadas: round,
-            pendentes: res.toolCalls.map((c) => c.name),
+    // As rodadas de ferramenta, a partir de uma resposta do modelo. Função porque o
+    // verificador (E3.2) refaz o turno COM ferramentas: o modelo pode precisar
+    // chamar `agendar`, e o teto de chamadas vale pelo turno inteiro.
+    const laco = async (inicial: Awaited<ReturnType<typeof callModel>>) => {
+      let res = inicial;
+
+      // Rodadas de ferramenta, com teto: um agente que insiste em chamar a mesma
+      // ferramenta trava a conversa em vez de responder.
+      for (let round = 0; res.toolCalls.length > 0; round++) {
+        const semPrazo = prazoEstourou();
+        if (round >= MAX_TOOL_ROUNDS || contadas >= TETO_DE_FERRAMENTAS || semPrazo) {
+          // Teto (ou prazo). As chamadas pendentes recebem o aviso no lugar do
+          // resultado e a rodada final vai SEM ferramentas — senão o modelo
+          // devolvia outra chamada e o lead recebia texto vazio.
+          logger.warn(
+            semPrazo
+              ? '[ai-agent] prazo do turno estourou; pedindo resposta final'
+              : '[ai-agent] teto de ferramentas atingido; pedindo resposta final',
+            {
+              agentId: agent.id,
+              contadas,
+              rodadas: round,
+              pendentes: res.toolCalls.map((c) => c.name),
+            }
+          );
+          messages.push({ role: 'assistant', content: res.text, toolCalls: res.toolCalls, estado: res.estado });
+          for (const call of res.toolCalls) {
+            messages.push({ role: 'tool', content: semPrazo ? AVISO_DE_PRAZO : AVISO_DE_TETO, toolCallId: call.id });
           }
-        );
+          res = await callModel({ semFerramentas: true });
+          break;
+        }
+
         messages.push({ role: 'assistant', content: res.text, toolCalls: res.toolCalls, estado: res.estado });
+
         for (const call of res.toolCalls) {
-          messages.push({ role: 'tool', content: semPrazo ? AVISO_DE_PRAZO : AVISO_DE_TETO, toolCallId: call.id });
+          // O prazo acabou no meio da rodada (uma ferramenta lenta): as que
+          // faltam NÃO começam — iniciar agora é o que gerava o turno órfão.
+          if (prazoEstourou()) {
+            messages.push({ role: 'tool', content: AVISO_DE_PRAZO, toolCallId: call.id });
+            continue;
+          }
+          allToolCalls.push(call);
+          const saida = await executarChamada(call);
+          execucoes.push({ id: call.id, nome: call.name, argumentos: call.arguments ?? {}, resultado: saida });
+          messages.push({ role: 'tool', content: saida, toolCallId: call.id });
+          if (contaNoTeto(call)) contadas++;
         }
-        res = await callModel({ semFerramentas: true });
-        break;
+
+        // O prazo acabou durante a rodada: esta ida ao modelo já é a final, sem ferramentas.
+        res = await callModel({ semFerramentas: prazoEstourou() });
       }
+      return res;
+    };
 
-      messages.push({ role: 'assistant', content: res.text, toolCalls: res.toolCalls, estado: res.estado });
+    let res = await laco(await callModel());
 
-      for (const call of res.toolCalls) {
-        // O prazo acabou no meio da rodada (uma ferramenta lenta): as que
-        // faltam NÃO começam — iniciar agora é o que gerava o turno órfão.
-        if (prazoEstourou()) {
-          messages.push({ role: 'tool', content: AVISO_DE_PRAZO, toolCallId: call.id });
-          continue;
-        }
-        allToolCalls.push(call);
-        const saida = await executarChamada(call);
-        execucoes.push({ id: call.id, nome: call.name, argumentos: call.arguments ?? {}, resultado: saida });
-        messages.push({ role: 'tool', content: saida, toolCallId: call.id });
-        if (contaNoTeto(call)) contadas++;
-      }
-
-      // O prazo acabou durante a rodada: esta ida ao modelo já é a final, sem ferramentas.
-      res = await callModel({ semFerramentas: prazoEstourou() });
-    }
-
-    // CHECAGEM DE SAÍDA (spec: `regras.nuncaDizer`). O que o agente escreveu é
-    // conferido antes de sair: resposta que traz um termo vetado pelo cliente
-    // volta ao modelo UMA vez, com a frase que diz o que tirar. Só de quem fala
-    // com o lead (depth 0) — o especialista responde ao coordenador, e é a
-    // resposta do coordenador que é conferida.
+    // VERIFICADOR DE SAÍDA (E3.2–E3.4; `regras.nuncaDizer` desde 02/12). O que o
+    // agente escreveu é conferido por código ANTES de ir ao lead — as regras
+    // estão em `ai/checagem-de-saida.ts` (efeito anunciado sem ferramenta com
+    // sucesso, termo vetado, valor fora do permitido, mensagem de transferência,
+    // e a decisão `humano` sem motivo). Só de quem fala com o lead (depth 0): o
+    // especialista responde ao coordenador, e é a resposta do coordenador que é conferida.
+    //
+    // UMA regeneração por turno, somando todas as regras. Se há regra de efeito
+    // entre as que falharam, o turno é refeito COM ferramentas (o modelo pode
+    // precisar chamar `agendar`); senão a ida é sem ferramentas, só reescrita —
+    // e com schema a reescrita troca SÓ `mensagem_de_resposta` (rota, etapa e
+    // resumo ficam os da primeira resposta), salvo a devolução de
+    // `humano_sem_motivo`, que pede o JSON inteiro (o modelo pode mudar de rota).
+    // Na segunda falha o código corrige sozinho: ver `tratarSegundaFalha`.
     const regrasDeSaida = depth === 0 ? lerRegrasDeSaida(agent.spec) : { nuncaDizer: [] };
+    const temSpec = depth === 0 && !!agent.spec && typeof agent.spec === 'object' && !Array.isArray(agent.spec);
+    const pedeMotivo = depth === 0 && !!schema && schemaPedeMotivoDeTransferencia(schema);
+    const mensagemFixa = mensagemDeTransferenciaDoSpec(agent.spec);
+    const verificador: RegistroDoVerificador[] = [];
 
-    // A devolução é uma rodada SEM ferramentas: é reescrita de texto, e o que as
-    // ferramentas já fizeram neste turno (reserva, marcação) não se repete nem
-    // se desfaz. `null` = não houve reescrita (prazo do turno ou erro do
-    // provedor) e quem chamou fica com a resposta que já tinha.
-    const pedirReescrita = async (respostaAnterior: string, falha: FalhaDeSaida): Promise<string | null> => {
-      // Depois do prazo, a única ida ao modelo permitida já foi feita (a final,
-      // sem ferramentas): mais uma estouraria o tempo do nó do fluxo.
-      if (prazoEstourou()) {
-        logger.warn('[ai-agent] resposta com termo vetado, mas o prazo do turno acabou; sem devolução', {
-          agentId: agent.id,
-          regra: falha.regra,
-          termos: falha.termos,
-        });
-        return null;
-      }
-      logger.warn('[ai-agent] resposta com termo vetado; devolvendo ao modelo uma vez', {
+    const contextoDaFala = (rota: string | null): ContextoDaFala => ({
+      rota,
+      // Com especialista consultado no turno, o que ele fez na agenda não aparece
+      // aqui (só a fala dele volta ao coordenador): a regra de efeito não se aplica.
+      agendaLigada: depth === 0 && !!agenda && !allToolCalls.some((c) => c.name === FERRAMENTA_CONSULTA),
+      efeitos: efeitosDoTurno(execucoes, efeitos, {
+        reservaPendente: haReservaPendente,
+        agendamentoExistente: haAgendamentoMarcado,
+      }),
+      valoresPermitidos: temSpec
+        ? valoresPermitidosDoAgente(agent.spec, {
+            catalogo: (catalogoDeAgenda?.servicos ?? []).map((sv) => sv.valorPadrao ?? 0),
+            // O que o lead disse e o que as ferramentas devolveram neste turno: ecoar não é inventar.
+            // Inclui o prompt de sistema (roteiro, sobre, políticas e os trechos da base já
+            // injetados nele): valor que a plataforma deu ao agente não é valor inventado.
+            texto: [userMessage, system, ...execucoes.map((x) => x.resultado)],
+          })
+        : null,
+      verificarTransferencia: temSpec,
+    });
+
+    const rotaDe = (e: Record<string, unknown> | null): string | null =>
+      e && typeof e.rota === 'string' ? e.rota : e?.transferir_para_humano === true ? 'humano' : null;
+
+    const avaliar = (fala: string | null, e: Record<string, unknown> | null) => {
+      if (depth !== 0) return { achados: [] as Achado[], semMotivo: null as FalhaDeSaida | null };
+      return {
+        achados: fala ? verificarFala(fala, contextoDaFala(rotaDe(e)), regrasDeSaida) : [],
+        semMotivo: pedeMotivo && e ? conferirDecisao(e) : null,
+      };
+    };
+    type Avaliacao = ReturnType<typeof avaliar>;
+    const quebrou = (a: Avaliacao): boolean => a.achados.length > 0 || a.semMotivo !== null;
+
+    /**
+     * A regeneração (uma por turno). Devolve o modelo para refazer e, se a
+     * resposta nova é aproveitável, a nova saída; `null` = ficou a primeira.
+     */
+    const regenerar = async (
+      av: Avaliacao,
+      respostaAnterior: string
+    ): Promise<{ res: Awaited<ReturnType<typeof callModel>>; estruturado: Record<string, unknown> | null; fala: string } | null> => {
+      const comFerramentas = av.achados.some((a) => REGRAS_DE_EFEITO.includes(a.regra));
+      const inteira = comFerramentas || av.semMotivo !== null || !schema;
+      const devolucao = devolucaoJunta([...av.achados.map((a) => a.devolucao), ...(av.semMotivo ? [av.semMotivo.devolucao] : [])]);
+      logger.warn('[verificador] resposta quebrou regra; refazendo o turno uma vez', {
         agentId: agent.id,
-        regra: falha.regra,
-        termos: falha.termos,
+        conversationId: input.conversationId,
+        regras: [...av.achados.map((a) => a.regra), ...(av.semMotivo ? ['humano_sem_motivo'] : [])],
+        trechos: av.achados.map((a) => a.trecho),
+        comFerramentas,
       });
       messages.push({ role: 'assistant', content: respostaAnterior });
-      messages.push({ role: 'user', content: falha.devolucao });
+      messages.push({ role: 'user', content: devolucao });
       try {
-        return (await callModel({ semFerramentas: true })).text;
+        let nova = await callModel({ semFerramentas: !comFerramentas });
+        if (comFerramentas) nova = await laco(nova);
+        if (!schema) {
+          const t = nova.text.trim();
+          return t ? { res: nova, estruturado: null, fala: nova.text } : null;
+        }
+        if (inteira) {
+          const candidato = completarOmitidos(completarNulos(extractJson(nova.text), schema), schema);
+          if (!candidato || typeof candidato !== 'object' || !validateAgainstSchema(candidato, schema).valid) return null;
+          const c = candidato as Record<string, unknown>;
+          return { res: nova, estruturado: c, fala: typeof c.mensagem_de_resposta === 'string' ? c.mensagem_de_resposta : '' };
+        }
+        const novaFala = (extractJson(nova.text) as Record<string, unknown> | null)?.mensagem_de_resposta;
+        if (typeof novaFala !== 'string' || novaFala.trim() === '') return null;
+        const candidato = { ...(estruturadoAtual ?? {}), mensagem_de_resposta: novaFala };
+        if (!validateAgainstSchema(candidato, schema).valid) return null;
+        return { res: nova, estruturado: candidato, fala: novaFala };
       } catch (err) {
-        logger.warn('[ai-agent] a reescrita pedida pela checagem de saída falhou', {
+        logger.warn('[verificador] o turno refeito falhou; vale o tratamento da segunda falha', {
           agentId: agent.id,
           error: err instanceof Error ? err.message : String(err),
         });
         return null;
       }
     };
-    const registrarChecagem = (falha: FalhaDeSaida, resolveu: boolean, respostaOriginal: string): ChecagemDeSaida => {
-      if (!resolveu) {
-        logger.warn('[ai-agent] a checagem de saída não resolveu; a resposta sai com termo vetado', {
-          agentId: agent.id,
-          regra: falha.regra,
-          termos: falha.termos,
-        });
-      }
-      return { regra: falha.regra, termos: falha.termos, resolveu, respostaOriginal };
-    };
 
-    // Sem schema: o texto é a resposta.
-    if (!schema) {
-      let texto = res.text;
-      let checagemDeSaida: ChecagemDeSaida | null = null;
-      const falha = conferirSaida(texto, regrasDeSaida);
-      if (falha) {
-        const reescrito = await pedirReescrita(texto, falha);
-        const aproveitavel = typeof reescrito === 'string' && reescrito.trim() !== '';
-        checagemDeSaida = registrarChecagem(
-          falha,
-          aproveitavel && conferirSaida(reescrito, regrasDeSaida) === null,
-          texto
-        );
-        if (aproveitavel) texto = reescrito;
-      }
-      anotarFalaEmSombra(texto);
-      return {
-        text: texto,
-        efeitos,
-        structured: null,
-        toolCalls: allToolCalls,
-        execucoesDeFerramentas: execucoes,
-        hits,
-        usage: usageTotal,
-        model: res.model,
-        provider: res.provider,
-        attempts: 1,
-        checagemDeSaida,
-      };
-    }
-
-    let parsed = completarOmitidos(completarNulos(extractJson(res.text), schema), schema);
-    let check = validateAgainstSchema(parsed, schema);
+    // O que o motor guarda do turno enquanto o verificador trabalha.
+    let estruturadoAtual: Record<string, unknown> | null = null;
+    let falaAtual: string | null = null;
+    let motivoInternoDeTransferencia: typeof MOTIVO_INTERNO_VERIFICADOR | undefined;
+    let checagemDeSaida: ChecagemDeSaida | null = null;
+    let checagemDaDecisao: ChecagemDaDecisao | null = null;
+    let textoFinal = res.text;
     let attempts = 1;
 
-    // Autocorreção — equivale ao `Auto-fixing Output Parser` do n8n. Uma rodada
-    // só: se o modelo erra o formato duas vezes, o problema é o schema ou o
-    // prompt, e insistir só queima token.
-    if (!check.valid) {
-      attempts = 2;
-      logger.warn('[ai-agent] saída fora do schema; tentando autocorreção', {
-        agentId: agent.id,
-        errors: check.errors.slice(0, 5),
-      });
-      messages.push({ role: 'assistant', content: res.text });
-      messages.push({
-        role: 'user',
-        content:
-          'Sua resposta anterior não seguiu o formato exigido:\n' +
-          check.errors.map((e) => `- ${e}`).join('\n') +
-          '\n\nResponda de novo APENAS com o JSON válido, sem texto ao redor.',
-      });
-      res = await callModel();
-      parsed = completarOmitidos(completarNulos(extractJson(res.text), schema), schema);
-      check = validateAgainstSchema(parsed, schema);
-    }
+    if (schema) {
+      let parsed = completarOmitidos(completarNulos(extractJson(res.text), schema), schema);
+      let check = validateAgainstSchema(parsed, schema);
 
-    if (!check.valid) {
-      throw new AppError(
-        `O agente "${agent.name}" não devolveu a saída no formato esperado: ${check.errors.join('; ')}`,
-        502
-      );
-    }
-
-    // O que vai ao lead é `mensagem_de_resposta` (a mesma leitura do bloco
-    // "Atender com IA"); sem esse campo, o texto inteiro.
-    let estruturado = parsed as Record<string, unknown>;
-    let textoFinal = res.text;
-    let checagemDeSaida: ChecagemDeSaida | null = null;
-
-    // Com schema, a checagem lê SÓ `mensagem_de_resposta` — é o que o lead
-    // recebe; `resumo` é da equipe. E a reescrita troca SÓ esse campo: rota,
-    // etapa, resumo e o resto da decisão ficam os da primeira resposta. O
-    // modelo foi chamado para trocar uma palavra, não para decidir de novo.
-    const falaOriginal = typeof estruturado?.mensagem_de_resposta === 'string' ? estruturado.mensagem_de_resposta : null;
-    const falha = falaOriginal ? conferirSaida(falaOriginal, regrasDeSaida) : null;
-    if (falha && falaOriginal) {
-      const reescrito = await pedirReescrita(res.text, falha);
-      const novaFala = reescrito
-        ? (extractJson(reescrito) as Record<string, unknown> | null)?.mensagem_de_resposta
-        : null;
-      let aplicada = false;
-      if (typeof novaFala === 'string' && novaFala.trim() !== '') {
-        const candidato = { ...estruturado, mensagem_de_resposta: novaFala };
-        if (validateAgainstSchema(candidato, schema).valid) {
-          estruturado = candidato;
-          textoFinal = JSON.stringify(candidato);
-          aplicada = true;
-        }
-      }
-      checagemDeSaida = registrarChecagem(
-        falha,
-        aplicada && typeof novaFala === 'string' && conferirSaida(novaFala, regrasDeSaida) === null,
-        falaOriginal
-      );
-    }
-
-    // CHECAGEM DA DECISÃO (E3.1, regra `humano_sem_motivo`). Rota `humano` sem
-    // `motivo_transferencia` é inválida: volta ao modelo UMA vez, com o JSON
-    // inteiro de novo (ele pode mudar de rota, e é a ideia). Sem ferramentas,
-    // como a reescrita acima. Na segunda falha a decisão fica a dele — humano —,
-    // mas o motivo vira o interno `verificador` e o resultado registra.
-    let checagemDaDecisao: ChecagemDaDecisao | null = null;
-    let motivoInternoDeTransferencia: typeof MOTIVO_INTERNO_VERIFICADOR | undefined;
-    const semMotivo = depth === 0 && schemaPedeMotivoDeTransferencia(schema) ? conferirDecisao(estruturado) : null;
-    if (semMotivo) {
-      const original = {
-        rota: typeof estruturado.rota === 'string' ? estruturado.rota : null,
-        motivo_transferencia:
-          typeof estruturado.motivo_transferencia === 'string' ? estruturado.motivo_transferencia : null,
-      };
-      let resolveu = false;
-      if (prazoEstourou()) {
-        logger.warn('[ai-agent] rota humano sem motivo, mas o prazo do turno acabou; sem devolução', {
+      // Autocorreção — equivale ao `Auto-fixing Output Parser` do n8n. Uma rodada
+      // só: se o modelo erra o formato duas vezes, o problema é o schema ou o
+      // prompt, e insistir só queima token.
+      if (!check.valid) {
+        attempts = 2;
+        logger.warn('[ai-agent] saída fora do schema; tentando autocorreção', {
           agentId: agent.id,
+          errors: check.errors.slice(0, 5),
+        });
+        messages.push({ role: 'assistant', content: res.text });
+        messages.push({
+          role: 'user',
+          content:
+            'Sua resposta anterior não seguiu o formato exigido:\n' +
+            check.errors.map((e) => `- ${e}`).join('\n') +
+            '\n\nResponda de novo APENAS com o JSON válido, sem texto ao redor.',
+        });
+        res = await callModel();
+        parsed = completarOmitidos(completarNulos(extractJson(res.text), schema), schema);
+        check = validateAgainstSchema(parsed, schema);
+      }
+
+      if (!check.valid) {
+        throw new AppError(
+          `O agente "${agent.name}" não devolveu a saída no formato esperado: ${check.errors.join('; ')}`,
+          502
+        );
+      }
+
+      // O que vai ao lead é `mensagem_de_resposta` (a mesma leitura do bloco
+      // "Atender com IA"); sem esse campo, o texto inteiro.
+      estruturadoAtual = parsed as Record<string, unknown>;
+      textoFinal = res.text;
+      falaAtual = typeof estruturadoAtual.mensagem_de_resposta === 'string' ? estruturadoAtual.mensagem_de_resposta : null;
+    } else {
+      falaAtual = res.text;
+    }
+
+    const falaOriginal = falaAtual;
+    const original = {
+      rota: typeof estruturadoAtual?.rota === 'string' ? estruturadoAtual.rota : null,
+      motivo_transferencia:
+        typeof estruturadoAtual?.motivo_transferencia === 'string' ? estruturadoAtual.motivo_transferencia : null,
+    };
+    const primeira = avaliar(falaAtual, estruturadoAtual);
+    let avaliacao = primeira;
+
+    if (quebrou(primeira)) {
+      if (prazoEstourou()) {
+        // Depois do prazo, a única ida ao modelo permitida já foi feita (a final,
+        // sem ferramentas): mais uma estouraria o tempo do nó do fluxo.
+        logger.warn('[verificador] resposta quebrou regra, mas o prazo do turno acabou; sem refazer', {
+          agentId: agent.id,
+          regras: primeira.achados.map((a) => a.regra),
         });
       } else {
-        logger.warn('[ai-agent] rota humano sem motivo_transferencia; devolvendo ao modelo uma vez', {
-          agentId: agent.id,
-        });
-        messages.push({ role: 'assistant', content: textoFinal });
-        messages.push({ role: 'user', content: semMotivo.devolucao });
-        try {
-          const segunda = await callModel({ semFerramentas: true });
-          const candidato = completarOmitidos(completarNulos(extractJson(segunda.text), schema), schema);
-          if (
-            candidato &&
-            typeof candidato === 'object' &&
-            validateAgainstSchema(candidato, schema).valid &&
-            conferirDecisao(candidato) === null
-          ) {
-            estruturado = candidato as Record<string, unknown>;
-            textoFinal = JSON.stringify(candidato);
-            resolveu = true;
+        const nova = await regenerar(primeira, schema ? textoFinal : (falaAtual ?? ''));
+        if (nova) {
+          res = nova.res;
+          if (schema && nova.estruturado) {
+            estruturadoAtual = nova.estruturado;
+            textoFinal = JSON.stringify(nova.estruturado);
           }
-        } catch (err) {
-          logger.warn('[ai-agent] a devolução de humano_sem_motivo falhou', {
-            agentId: agent.id,
-            error: err instanceof Error ? err.message : String(err),
-          });
+          falaAtual = nova.fala;
+          avaliacao = avaliar(falaAtual, estruturadoAtual);
+          // O que foi quebrado na primeira e corrigido na segunda fica registrado como `refez`.
+          for (const a of primeira.achados) {
+            if (!avaliacao.achados.some((b) => b.regra === a.regra)) verificador.push({ regra: a.regra, trecho: a.trecho, acao: 'refez' });
+          }
+          if (primeira.semMotivo && !avaliacao.semMotivo) {
+            verificador.push({ regra: 'humano_sem_motivo', trecho: 'rota humano sem motivo_transferencia', acao: 'refez' });
+          }
         }
       }
-      if (!resolveu) {
+    }
+
+    // SEGUNDA FALHA: o que ainda está quebrado é tratado por código, sem outra ida ao modelo.
+    if (quebrou(avaliacao)) {
+      const restantes = avaliacao.achados;
+      const rotaHumana = rotaDe(estruturadoAtual) === 'humano';
+      const motivoValido = typeof estruturadoAtual?.motivo_transferencia === 'string' && !!estruturadoAtual.motivo_transferencia;
+      let fala = falaAtual ?? '';
+      let acao: RegistroDoVerificador['acao'] | null = null;
+      let transferir = false;
+
+      if (restantes.some((a) => REGRAS_DE_EFEITO.includes(a.regra))) {
+        // O lead não pode receber "marcado" sem a ferramenta: a mensagem não sai.
+        transferir = true;
+        acao = 'transferiu';
+      } else if (restantes.some((a) => a.regra === 'transferencia_mal_formada')) {
+        fala = mensagemFixa;
+        acao = 'mensagem_fixa';
+      } else if (restantes.length > 0) {
+        const termos = restantes.flatMap((a) => a.termos ?? []);
+        const permitidos = restantes.some((a) => a.regra === 'valor_nao_permitido')
+          ? (contextoDaFala(rotaDe(estruturadoAtual)).valoresPermitidos ?? [])
+          : null;
+        fala = removerFrases(
+          fala,
+          (f) => fraseTemTermoVetado(f, termos) || (permitidos !== null && valoresForaDaLista(f, permitidos).length > 0)
+        );
+        acao = 'frase_removida';
+        if (!fala) {
+          transferir = true;
+          acao = 'transferiu';
+        }
+      }
+
+      if (transferir) fala = mensagemFixa;
+      if (acao) {
+        for (const a of restantes) verificador.push({ regra: a.regra, trecho: a.trecho, acao });
+        logger.warn('[verificador] segunda falha; o código corrigiu a resposta', {
+          agentId: agent.id,
+          conversationId: input.conversationId,
+          acao,
+          regras: restantes.map((a) => a.regra),
+          trechos: restantes.map((a) => a.trecho),
+        });
+      }
+
+      // Mensagem trocada: vale na saída estruturada e no texto.
+      if (acao) {
+        if (estruturadoAtual) {
+          estruturadoAtual = { ...estruturadoAtual, mensagem_de_resposta: fala };
+        } else if (transferir) {
+          estruturadoAtual = { mensagem_de_resposta: fala };
+        }
+        falaAtual = fala;
+      }
+      // A rota vira `humano` com o motivo interno — salvo quando o modelo já
+      // tinha escolhido humano COM motivo (aí só a mensagem muda).
+      if (transferir && !(rotaHumana && motivoValido)) {
         motivoInternoDeTransferencia = MOTIVO_INTERNO_VERIFICADOR;
+        estruturadoAtual = {
+          ...(estruturadoAtual ?? {}),
+          rota: 'humano',
+          transferir_para_humano: true,
+          ...(pedeMotivo ? { motivo_transferencia: MOTIVO_INTERNO_VERIFICADOR } : {}),
+        };
+      } else if (transferir) {
+        estruturadoAtual = { ...(estruturadoAtual ?? {}), transferir_para_humano: true };
+      }
+      if (schema || transferir) textoFinal = estruturadoAtual ? JSON.stringify(estruturadoAtual) : falaAtual ?? '';
+
+      // humano_sem_motivo na segunda resposta: a decisão fica a do modelo (humano) com o motivo interno.
+      if (avaliacao.semMotivo && !motivoInternoDeTransferencia) {
+        motivoInternoDeTransferencia = MOTIVO_INTERNO_VERIFICADOR;
+        verificador.push({ regra: 'humano_sem_motivo', trecho: 'rota humano sem motivo_transferencia', acao: 'transferiu' });
         logger.warn('[ai-agent] humano sem motivo nas duas respostas; transfere com motivo interno "verificador"', {
           agentId: agent.id,
         });
       }
+    }
+
+    // Registros de compatibilidade (o relatório do simulador e testes antigos leem estes dois).
+    const termoNaPrimeira = primeira.achados.find((a) => a.regra === 'termo_vetado');
+    if (termoNaPrimeira && falaOriginal) {
+      checagemDeSaida = {
+        regra: 'termo_vetado',
+        termos: termoNaPrimeira.termos ?? [],
+        resolveu: !avaliacao.achados.some((a) => a.regra === 'termo_vetado') && !verificador.some((v) => v.regra === 'termo_vetado' && v.acao !== 'refez'),
+        respostaOriginal: falaOriginal,
+      };
+    }
+    if (primeira.semMotivo) {
+      const resolveu = !avaliacao.semMotivo;
       checagemDaDecisao = {
         regra: 'humano_sem_motivo',
         resolveu,
@@ -1282,14 +1429,20 @@ class AiAgentService {
         respostaOriginal: original,
       };
     }
+    if (verificador.length > 0) {
+      logger.info('[verificador] turno com regra quebrada', {
+        agentId: agent.id,
+        conversationId: input.conversationId,
+        verificador,
+      });
+    }
 
-    const falaAoLead = estruturado?.mensagem_de_resposta;
-    anotarFalaEmSombra(typeof falaAoLead === 'string' && falaAoLead.trim() ? falaAoLead : textoFinal);
+    anotarFalaEmSombra(falaAtual && falaAtual.trim() ? falaAtual : textoFinal);
 
     return {
-      text: textoFinal,
+      text: schema ? textoFinal : (falaAtual ?? ''),
       efeitos,
-      structured: estruturado,
+      structured: schema || estruturadoAtual ? estruturadoAtual : null,
       toolCalls: allToolCalls,
       execucoesDeFerramentas: execucoes,
       hits,
@@ -1298,8 +1451,10 @@ class AiAgentService {
       provider: res.provider,
       attempts,
       checagemDeSaida,
+      estado: estadoDaAgenda,
       checagemDaDecisao,
       motivoInternoDeTransferencia,
+      verificador,
     };
   }
 
@@ -1405,10 +1560,6 @@ class AiAgentService {
     agent: AiAgent;
     /** Data e hora de agora, por extenso, no fuso da conta. */
     agora?: string;
-    /** A reserva em aberto desta conversa, já em frase. Entra no bloco AGORA. */
-    reservaPendente?: string | null;
-    /** A consulta que esta conversa já marcou, já em frase. Entra no bloco AGORA. */
-    consultaMarcada?: string | null;
     hits: SearchHit[];
     /** Campos declarados deste agente. Vazio = prompt igual ao de antes. */
     camposDeMemoria?: CampoDeMemoria[];
@@ -1465,13 +1616,9 @@ class AiAgentService {
     if (p.agora) {
       blocos.push(
         `AGORA\n\nHoje é ${p.agora}. Toda referência a dia ou hora ("amanhã", "sexta", ` +
-          '"semana que vem") parte daqui. Nunca invente data: se precisar de horário, consulte a agenda.' +
-          // A reserva fica DENTRO do bloco AGORA: é estado do momento, e é
-          // aqui que o modelo olha quando o lead diz "sim".
-          (p.reservaPendente ? `\n\n${p.reservaPendente}` : '') +
-          // O que já foi MARCADO também: depois de `agendar`, é este estado
-          // que impede o "confirmo sim" de virar segunda marcação.
-          (p.consultaMarcada ? `\n\n${p.consultaMarcada}` : '')
+          '"semana que vem") parte daqui. Nunca invente data: se precisar de horário, consulte a agenda.'
+        // O estado da agenda (oferta, reserva, marcação) NÃO fica aqui: é o
+        // bloco <estado>, depois do histórico (E2.1).
       );
     }
 
@@ -1811,54 +1958,6 @@ function formatContatoBlock(c: ContatoResumo | null | undefined): string {
       ? 'Já conversamos antes: receba como quem volta, não como desconhecido, e não peça de novo o que está aqui.'
       : 'Não pergunte o que já está aqui.';
   return `QUEM É ESTA PESSOA\n${instrucao}\n\n${linhas.join('\n')}`;
-}
-
-/**
- * A reserva pendente como o modelo a lê no bloco AGORA. Viva: "se confirmar,
- * agende". Vencida: ainda vale tentar — `agendar` reconfere o horário.
- */
-export function formatReservaPendente(r: ReservaPendente, tz: string): string {
-  const hora = formatInTimeZone(r.expiraEm, tz, 'HH:mm');
-  const quem = `${r.rotulo} com ${r.profissional} (${r.servico})`;
-  if (r.vencida) {
-    return (
-      `RESERVA PENDENTE: havia uma reserva de ${quem} que venceu às ${hora}. ` +
-      'Se o lead confirmar esse horário, chame agendar mesmo assim (sem id): o horário é reconferido na hora. ' +
-      'Se ele quiser outro, consulte e reserve de novo.'
-    );
-  }
-  return (
-    `RESERVA PENDENTE nesta conversa: ${quem}, segura até às ${hora}. ` +
-    'Se o lead confirmar, chame agendar (sem id) — não pergunte de novo qual horário. ' +
-    'Se ele quiser outro horário, consulte e reserve de novo.'
-  );
-}
-
-/**
- * A consulta que esta conversa JÁ marcou, como o modelo a lê no bloco AGORA.
- * `null` = nada marcado. É estado, não histórico: some quando a consulta
- * passa ou é cancelada.
- */
-export function formatConsultaMarcada(
-  marcadas: Pick<ConsultaMarcada, 'rotulo' | 'profissional' | 'servico'>[],
-  /**
-   * O agente marca mais de um serviço. A trava de "já marcado" vale POR
-   * SERVIÇO, e o bloco precisa dizer isso — senão "não marque de novo" seria
-   * lido como "não marque mais nada" por quem pede um segundo serviço.
-   */
-  variosServicos = false
-): string | null {
-  if (marcadas.length === 0) return null;
-  const quais = marcadas.map((m) => `${m.rotulo} com ${m.profissional} (${m.servico})`);
-  const cabecalho =
-    quais.length === 1
-      ? `CONSULTA MARCADA nesta conversa: ${quais[0]}.`
-      : `CONSULTAS MARCADAS nesta conversa: ${quais.join('; ')}.`;
-  return (
-    `${cabecalho} Não marque de novo. Se o lead confirmar outra vez ou agradecer, só repita dia e hora. ` +
-    'Se ele pedir para mudar ou desmarcar, use remarcar ou cancelar.' +
-    (variosServicos ? ' Outro serviço, se o lead pedir, pode ser marcado normalmente.' : '')
-  );
 }
 
 /** As etapas do funil como o modelo deve escrevê-las: pelo slug, na ordem. */

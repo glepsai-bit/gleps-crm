@@ -20,7 +20,13 @@
  * reserva. Fora da sombra a trava do valor (`agenda.exigirReserva`) lê as
  * mensagens gravadas pelo envio; em sombra nada é enviado nem gravado, e sem
  * estas falas `agendar` nunca teria como saber que o valor foi informado.
+ *
+ * Onda 2 / 2B — também a OFERTA de horários da conversa simulada (a última
+ * `consultar_horarios`), para o <estado> e `reservar(opcao=N)` valerem na
+ * simulação como em produção.
  */
+
+import type { OfertaDaConversa } from './oferta';
 
 export interface HorarioDaSombra {
   /** O id do horário (de consultar_horarios) que originou a reserva. */
@@ -49,6 +55,8 @@ interface EstadoDaConversa {
    * o valor); reservar outro serviço, sim.
    */
   falas: { produtoId: string; textos: string[] } | null;
+  /** A última oferta de horários (a consulta nova substitui a anterior). */
+  oferta: OfertaDaConversa | null;
   tocadoEm: number;
 }
 
@@ -66,7 +74,7 @@ class CalendarioSombra {
     this.limparVencidos();
     let e = this.porChave.get(chave);
     if (!e) {
-      e = { pendente: null, marcada: null, falas: null, tocadoEm: Date.now() };
+      e = { pendente: null, marcada: null, falas: null, oferta: null, tocadoEm: Date.now() };
       this.porChave.set(chave, e);
     }
     e.tocadoEm = Date.now();
@@ -98,6 +106,15 @@ class CalendarioSombra {
   falasDesdeAReserva(chave: string, produtoId: string): string[] {
     const e = this.porChave.get(chave);
     return e?.falas && e.falas.produtoId === produtoId ? [...e.falas.textos] : [];
+  }
+
+  /** A oferta da última consulta desta conversa substitui a anterior. */
+  gravarOferta(chave: string, oferta: OfertaDaConversa): void {
+    this.estado(chave).oferta = oferta;
+  }
+
+  oferta(chave: string): OfertaDaConversa | null {
+    return this.porChave.get(chave)?.oferta ?? null;
   }
 
   pendente(chave: string): ReservaDaSombra | null {

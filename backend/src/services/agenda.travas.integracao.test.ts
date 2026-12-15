@@ -243,7 +243,8 @@ describe('B — trava para marcar (agenda.exigirReserva)', () => {
     expect(consulta).not.toMatch(/Ofereça|ofereça|id direto|chame/);
     const agendar = t.tools.find((x) => x.name === 'agendar')!;
     expect(agendar.description).not.toContain('numa chamada só');
-    expect(agendar.parameters).toEqual({ type: 'object', properties: {} });
+    // Sem `id`: só `opcao` (2B), e ela só marca o horário já reservado.
+    expect(Object.keys((agendar.parameters as { properties: Record<string, unknown> }).properties)).toEqual(['opcao']);
 
     // O id é bom, o horário está livre, o lead disse "sim" — e mesmo assim não marca sem reservar.
     const [oferta] = lerOfertas(consulta);

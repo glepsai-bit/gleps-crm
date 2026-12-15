@@ -17,6 +17,8 @@ const agendaMock = vi.hoisted(() => ({
   minhaReuniao: vi.fn(),
   remarcar: vi.fn(),
   cancelar: vi.fn(),
+  gravarOferta: vi.fn(),
+  ofertaDaConversa: vi.fn(),
 }));
 vi.mock('../agenda.service', () => ({ agendaService: agendaMock }));
 
@@ -57,6 +59,8 @@ const ctx = (over: Partial<ContextoDeAgenda> = {}): ContextoDeAgenda => ({
 beforeEach(() => {
   vi.clearAllMocks();
   calendarioSombra.__limparTudo();
+  agendaMock.gravarOferta.mockResolvedValue(true);
+  agendaMock.ofertaDaConversa.mockResolvedValue(null);
   agendaMock.catalogoDoAgente.mockResolvedValue(catalogo());
 });
 
@@ -121,7 +125,7 @@ describe('as definições', () => {
 
     const agendar = tools[2].parameters as { properties: Record<string, unknown>; required?: string[] };
     expect(agendar.required).toBeUndefined();
-    expect(tools[2].description).toContain('SEM id, marca a reserva pendente desta conversa');
+    expect(tools[2].description).toContain('SEM `opcao` e sem id, marca a reserva pendente desta conversa');
     expect(tools[1].description).toContain('fica guardada NESTA CONVERSA');
   });
 
@@ -131,7 +135,7 @@ describe('as definições', () => {
       expect(t.description).not.toMatch(/Ofereça|ofereça|reserve esse sem listar|numa chamada só|chame SEMPRE|Diga ao lead|Confirme/);
     }
     expect(tools[2].description).not.toContain('reserva e marca');
-    expect(Object.keys((tools[2].parameters as { properties: Record<string, unknown> }).properties)).toEqual(['id']);
+    expect(Object.keys((tools[2].parameters as { properties: Record<string, unknown> }).properties)).toEqual(['opcao', 'id']);
   });
 
   it('COM a trava (exigirReserva): o atalho some da descrição de agendar, que deixa de receber id; a oferta manda reservar o horário já apontado', async () => {
@@ -148,7 +152,8 @@ describe('as definições', () => {
     expect(agendar.description).not.toContain('Com o id de um horário');
     expect(agendar.description).toContain('sem reserva, não marca: reserve antes');
     expect(agendar.description).toContain('depois de o lead confirmar');
-    expect(agendar.parameters).toEqual({ type: 'object', properties: {} });
+    // Com a trava não há id: só `opcao`, e só marca se for o horário já reservado.
+    expect(Object.keys((agendar.parameters as { properties: Record<string, unknown> }).properties)).toEqual(['opcao']);
   });
 
   it('sem profissional ou serviço ativo nas regras, nenhuma ferramenta entra', async () => {
@@ -180,7 +185,16 @@ describe('consultar_horarios', () => {
     expect(chamada).toMatchObject({ conversationId: 'conv-1', chaveDeSombra: null, shadow: false });
     // 2026-10-05 00:00 em São Paulo = 03:00Z.
     expect(chamada.de.toISOString()).toBe('2026-10-05T03:00:00.000Z');
+    // O número é o do <estado>; o id continua na linha (compatível).
     expect(saida).toContain('1. quinta-feira, 01/10 às 14:00 | com Dra. Marina | id h1');
+    expect(agendaMock.gravarOferta).toHaveBeenCalledWith(
+      expect.objectContaining({
+        conversationId: 'conv-1',
+        shadow: false,
+        timezone: 'America/Sao_Paulo',
+        horarios: [expect.objectContaining({ n: 1, id: 'h1', profissionalId: 'u-marina', produtoId: 'p-botox', servico: 'Botox' })],
+      })
+    );
     expect(saida).toContain('Aviso: a agenda de Ana Paula está indisponível agora.');
   });
 
@@ -253,15 +267,16 @@ describe('consultar_horarios', () => {
     const sem = await executarFerramentaDeAgenda('consultar_horarios', { servico: 'Botox' }, ctx(), AGENDA, cat);
     expect(com).toBe(sem);
     // Padrão: no máximo 3, mesmo que o serviço devolva mais.
-    expect(com).toBe(
-      [
-        'Horários livres para Botox (30 min):',
-        '1. terça-feira, 20/10 às 15:00 | com Dra. Marina | id h1',
-        '2. terça-feira, 20/10 às 16:00 | com Dra. Marina | id h2',
-        '3. quarta-feira, 21/10 às 09:00 | com Dra. Marina | id h3',
-        'Validade: os ids valem só nesta conversa; o horário é conferido de novo ao reservar.',
-      ].join('\n')
-    );
+    const linhas = com.split('\n');
+    expect(linhas.slice(0, -1)).toEqual([
+      'Horários livres para Botox (30 min):',
+      '1. terça-feira, 20/10 às 15:00 | com Dra. Marina | id h1',
+      '2. terça-feira, 20/10 às 16:00 | com Dra. Marina | id h2',
+      '3. quarta-feira, 21/10 às 09:00 | com Dra. Marina | id h3',
+    ]);
+    expect(linhas.at(-1)).toBe('Validade: os ids valem só nesta conversa; o horário é conferido de novo ao reservar.');
+    // Só as 3 mostradas entram na oferta.
+    expect(agendaMock.gravarOferta.mock.calls[0][0].horarios.map((h: { n: number }) => h.n)).toEqual([1, 2, 3]);
     expect(com).not.toMatch(/Ofereça|ofereça|chame|Pergunte|lead/);
   });
 
@@ -555,5 +570,196 @@ describe('reservar, minha_reuniao, remarcar, cancelar', () => {
     expect(await executarFerramentaDeAgenda('cancelar', { motivo: 'viajou' }, c, AGENDA, cat)).toContain('Cancelado:');
     expect(agendaMock.cancelar.mock.calls[0][0]).toMatchObject({ motivo: 'viajou' });
     expect(c.efeitos.cancelou).toBeDefined();
+  });
+});
+
+/*
+  E2.1/E2.2 — A OFERTA DA CONVERSA E `opcao`.
+
+  O modelo escolhe pelo número do <estado>; o código resolve o número no
+  horário da oferta gravada pela última consulta. O id deixa de ser coisa que
+  o modelo copia.
+*/
+describe('E2.2 — reservar(opcao=N) e agendar(opcao=N)', () => {
+  const emDias = (dias: number, hora: number) => {
+    const d = new Date(Date.now() + dias * 24 * 3600_000);
+    d.setUTCHours(hora, 0, 0, 0);
+    return d;
+  };
+  const oferta3 = (over: Partial<{ validaAte: Date; inicios: Date[] }> = {}) => {
+    const inicios = over.inicios ?? [emDias(2, 11), emDias(2, 12), emDias(2, 13)];
+    return {
+      horarios: inicios.map((d, i) => ({
+        n: i + 1,
+        id: `id-${i + 1}`,
+        profissionalId: 'u-marina',
+        profissional: 'Dra. Marina',
+        produtoId: 'p-botox',
+        servico: 'Botox',
+        inicio: d.toISOString(),
+      })),
+      consultadoEm: new Date(),
+      validaAte: over.validaAte ?? emDias(3, 23),
+    };
+  };
+  const reservaOk = {
+    ok: true,
+    reservaId: 'res-1',
+    rotulo: 'terça-feira, 22/12 às 08:30',
+    profissional: 'Dra. Marina',
+    servico: 'Botox',
+    expiraEm: new Date(Date.now() + 5 * 60_000),
+    valor: 0,
+  };
+
+  it('as definições aceitam `opcao` (inteiro ≥ 1) e mandam usar o número do <estado>', async () => {
+    const { tools } = await definicoesDasFerramentasDeAgenda('acc-1', AGENDA);
+    const reservar = tools[1];
+    expect(Object.keys((reservar.parameters as { properties: Record<string, unknown> }).properties)).toEqual(['opcao', 'horario_id']);
+    expect((reservar.parameters as { required?: string[] }).required).toBeUndefined();
+    expect((reservar.parameters as { properties: Record<string, unknown> }).properties.opcao).toMatchObject({ type: 'integer', minimum: 1 });
+    expect(reservar.description).toContain('Use `opcao` com o número do horário em <estado>');
+    expect(tools[2].description).toContain('`opcao` com o número do horário em <estado>');
+  });
+
+  it('opcao=2 reserva o SEGUNDO horário da oferta, com o id dele, sem o modelo escrever id', async () => {
+    agendaMock.ofertaDaConversa.mockResolvedValue(oferta3());
+    agendaMock.reservar.mockResolvedValue(reservaOk);
+    const { catalogo: cat } = await definicoesDasFerramentasDeAgenda('acc-1', AGENDA);
+    const saida = await executarFerramentaDeAgenda('reservar', { opcao: 2 }, ctx(), AGENDA, cat);
+    expect(saida).toMatch(/Reservado por [45] min/);
+    expect(agendaMock.reservar).toHaveBeenCalledTimes(1);
+    expect(agendaMock.reservar.mock.calls[0][0].horarioId).toBe('id-2');
+    expect(agendaMock.ofertaDaConversa).toHaveBeenCalledWith({ accountId: 'acc-1', conversationId: 'conv-1', chaveDeSombra: null, shadow: false });
+  });
+
+  it('opcao em texto ("2") também vale; opcao tem precedência sobre horario_id', async () => {
+    agendaMock.ofertaDaConversa.mockResolvedValue(oferta3());
+    agendaMock.reservar.mockResolvedValue(reservaOk);
+    const { catalogo: cat } = await definicoesDasFerramentasDeAgenda('acc-1', AGENDA);
+    await executarFerramentaDeAgenda('reservar', { opcao: '3', horario_id: 'qualquer' }, ctx(), AGENDA, cat);
+    expect(agendaMock.reservar.mock.calls[0][0].horarioId).toBe('id-3');
+  });
+
+  it('opcao=4 numa oferta de 3: recusa de dado, sem reservar', async () => {
+    agendaMock.ofertaDaConversa.mockResolvedValue(oferta3());
+    const { catalogo: cat } = await definicoesDasFerramentasDeAgenda('acc-1', AGENDA);
+    const saida = await executarFerramentaDeAgenda('reservar', { opcao: 4 }, ctx(), AGENDA, cat);
+    expect(saida).toBe('NÃO reservei: a última oferta tem 3 opções; a opção 4 não está nela. Consulte os horários de novo.');
+    expect(saida).not.toContain('venceu');
+    expect(agendaMock.reservar).not.toHaveBeenCalled();
+    // Lixo e zero também são recusa, não "sem opção".
+    expect(await executarFerramentaDeAgenda('reservar', { opcao: 0 }, ctx(), AGENDA, cat)).toContain('NÃO reservei: a última oferta tem 3 opções');
+    expect(await executarFerramentaDeAgenda('reservar', { opcao: 'segundo' }, ctx(), AGENDA, cat)).toContain('não é um número');
+    expect(agendaMock.reservar).not.toHaveBeenCalled();
+  });
+
+  it('oferta vencida: "NÃO reservei: a última oferta tem 3 opções e venceu em <data>. Consulte os horários de novo."', async () => {
+    const vencida = oferta3({ validaAte: new Date(Date.now() - 3600_000) });
+    agendaMock.ofertaDaConversa.mockResolvedValue(vencida);
+    const { catalogo: cat } = await definicoesDasFerramentasDeAgenda('acc-1', AGENDA);
+    const saida = await executarFerramentaDeAgenda('reservar', { opcao: 2 }, ctx(), AGENDA, cat);
+    expect(saida).toMatch(/^NÃO reservei: a última oferta tem 3 opções e venceu em \d\d\/\d\d \d\d:\d\d\. Consulte os horários de novo\.$/);
+    expect(agendaMock.reservar).not.toHaveBeenCalled();
+  });
+
+  it('oferta cujos horários já passaram também venceu; sem oferta nenhuma, diz que não há', async () => {
+    agendaMock.ofertaDaConversa.mockResolvedValue(oferta3({ inicios: [emDias(-1, 11), emDias(-1, 12), emDias(-1, 13)], validaAte: emDias(5, 23) }));
+    const { catalogo: cat } = await definicoesDasFerramentasDeAgenda('acc-1', AGENDA);
+    expect(await executarFerramentaDeAgenda('reservar', { opcao: 1 }, ctx(), AGENDA, cat)).toContain('e venceu em');
+
+    agendaMock.ofertaDaConversa.mockResolvedValue(null);
+    expect(await executarFerramentaDeAgenda('reservar', { opcao: 1 }, ctx(), AGENDA, cat)).toBe(
+      'NÃO reservei: esta conversa não tem oferta de horários. Consulte os horários.'
+    );
+  });
+
+  it('sem opcao nem horario_id: pede a opção; só o id (compatibilidade) segue direto para o serviço, que o confere', async () => {
+    const { catalogo: cat } = await definicoesDasFerramentasDeAgenda('acc-1', AGENDA);
+    expect(await executarFerramentaDeAgenda('reservar', {}, ctx(), AGENDA, cat)).toBe('NÃO reservei: informe `opcao` com o número do horário em <estado>.');
+    agendaMock.reservar.mockResolvedValue(reservaOk);
+    await executarFerramentaDeAgenda('reservar', { horario_id: 'id-1' }, ctx(), AGENDA, cat);
+    expect(agendaMock.reservar.mock.calls[0][0].horarioId).toBe('id-1');
+    expect(agendaMock.ofertaDaConversa).not.toHaveBeenCalled();
+  });
+
+  it('agendar(opcao=N) resolve na oferta e passa o id como ref; opção ruim recusa com "NÃO marquei"', async () => {
+    agendaMock.ofertaDaConversa.mockResolvedValue(oferta3());
+    agendaMock.agendar.mockResolvedValue({
+      ok: true,
+      reuniao: { eventoId: 'ev-1', rotulo: 'terça-feira, 22/12 às 08:30', profissional: 'Dra. Marina', servico: 'Botox' },
+      avisos: [],
+    });
+    const { catalogo: cat } = await definicoesDasFerramentasDeAgenda('acc-1', AGENDA);
+    await executarFerramentaDeAgenda('agendar', { opcao: 2 }, ctx(), AGENDA, cat);
+    expect(agendaMock.agendar.mock.calls[0][0].ref).toBe('id-2');
+
+    agendaMock.agendar.mockClear();
+    expect(await executarFerramentaDeAgenda('agendar', { opcao: 4 }, ctx(), AGENDA, cat)).toBe(
+      'NÃO marquei: a última oferta tem 3 opções; a opção 4 não está nela. Consulte os horários de novo.'
+    );
+    expect(agendaMock.agendar).not.toHaveBeenCalled();
+
+    // Sem opcao: a ref é o id de antes, ou vazia (a reserva pendente da conversa).
+    await executarFerramentaDeAgenda('agendar', {}, ctx(), AGENDA, cat);
+    expect(agendaMock.agendar.mock.calls[0][0].ref).toBeNull();
+  });
+
+  it('em sombra a oferta é lida do calendário em memória (a chave vai junto)', async () => {
+    agendaMock.ofertaDaConversa.mockResolvedValue(oferta3());
+    agendaMock.reservar.mockResolvedValue(reservaOk);
+    const { catalogo: cat } = await definicoesDasFerramentasDeAgenda('acc-1', AGENDA);
+    await executarFerramentaDeAgenda('reservar', { opcao: 1 }, ctx({ shadow: true, chaveDeSombra: 'sim:c1', conversationId: null }), AGENDA, cat);
+    expect(agendaMock.ofertaDaConversa).toHaveBeenCalledWith({ accountId: 'acc-1', conversationId: null, chaveDeSombra: 'sim:c1', shadow: true });
+  });
+});
+
+describe('E2.1 — a consulta grava a oferta da conversa', () => {
+  const um = {
+    id: 'h1',
+    profissionalId: 'u-marina',
+    profissional: 'Dra. Marina',
+    inicio: new Date('2026-12-22T11:30:00Z'),
+    fim: new Date('2026-12-22T12:00:00Z'),
+    rotulo: 'terça-feira, 22/12 às 08:30',
+  };
+
+  it('em sombra grava com a chave da simulação', async () => {
+    agendaMock.consultarHorarios.mockResolvedValue({ horarios: [um], avisos: [] });
+    const { catalogo: cat } = await definicoesDasFerramentasDeAgenda('acc-1', AGENDA);
+    await executarFerramentaDeAgenda('consultar_horarios', { servico: 'Botox' }, ctx({ shadow: true, chaveDeSombra: 'sim:c1', conversationId: null }), AGENDA, cat);
+    expect(agendaMock.gravarOferta).toHaveBeenCalledWith(expect.objectContaining({ shadow: true, chaveDeSombra: 'sim:c1', conversationId: null }));
+  });
+
+  it('a gravação falhou: a consulta não falha e o resultado segue com os ids', async () => {
+    agendaMock.gravarOferta.mockRejectedValue(new Error('banco'));
+    agendaMock.consultarHorarios.mockResolvedValue({ horarios: [um], avisos: [] });
+    const { catalogo: cat } = await definicoesDasFerramentasDeAgenda('acc-1', AGENDA);
+    const saida = await executarFerramentaDeAgenda('consultar_horarios', { servico: 'Botox' }, ctx(), AGENDA, cat);
+    expect(saida).toContain('| id h1');
+  });
+
+  it('consulta sem nenhum horário NÃO substitui a oferta anterior', async () => {
+    agendaMock.consultarHorarios.mockResolvedValue({ horarios: [], avisos: [] });
+    const { catalogo: cat } = await definicoesDasFerramentasDeAgenda('acc-1', AGENDA);
+    await executarFerramentaDeAgenda('consultar_horarios', { servico: 'Botox' }, ctx(), AGENDA, cat);
+    expect(agendaMock.gravarOferta).not.toHaveBeenCalled();
+  });
+});
+
+describe('E2.6 — a recusa de reserva anterior à última consulta', () => {
+  it('agendar sem id: o texto do backlog, com o rótulo da reserva, sem efeito', async () => {
+    agendaMock.agendar.mockResolvedValue({
+      ok: false,
+      codigo: 'reserva_antiga',
+      motivo: 'a reserva pendente é anterior à última consulta',
+      rotuloDaReserva: 'terça-feira, 22/12 às 08:00',
+    });
+    const { catalogo: cat } = await definicoesDasFerramentasDeAgenda('acc-1', AGENDA);
+    const c = ctx();
+    expect(await executarFerramentaDeAgenda('agendar', {}, c, AGENDA, cat)).toBe(
+      'NÃO marquei: a reserva pendente (terça-feira, 22/12 às 08:00) é anterior à última consulta. Reserve o horário novo ou confirme com o lead qual dos dois ele quer.'
+    );
+    expect(c.efeitos.agendou).toBeUndefined();
   });
 });
