@@ -856,3 +856,16 @@ describe('E2.7 — consultar_horarios com `quando`', () => {
     expect(saida).not.toContain('fora_do_expediente');
   });
 });
+
+describe('E6.7 — consultar_horarios usa um relógio só', () => {
+  it('o relógio que interpreta "hoje"/"amanhã" é o mesmo passado ao cálculo (que aplica a antecedência mínima)', async () => {
+    const AGORA = new Date('2026-12-16T13:00:00Z');
+    agendaMock.catalogoDoAgente.mockResolvedValue(catalogo());
+    agendaMock.consultarHorarios.mockClear();
+    agendaMock.consultarHorarios.mockResolvedValue({ horarios: [], avisos: [] });
+    const { catalogo: cat } = await definicoesDasFerramentasDeAgenda('acc-1', AGENDA);
+    await executarFerramentaDeAgenda('consultar_horarios', { servico: 'Botox', dia: 'hoje' }, ctx({ agora: AGORA }), AGENDA, cat);
+    expect(agendaMock.consultarHorarios.mock.calls[0][0].agora).toEqual(AGORA);
+    expect(agendaMock.consultarHorarios.mock.calls[0][0].dia).toBe('2026-12-16');
+  });
+});

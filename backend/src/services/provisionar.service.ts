@@ -38,7 +38,7 @@ import { eventService } from './event.service';
 import { validateGraph } from './flow/engine';
 import type { FlowStatus } from './flow/types';
 import type { HorariosSemanais } from './agenda/horarios';
-import { exigirModeloValido, invalidarCacheDeModelos, modelosDaConta } from './ai/modelos';
+import { exigirModeloValido, exigirVerbosidadeValida, invalidarCacheDeModelos, modelosDaConta } from './ai/modelos';
 import { alertasDaConta } from './modelos-alerta.service';
 import { registrarExecutor } from './provisionar/simulacoes';
 import { registrarMotorDeSessao } from './provisionar/sessoes';
@@ -243,6 +243,8 @@ class ProvisionarService {
       campoRaciocinio: 'agente.raciocinio',
     });
     if (modelo.aviso) avisos.push(modelo.aviso);
+    // E1.7: verbosidade só em modelo que aceita (400 antes de criar qualquer coisa).
+    await exigirVerbosidadeValida({ provider, model, verbosidade: spec.agente.verbosidade, campo: 'agente.verbosidade' });
 
     // ---- Prompt (puro; falha aqui é do briefing, 400) ----
     let prompt: string;
@@ -756,8 +758,9 @@ class ProvisionarService {
         // nome ("Entendo, Real.") e ainda contava ao modelo o que o teste
         // esperava. Sem `contato.nome`, o contato não tem nome.
         contato: { nome: c.contato?.nome?.trim() || null, conversasAnteriores: 0 },
-        memory: {},
-        session: {},
+        // E6.7: o que `lembrar` guardou nos turnos anteriores (RAM da sombra) volta ao agente.
+        memory: calendarioSombra.memoria(c.chave, 'memoria'),
+        session: calendarioSombra.memoria(c.chave, 'sessao'),
       }),
       TIMEOUT_POR_TURNO_MS
     );
@@ -1164,8 +1167,11 @@ class ProvisionarService {
 
     const fixas = await prisma.tag.findMany({
       where: { accountId, type: 'stage', papel: { not: null } },
-      select: { slug: true },
+      select: { slug: true, papel: true, funnelId: true },
     });
+    // E7.5 — a Perdido do funil do agente (a conta pode ter mais de um funil, cada um com a sua).
+    const perdida = fixas.filter((f) => f.papel === 'perda');
+    const perdido = (perdida.find((f) => f.funnelId === funil.id) ?? perdida[0])?.slug ?? null;
 
     const slugDe = (nome: string) => slugs[nome.trim().toLowerCase()];
     return {
@@ -1175,6 +1181,7 @@ class ProvisionarService {
         agendar: slugDe(spec.funil.etapaAoAgendar),
         transferir: slugDe(spec.funil.etapaAoTransferir),
         terminais: fixas.map((f) => f.slug),
+        perdido,
       },
     };
   }

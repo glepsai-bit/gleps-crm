@@ -157,3 +157,42 @@ describe('nomeDoFluxo', () => {
     expect(nomeDoFluxo(' Bia ')).toBe('Atendimento — Bia');
   });
 });
+
+describe('E7.5 — mover para Perdido depois do último toque (followup.moverParaPerdido)', () => {
+  const comPerdido = { ...ETAPAS, perdido: 'perdido' };
+  const spec = (extra: Record<string, unknown>) =>
+    validarSpec({ ...SPEC_CLINICA, followup: { ativo: true, tentativas: ['2h', '1d'], ...extra } });
+
+  it('desligado por padrão: o grafo é o de sempre, sem nós de Perdido', () => {
+    const g = montarGrafo({ agentId: AGENT, spec: spec({}), etapas: comPerdido });
+    expect(validateGraph(g)).toEqual([]);
+    expect([NOS.perderEspera, NOS.perderGuarda, NOS.perderEtapa].map((id) => no(g, id))).toEqual([undefined, undefined, undefined]);
+  });
+
+  it('ligado: último toque → espera → guarda (lead calado) → etapa Perdido, e a guarda não leva teto de toques', () => {
+    const g = montarGrafo({ agentId: AGENT, spec: spec({ moverParaPerdido: true }), etapas: comPerdido });
+    expect(validateGraph(g)).toEqual([]);
+    const ligado = (a: string, b: string) => g.edges.some((e) => e.source === a && e.target === b);
+    expect(ligado(NOS.followup(2).envia, NOS.perderEspera)).toBe(true);
+    expect(ligado(NOS.perderEspera, NOS.perderGuarda)).toBe(true);
+    expect(ligado(NOS.perderGuarda, NOS.perderEtapa)).toBe(true);
+    expect(no(g, NOS.perderEtapa)?.config).toEqual({ etapa: 'perdido' });
+    const guarda = no(g, NOS.perderGuarda)?.config as Record<string, unknown>;
+    expect(guarda).toMatchObject({ leadFalouPorUltimo: true, conversaResolvida: true, humanoAssumiu: true });
+    expect(guarda.maxToques).toBeUndefined();
+    expect(guarda.etiquetasBloqueio).toEqual(['agendado', 'com-humano', 'fechado', 'perdido']);
+    // O toque 1 NÃO leva ao Perdido: só o último.
+    expect(ligado(NOS.followup(1).envia, NOS.perderEspera)).toBe(false);
+  });
+
+  it('sem etapa Perdido na conta ou com follow-up desligado, nada é gerado', () => {
+    const sem = montarGrafo({ agentId: AGENT, spec: spec({ moverParaPerdido: true }), etapas: ETAPAS });
+    expect(no(sem, NOS.perderEtapa)).toBeUndefined();
+    const desligado = montarGrafo({
+      agentId: AGENT,
+      spec: validarSpec({ ...SPEC_CLINICA, followup: { ativo: false, moverParaPerdido: true } }),
+      etapas: comPerdido,
+    });
+    expect(no(desligado, NOS.perderEtapa)).toBeUndefined();
+  });
+});

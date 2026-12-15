@@ -48,6 +48,7 @@ import {
   type MotivoSemTrechos,
   type BaseOverview,
 } from './ai/knowledge-index';
+import { aplicarComplementos, lerVerbosidadeDoSpec } from './provisionar/ajustes-do-spec';
 import { validateAgainstSchema, extractJson, completarNulos, completarOmitidos } from './ai/json-schema-lite';
 import {
   lerRegrasDeSaida,
@@ -98,7 +99,9 @@ import {
 } from './agenda/ferramentas';
 import { agoraPorExtenso, partesDoHorario } from './agenda/horarios';
 import { calendarioSombra } from './agenda/sombra';
-import { formatarEstado, lerOferta } from './agenda/oferta';
+import { formatarEstado, lerOferta, faseDoEstado } from './agenda/oferta';
+import { promptPorEtapaAtivo, textoDaFaseAtiva, lembreteDasRegras, type FaseDaConversa } from './provisionar/prompt';
+import { validarSpec } from './provisionar/spec';
 import { contextoDoDisparoParaAgente } from './disparo/contexto';
 
 export type AgentRole = 'classifier' | 'responder' | 'custom';
@@ -809,6 +812,8 @@ class AiAgentService {
     // deixa passar a frase que só repete reserva/agendamento que existe.
     let haReservaPendente = false;
     let haAgendamentoMarcado = false;
+    // E4.4 — a fase que o código calculou (alimenta o <fase_ativa> quando a opção está ligada).
+    let faseDaConversa: FaseDaConversa | null = null;
     if (agenda) {
       try {
         const def = await definicoesDasFerramentasDeAgenda(input.accountId, agenda);
@@ -872,10 +877,12 @@ class AiAgentService {
           }
         }
         const agoraDoEstado = new Date();
+        const ofertaLida = lerOferta(ofertaGuardada, agoraDoEstado);
+        faseDaConversa = faseDoEstado({ oferta: ofertaLida, pendente, marcadas });
         estadoDaAgenda = formatarEstado({
           tz: tzDaAgenda,
           agora: agoraDoEstado,
-          oferta: lerOferta(ofertaGuardada, agoraDoEstado),
+          oferta: ofertaLida,
           pendente,
           marcadas,
           valorJaInformado,
@@ -883,8 +890,11 @@ class AiAgentService {
       }
     }
 
+    const porEtapa = this.blocosPorEtapa(agent, faseDaConversa);
     const { fixo: system, dinamico: blocoDinamico } = this.montarBlocosDoSystem({
       agent,
+      faseAtiva: porEtapa.faseAtiva,
+      lembrete: porEtapa.lembrete,
       agora,
       hits,
       camposDeMemoria,
@@ -981,6 +991,8 @@ class AiAgentService {
     const httpTools: HttpToolConfig[] = lerHttpTools(agent.httpTools);
     for (const t of httpTools) tools.push(definicaoDaHttpTool(t));
     tools.push(...ferramentasDeAgenda);
+    // E5.3: `ferramentas.<nome>.complemento` do spec entra na descrição enviada ao modelo.
+    const toolsParaOModelo = aplicarComplementos(tools, agent.spec);
 
     const usageTotal: ChatUsage = usageVazio();
     const allToolCalls: ChatToolCall[] = [];
@@ -994,12 +1006,13 @@ class AiAgentService {
         model: agent.model ?? undefined,
         system,
         messages,
-        tools: tools.length > 0 ? tools : undefined,
+        tools: toolsParaOModelo.length > 0 ? toolsParaOModelo : undefined,
         toolChoice: opts.semFerramentas ? 'none' : undefined,
         jsonSchema: schema ? { name: 'resposta_do_agente', schema } : undefined,
         temperature: Number(agent.temperature),
         maxTokens: agent.maxTokens,
         reasoningEffort: (agent.raciocinio as ReasoningEffort | null) ?? null,
+        verbosity: lerVerbosidadeDoSpec(agent.spec),
       });
       somarUsage(usageTotal, res.usage);
       return res;
@@ -1079,6 +1092,7 @@ class AiAgentService {
           // ferramenta não teria onde pôr.
           conversationId: input.conversationId,
           camposDeMemoria,
+          chaveDeSombra: input.shadow === true && !input.contactId ? (input.chaveDeSombra ?? null) : null,
         });
       } catch (err) {
         return `Erro ao executar: ${err instanceof Error ? err.message : String(err)}`;
@@ -1605,8 +1619,40 @@ class AiAgentService {
    * O que varia (data/hora, quem é a pessoa, memória, resumo, trechos, <estado>)
    * vai DEPOIS do histórico: `buildBlocoDinamico`.
    */
+  /**
+   * E4.4 + E4.3 (lembrete) — só com `agente.promptPorEtapa` no spec (e papel sdr
+   * com agenda): o texto da fase ativa e o lembrete curto das regras. Desligado
+   * (o padrão) ou spec ilegível: `null`/`null`, e o prompt é o de sempre.
+   * Sem a fase calculada (agenda sem ferramentas neste turno) vale `descoberta`,
+   * para o roteiro que saiu do prompt fixo não sumir.
+   */
+  private blocosPorEtapa(
+    agent: AiAgent,
+    fase: FaseDaConversa | null
+  ): { faseAtiva: string | null; lembrete: string | null } {
+    const bruto = agent.spec as { agente?: { promptPorEtapa?: unknown } } | null;
+    if (!bruto || typeof bruto !== 'object' || bruto.agente?.promptPorEtapa !== true) {
+      return { faseAtiva: null, lembrete: null };
+    }
+    try {
+      const spec = validarSpec(bruto);
+      if (!promptPorEtapaAtivo(spec)) return { faseAtiva: null, lembrete: null };
+      return { faseAtiva: textoDaFaseAtiva(spec, fase ?? 'descoberta'), lembrete: lembreteDasRegras(spec) };
+    } catch (err) {
+      logger.warn('[ai-agent] promptPorEtapa ligado, mas o spec não validou; seguindo sem', {
+        agentId: agent.id,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return { faseAtiva: null, lembrete: null };
+    }
+  }
+
   private montarBlocosDoSystem(p: {
     agent: AiAgent;
+    /** E4.4: o bloco `<fase_ativa>` (null = opção desligada). */
+    faseAtiva?: string | null;
+    /** E4.3: lembrete curto das regras, no fim do bloco dinâmico (null = sem). */
+    lembrete?: string | null;
     /** Data e hora de agora, por extenso, no fuso da conta. */
     agora?: string;
     hits: SearchHit[];
@@ -1771,6 +1817,10 @@ class AiAgentService {
     if (agent.knowledgeBaseId) {
       blocos.push(formatHitsForPrompt(hits, p.motivoSemTrechos ?? 'nada_relevante'));
     }
+
+    // E4.4: a fase em que a conversa está; E4.3: o lembrete, por último.
+    if (p.faseAtiva) blocos.push(p.faseAtiva);
+    if (p.lembrete) blocos.push(p.lembrete);
 
     return { fixo: fixo.join('\n\n---\n\n'), dinamico: dinamico.join('\n\n---\n\n') };
   }
@@ -2116,6 +2166,8 @@ interface ToolContext {
   conversationId?: string | null;
   /** Campos declarados do agente. Vazio = campo livre, como antes. */
   camposDeMemoria?: CampoDeMemoria[];
+  /** E6.7 — simulador: sem contato nem conversa reais, `lembrar` grava na memória em RAM desta chave. */
+  chaveDeSombra?: string | null;
 }
 
 interface AgentTool {
@@ -2181,6 +2233,13 @@ export const AVAILABLE_TOOLS: Record<string, AgentTool> = {
       // escrevendo na mesma memória, um fato errado contamina todos, e sem
       // isto não há como descobrir de qual deles veio.
       const registro = { v: valor, por: ctx.agent.name, em: new Date().toISOString() };
+
+      // E6.7 — simulador: grava e devolve a memória como em produção (só em RAM), em vez de
+      // "nada foi guardado" — senão a memória não é testada e o modelo repete a chamada.
+      if (ctx.chaveDeSombra && !(escopo === 'sessao' ? ctx.conversationId : ctx.contactId)) {
+        calendarioSombra.gravarMemoria(ctx.chaveDeSombra, escopo === 'sessao' ? 'sessao' : 'memoria', campo, registro);
+        return escopo === 'sessao' ? `Guardado nesta conversa: ${campo} = ${valor}` : `Guardado: ${campo} = ${valor}`;
+      }
 
       if (escopo === 'sessao') {
         if (!ctx.conversationId) {

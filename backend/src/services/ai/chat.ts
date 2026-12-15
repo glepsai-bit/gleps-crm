@@ -56,6 +56,8 @@ export interface ChatMessage {
 
 /** Esforço de raciocínio ('none' a 'max'); quais níveis cada modelo aceita vem da tabela modelos_ia. */
 export type ReasoningEffort = NivelRaciocinio;
+export type Verbosidade = 'low' | 'medium' | 'high';
+export const VERBOSIDADES: readonly Verbosidade[] = ['low', 'medium', 'high'];
 export const REASONING_EFFORTS: readonly ReasoningEffort[] = NIVEIS_DE_RACIOCINIO;
 
 export interface ChatRequest {
@@ -75,6 +77,11 @@ export interface ChatRequest {
    * A recusa explícita é da validação no provisionamento/PATCH, não daqui.
    */
   reasoningEffort?: ReasoningEffort | null;
+  /**
+   * E1.7 — `verbosity` (low | medium | high) do agente. Só vai se a tabela marca `aceitaVerbosity`
+   * (Chat Completions: `verbosity`; Responses: `text.verbosity`); nos outros modelos é omitido.
+   */
+  verbosity?: Verbosidade | null;
   /**
    * 'none' = as ferramentas continuam declaradas (o histórico tem tool_use,
    * e a Anthropic exige a definição), mas o modelo NÃO pode chamá-las: é a
@@ -209,6 +216,9 @@ async function chatOpenAI(
   const esforco = esforcoDeRaciocinio(caps, req.reasoningEffort);
   // O SDK ainda tipa só até 'high'; a tabela (modelos_ia) é a fonte dos níveis aceitos.
   if (esforco) body.reasoning_effort = esforco as OpenAI.Chat.ChatCompletionCreateParams['reasoning_effort'];
+  if (req.verbosity && caps.aceitaVerbosity) {
+    (body as unknown as Record<string, unknown>).verbosity = req.verbosity;
+  }
   if (req.tools?.length) {
     body.tools = req.tools.map((t) => ({
       type: 'function' as const,

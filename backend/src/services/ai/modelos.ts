@@ -210,6 +210,25 @@ export async function exigirRaciocinioValido(p: {
   }
 }
 
+/** E1.7 — `verbosity` só em modelo que a tabela marca com `aceitaVerbosity`; senão 400. */
+export async function exigirVerbosidadeValida(p: {
+  provider: AiProviderName;
+  model: string | null | undefined;
+  verbosidade: string | null | undefined;
+  campo?: string;
+}): Promise<void> {
+  if (!p.verbosidade) return;
+  const model = p.model?.trim() || DEFAULT_MODEL[p.provider];
+  const caps = await capacidadesDe(model, p.provider);
+  if (!caps.aceitaVerbosity) {
+    const campo = p.campo ?? 'verbosidade';
+    throw new ValidationError(
+      `${campo}: o modelo ${model} não aceita verbosity; omita o campo.`,
+      { campo, model, aceitaVerbosity: false, cadastrado: caps.cadastrado }
+    );
+  }
+}
+
 /**
  * Como `validarModelo`, mas lança 400 — pro controller/provisionamento não repetir o if.
  * Com `raciocinio`, confere também modelo + raciocínio + ferramentas contra a tabela (E1.3).

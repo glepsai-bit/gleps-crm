@@ -211,11 +211,101 @@ function secaoComoAtender(spec: SpecV1): string {
   return `COMO ATENDER\n\n${blocos.join('\n\n')}`;
 }
 
+/**
+ * E4.4 — prompt por etapa: só vale para SDR com agenda (é a agenda que dá a
+ * `fase` ao código). Fora disso a opção é ignorada e o prompt sai como sempre.
+ */
+export function promptPorEtapaAtivo(spec: SpecV1): boolean {
+  return spec.agente.promptPorEtapa === true && spec.agente.papel === 'sdr' && spec.agenda.ativo === true;
+}
+
+export type FaseDaConversa = 'descoberta' | 'oferta' | 'agendado';
+
+function blocosDeVenda(spec: SpecV1) {
+  const v = spec.vendas;
+  return {
+    objetivo: OBJETIVO_DE_VENDA[v?.objetivo ?? 'agendar avaliacao'],
+    roteiro: v && v.roteiro.length > 0 ? v.roteiro : ROTEIRO_PADRAO,
+    gatilhos: v?.gatilhos ?? [],
+    objecoes: v?.objecoes ?? [],
+    fechamento: v?.fechamento?.trim() ?? '',
+  };
+}
+
+function tabelaDeObjecoes(objecoes: { objecao: string; resposta: string }[]): string {
+  const tabela = ['| Objeção | Como responder |', '| --- | --- |', ...objecoes.map((o) => `| ${celula(o.objecao)} | ${celula(o.resposta)} |`)];
+  return `Objeções — responda assim (adapte ao que a pessoa disse, sem recitar):\n${tabela.join('\n')}`;
+}
+
+/**
+ * E4.4 — o bloco `<fase_ativa>`: só o texto da fase em que a conversa está
+ * (a `fase` do `<estado>`, calculada pelo código). Vai no bloco dinâmico, depois
+ * do histórico; o prompt fixo (com a opção ligada) não leva o roteiro.
+ */
+export function textoDaFaseAtiva(spec: SpecV1, fase: FaseDaConversa): string {
+  const b = blocosDeVenda(spec);
+  const partes: string[] = [];
+  if (fase === 'descoberta') {
+    partes.push(
+      'fase: descoberta — ainda não há horário oferecido nem consulta marcada.',
+      `Objetivo: ${b.objetivo}.`,
+      `Roteiro (siga o roteiro; pule a etapa cujo dado a pessoa já deu e, quando ela já trouxe o interesse, vá para a oferta):\n${numerada(b.roteiro.map(textoDaEtapa))}`
+    );
+    if (b.gatilhos.length > 0) {
+      partes.push(`Quando oferecer (gatilhos — ao ver um deles, é hora de propor o próximo passo):\n${lista(b.gatilhos)}`);
+    }
+    if (b.objecoes.length > 0) partes.push(tabelaDeObjecoes(b.objecoes));
+  } else if (fase === 'oferta') {
+    partes.push(
+      'fase: oferta — há horários oferecidos ou uma reserva pendente (veja o <estado>).',
+      'Objetivo: levar a pessoa a escolher um dos horários do <estado> e confirmar. Não recomece a descoberta nem relista o que ainda vale.'
+    );
+    if (b.fechamento) partes.push(`Fechamento: ${b.fechamento}`);
+    if (b.objecoes.length > 0) partes.push(tabelaDeObjecoes(b.objecoes));
+  } else {
+    partes.push(
+      'fase: agendado — a consulta já está marcada (veja o <estado>).',
+      'Objetivo: cuidar do que foi combinado. Agradecer ou confirmar ("ok", "combinado") não pede nova marcação: não chame `agendar` de novo. Tire dúvidas sobre o horário, a preparação e o local; para mudar, use `minha_reuniao` e depois `remarcar`/`cancelar`, só com confirmação do lead. Não volte a vender.'
+    );
+  }
+  return `<fase_ativa>\n${partes.join('\n\n')}\n</fase_ativa>`;
+}
+
+/**
+ * E4.3 — lembrete curto, no fim do bloco dinâmico (o que está mais perto da
+ * resposta pesa mais): as regras que o modelo mais quebra, geradas do spec.
+ * Só entra junto da opção `promptPorEtapa` (agente existente não muda).
+ */
+export function lembreteDasRegras(spec: SpecV1): string {
+  const r = spec.regras;
+  const linhas = ['Uma pergunta por vez; responda o que foi perguntado antes de conduzir.'];
+  if (r.nuncaResponder.length > 0) linhas.push(`Nunca responda sobre: ${r.nuncaResponder.map((i) => i.trim()).join('; ')}.`);
+  if (r.sempreTransferir.length > 0) {
+    linhas.push(
+      `Transfira (rota "humano") se aparecer: ${r.sempreTransferir
+        .map((i) => (typeof i === 'string' ? i : textoDaRegraDeTransferencia(i)).trim())
+        .join('; ')}.`
+    );
+  }
+  linhas.push('Nada de "vou verificar e te retorno": ou você tem a informação, ou transfere.');
+  let texto = `LEMBRETE DAS REGRAS\n\n${linhas.join('\n')}`;
+  if (texto.length > 700) texto = `${texto.slice(0, 697).trimEnd()}...`;
+  return texto;
+}
+
 function secaoComoVender(spec: SpecV1): string {
   if (spec.agente.papel !== 'sdr') return '';
   const v = spec.vendas;
   const objetivo = v?.objetivo ?? 'agendar avaliacao';
   const blocos: string[] = [`Objetivo da conversa: ${OBJETIVO_DE_VENDA[objetivo]}.`];
+  if (promptPorEtapaAtivo(spec)) {
+    // E4.4: o roteiro, os gatilhos, as objeções e o fechamento chegam pela fase ativa.
+    blocos.push(
+      'O passo desta conversa (roteiro, gatilhos, objeções ou o cuidado com o que já foi marcado) vem no bloco <fase_ativa>, depois do histórico: siga-o.'
+    );
+    blocos.push('Nunca pressione: se a pessoa disser que não é o momento, aceite e deixe a porta aberta.');
+    return `COMO VENDER\n\n${blocos.join('\n\n')}`;
+  }
   const roteiro = v && v.roteiro.length > 0 ? v.roteiro : ROTEIRO_PADRAO;
   blocos.push(
     `Roteiro (siga o roteiro; pule a etapa cujo dado a pessoa já deu e, quando ela já trouxe o interesse, vá para a oferta):\n${numerada(roteiro.map(textoDaEtapa))}`

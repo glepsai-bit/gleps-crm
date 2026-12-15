@@ -421,6 +421,8 @@ export async function executarFerramentaDeAgenda(
       const { horarios, avisos } = await agendaService.consultarHorarios({
         accountId: ctx.accountId,
         agenda,
+        // E6.7: o MESMO relógio que interpretou "hoje"/"amanhã" calcula os horários.
+        agora: agoraDaConsulta,
         produtoId: servico.id,
         profissionalId: prof?.userId ?? null,
         periodo,

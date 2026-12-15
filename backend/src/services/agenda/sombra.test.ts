@@ -112,4 +112,14 @@ describe('calendarioSombra — o que o agente disse desde a reserva', () => {
     calendarioSombra.limpar('c1');
     expect(calendarioSombra.falasDesdeAReserva('c1', 'p-1')).toEqual([]);
   });
+
+  it('E6.7 — a memória gravada fica na conversa, por escopo, e some no limpar', () => {
+    calendarioSombra.gravarMemoria('c1', 'memoria', 'decisor', { v: 'sócia' });
+    calendarioSombra.gravarMemoria('c1', 'sessao', 'objecao', { v: 'preço' });
+    expect(calendarioSombra.memoria('c1', 'memoria')).toEqual({ decisor: { v: 'sócia' } });
+    expect(calendarioSombra.memoria('c1', 'sessao')).toEqual({ objecao: { v: 'preço' } });
+    expect(calendarioSombra.memoria('c2', 'memoria')).toEqual({});
+    calendarioSombra.limpar('c1');
+    expect(calendarioSombra.memoria('c1', 'memoria')).toEqual({});
+  });
 });

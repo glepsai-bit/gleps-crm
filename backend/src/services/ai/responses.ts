@@ -187,6 +187,10 @@ export async function chatResponses(
     body.text = { format: { type: 'json_schema', name: req.jsonSchema.name, schema: req.jsonSchema.schema, strict: schemaEhEstrito(req.jsonSchema.schema) } };
   }
 
+  if (req.verbosity && caps.aceitaVerbosity) {
+    body.text = { ...((body.text as Record<string, unknown> | undefined) ?? {}), verbosity: req.verbosity };
+  }
+
   const chamar = (b: Record<string, unknown>) =>
     client.responses.create(b as unknown as OpenAI.Responses.ResponseCreateParamsNonStreaming);
 

@@ -144,6 +144,11 @@ export interface EntradaDoEstado {
   valorJaInformado: 'sim' | 'não' | 'não se aplica';
 }
 
+/** A fase da conversa, calculada pelo código (E2.1): agendado > oferta > descoberta. */
+export function faseDoEstado(e: Pick<EntradaDoEstado, 'marcadas' | 'oferta' | 'pendente'>): 'descoberta' | 'oferta' | 'agendado' {
+  return e.marcadas.length > 0 ? 'agendado' : e.oferta.situacao === 'valida' || e.pendente ? 'oferta' : 'descoberta';
+}
+
 /**
  * O bloco <estado>: fatos que o CÓDIGO sabe, sem id e sem instrução. É
  * entregue depois do histórico (mensagem de sistema no fim), e não no prompt
@@ -152,7 +157,7 @@ export interface EntradaDoEstado {
  */
 export function formatarEstado(e: EntradaDoEstado): string {
   const { tz } = e;
-  const fase = e.marcadas.length > 0 ? 'agendado' : e.oferta.situacao === 'valida' || e.pendente ? 'oferta' : 'descoberta';
+  const fase = faseDoEstado(e);
 
   const linhas = ['<estado>', `fase: ${fase}`];
 

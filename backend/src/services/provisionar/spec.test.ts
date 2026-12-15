@@ -127,6 +127,7 @@ describe('spec v1.1 — campos novos com default (v1 continua aceito)', () => {
       janela: { inicio: '08:00', fim: '20:00' },
       mensagem: 'Oi {{nome}}, ficou alguma dúvida? Posso ajudar.',
       mensagens: [],
+      moverParaPerdido: false,
       aposHoras: 24,
       maxTentativas: 2,
     });

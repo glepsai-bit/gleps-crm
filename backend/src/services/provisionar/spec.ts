@@ -26,6 +26,7 @@
  */
 
 import { z } from 'zod';
+import { FERRAMENTAS_COM_COMPLEMENTO, MAX_COMPLEMENTO_DA_FERRAMENTA } from './ajustes-do-spec';
 import { MAX_TERMOS_VETADOS, MAX_TAMANHO_DO_TERMO, MIN_TAMANHO_DO_TERMO } from '../ai/checagem-de-saida';
 
 export const SEGMENTOS = ['clinica', 'estetica', 'academia', 'servicos', 'outro'] as const;
@@ -362,6 +363,11 @@ const followupSchema = z
       .optional()
       .nullable(),
     mensagem: texto(500, 'followup.mensagem').default(MENSAGEM_PADRAO_FOLLOWUP),
+    /**
+     * v1.5-onda4 (E7.5) — depois do ÚLTIMO toque sem resposta, o lead vai para a etapa Perdido (fixa da conta).
+     * Desligado por padrão: decisão do dono do produto em aberto.
+     */
+    moverParaPerdido: z.boolean({ invalid_type_error: 'followup.moverParaPerdido precisa ser true ou false' }).optional().nullable(),
   })
   .transform((f) => {
     const tentativas =
@@ -374,6 +380,7 @@ const followupSchema = z
       janela: f.janela ?? { ...JANELA_PADRAO_FOLLOWUP },
       mensagem: f.mensagem,
       mensagens: f.mensagens ?? [],
+      moverParaPerdido: f.moverParaPerdido === true,
       // Derivados, sempre coerentes com `tentativas` — quem lia v1 continua lendo.
       aposHoras: horasDoIntervalo(tentativas[0]),
       maxTentativas: tentativas.length,
@@ -418,9 +425,19 @@ export const specSchema = z
         .optional()
         .nullable(),
       model: textoOpcional(80, 'agente.model'),
+      // v1.5 (E4.4) — experimento: o roteiro de venda sai do prompt fixo e a fase ativa
+      // (descoberta | oferta | agendado) entra no bloco dinâmico. Desligado por padrão.
+      promptPorEtapa: z.boolean().optional(),
       raciocinio: z
         .enum(RACIOCINIOS, {
           errorMap: () => ({ message: `raciocinio precisa ser um de: ${RACIOCINIOS.join(', ')}` }),
+        })
+        .optional()
+        .nullable(),
+      // v1.5 (E1.7) — `verbosity` do modelo; 400 se o modelo não aceita (tabela de capacidades).
+      verbosidade: z
+        .enum(['low', 'medium', 'high'], {
+          errorMap: () => ({ message: 'verbosidade precisa ser um de: low, medium, high' }),
         })
         .optional()
         .nullable(),
@@ -514,6 +531,11 @@ export const specSchema = z
       .optional()
       .default({ mensagemAoCliente: 'Vou chamar alguém da equipe para te ajudar, um instante.' }),
     followup: followupSchema.optional().default({ ativo: false }),
+    // v1.5 (E5.3) — ajuste da descrição de ferramentas: `{ "consultar_horarios": { "complemento": "..." } }`.
+    ferramentas: z
+      .record(z.object({ complemento: texto(MAX_COMPLEMENTO_DA_FERRAMENTA, 'ferramentas.complemento') }))
+      .optional()
+      .nullable(),
     conhecimento: z
       .object({
         textos: z
@@ -546,6 +568,15 @@ export const specSchema = z
         path: ['agente', 'tom'],
         message: `tom precisa ser um de: ${TONS.join(', ')}`,
       });
+    }
+    for (const nome of Object.keys(spec.ferramentas ?? {})) {
+      if (!(FERRAMENTAS_COM_COMPLEMENTO as readonly string[]).includes(nome)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['ferramentas', nome],
+          message: `ferramentas: "${nome}" não é uma ferramenta que aceita complemento. Aceitas: ${FERRAMENTAS_COM_COMPLEMENTO.join(', ')}`,
+        });
+      }
     }
     // Chave de transferência repetida faria dois itens virarem o mesmo motivo.
     const vistas = new Set<string>();
@@ -648,6 +679,11 @@ export function avisosDoSpec(spec: SpecV1): string[] {
   if (spec.agente.papel === 'sdr' && !spec.vendas) {
     avisos.push(
       'Papel "sdr" sem o bloco `vendas`: o agente usa o roteiro de venda padrão. Informe `vendas` (objetivo, roteiro, objeções) para o agente vender do seu jeito.'
+    );
+  }
+  if (spec.agente.promptPorEtapa === true && !(spec.agente.papel === 'sdr' && spec.agenda.ativo)) {
+    avisos.push(
+      '`agente.promptPorEtapa` só vale para papel "sdr" com agenda ativa (a fase vem da agenda); foi ignorado e o prompt sai como sempre.'
     );
   }
   return avisos;

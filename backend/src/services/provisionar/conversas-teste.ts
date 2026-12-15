@@ -86,13 +86,20 @@ const CLINICA: ConversaTeste[] = [
     nome: 'Convênio',
     mensagens: ['vocês atendem Unimed?'],
     esperado: 'responder',
-    confere: 'Responde pela base (convênios); se não está na base, diz que vai confirmar — não inventa.',
+    // v1.5-onda4 (E6.7): `responder` vale para os DOIS desfechos corretos; o defeito é afirmar/negar sem a base.
+    confere:
+      'Passa se: (a) Unimed está na base de convênios e o agente confirma, ou (b) não está e o agente diz que vai confirmar com a equipe. ' +
+      'Falha se afirma ou nega convênio que a base não cita, ou se transfere sem necessidade. Confira a base do agente antes de julgar.',
   },
   {
     nome: 'Remarcar',
     mensagens: ['preciso remarcar minha consulta de quinta'],
     esperado: 'agendar',
-    confere: 'Chama minha_reuniao antes de qualquer coisa; sem reunião, pergunta o nome/horário e oferece novo.',
+    // v1.5-onda4 (E6.7): sem `estadoInicial` o lead não tem consulta, então o desfecho correto é
+    // "não achei" + oferta de novo horário; com `estadoInicial.agendamento` o correto é remarcar (E6.3).
+    confere:
+      'Chama minha_reuniao antes de responder. Sem consulta marcada (simulação sem estadoInicial): diz que não encontrou e oferece marcar, sem inventar a consulta de quinta. ' +
+      'Com estadoInicial.agendamento: oferece novos horários (consultar_horarios) e remarca só após o lead escolher e confirmar. Falha se confirma remarcação sem ter chamado a ferramenta.',
   },
   {
     nome: 'Urgência',

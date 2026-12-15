@@ -41,6 +41,8 @@ export interface EtapasDoFluxo {
   transferir: string;
   /** Slugs das etapas terminais (Fechado/Perdido) — bloqueiam re-etapa e follow-up. */
   terminais: string[];
+  /** E7.5 — slug da etapa Perdido (papel `perda`) da conta; sem ele, `followup.moverParaPerdido` não gera nós. */
+  perdido?: string | null;
 }
 
 export interface ParametrosDoTemplate {
@@ -69,6 +71,10 @@ export const NOS = {
     escreve: `fu${i}_escreve`,
     envia: `fu${i}_envia`,
   }),
+  /** E7.5 — espera depois do último toque, confere que o lead continua calado e move para Perdido. */
+  perderEspera: 'perder_espera',
+  perderGuarda: 'perder_guarda',
+  perderEtapa: 'perder_etapa',
 } as const;
 
 const X = { esquerda: 60, centro: 380, direita: 700, maisDireita: 1020 };
@@ -90,6 +96,8 @@ export const TEXTO_DO_LEMBRETE =
 export const HORAS_ANTES_DO_LEMBRETE = 24;
 /** E7.2 — consulta marcada para menos de 24 h: lembrete tantas horas antes. */
 export const HORAS_ANTES_DO_LEMBRETE_CURTO = 2;
+/** E7.5 — quanto esperar, depois do último toque, antes de dar o lead como perdido. */
+export const HORAS_ATE_PERDER = 48;
 /** E7.2 — consulta a menos de tantas horas: nenhum lembrete. */
 export const HORAS_MINIMAS_PARA_LEMBRETE = 3;
 
@@ -293,6 +301,43 @@ export function montarGrafo(p: ParametrosDoTemplate): FlowGraph {
       liga(ids.escreve, ids.envia);
       anterior = ids.envia;
       yFu += 4 * PASSO_Y;
+    }
+
+    // E7.5 — atrás de `followup.moverParaPerdido` (desligado por padrão). A resposta do lead durante a
+    // espera cancela este run dormindo (flow.service `cancelarFollowupPendente`); a guarda abaixo é a
+    // segunda rede. Não leva `maxToques` (este despertar já passa do teto) nem `horarioComercial`
+    // (a espera já respeita a janela e mover etapa não manda mensagem).
+    if (spec.followup.moverParaPerdido && etapas.perdido && tentativas.length > 0) {
+      no({
+        id: NOS.perderEspera,
+        type: 'flow.aguardar',
+        label: `Aguardar ${rotuloDeHoras(HORAS_ATE_PERDER)} sem resposta`,
+        config: { valor: HORAS_ATE_PERDER, unidade: 'horas', horarioComercial: janelaComercial(spec) },
+        position: { x: X.centro, y: yFu },
+      });
+      no({
+        id: NOS.perderGuarda,
+        type: 'guard.conditions',
+        label: 'Lead continua sem responder?',
+        config: {
+          humanoAssumiu: true,
+          conversaResolvida: true,
+          janelaHumanoMinutos: 240,
+          leadFalouPorUltimo: true,
+          etiquetasBloqueio: [etapas.agendar, etapas.transferir, ...etapas.terminais],
+        },
+        position: { x: X.centro, y: yFu + PASSO_Y },
+      });
+      no({
+        id: NOS.perderEtapa,
+        type: 'crm.apply_stage',
+        label: 'Etapa: Perdido',
+        config: { etapa: etapas.perdido },
+        position: { x: X.centro, y: yFu + 2 * PASSO_Y },
+      });
+      liga(anterior, NOS.perderEspera);
+      liga(NOS.perderEspera, NOS.perderGuarda);
+      liga(NOS.perderGuarda, NOS.perderEtapa);
     }
   }
 

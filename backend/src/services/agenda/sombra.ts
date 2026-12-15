@@ -57,6 +57,8 @@ interface EstadoDaConversa {
   falas: { produtoId: string; textos: string[] } | null;
   /** A última oferta de horários (a consulta nova substitui a anterior). */
   oferta: OfertaDaConversa | null;
+  /** E6.7 — o que `lembrar` guardou na conversa simulada, por escopo (`memoria` = contato, `sessao` = conversa). */
+  memoria: { memoria: Record<string, unknown>; sessao: Record<string, unknown> };
   tocadoEm: number;
 }
 
@@ -74,7 +76,7 @@ class CalendarioSombra {
     this.limparVencidos();
     let e = this.porChave.get(chave);
     if (!e) {
-      e = { pendente: null, marcada: null, falas: null, oferta: null, tocadoEm: Date.now() };
+      e = { pendente: null, marcada: null, falas: null, oferta: null, memoria: { memoria: {}, sessao: {} }, tocadoEm: Date.now() };
       this.porChave.set(chave, e);
     }
     e.tocadoEm = Date.now();
@@ -115,6 +117,16 @@ class CalendarioSombra {
 
   oferta(chave: string): OfertaDaConversa | null {
     return this.porChave.get(chave)?.oferta ?? null;
+  }
+
+  /** E6.7 — `lembrar` em sombra: grava na memória em RAM da conversa simulada (nada vai ao banco). */
+  gravarMemoria(chave: string, escopo: 'memoria' | 'sessao', campo: string, registro: unknown): void {
+    this.estado(chave).memoria[escopo][campo] = registro;
+  }
+
+  /** E6.7 — o que a conversa simulada já guardou; o simulador devolve isto ao agente no turno seguinte. */
+  memoria(chave: string, escopo: 'memoria' | 'sessao'): Record<string, unknown> {
+    return { ...(this.porChave.get(chave)?.memoria[escopo] ?? {}) };
   }
 
   pendente(chave: string): ReservaDaSombra | null {
