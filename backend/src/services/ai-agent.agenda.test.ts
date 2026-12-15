@@ -110,7 +110,8 @@ beforeEach(() => {
 });
 
 const toolsEnviadas = (n = 0) => (chatMock.mock.calls[n][0].tools ?? []) as { name: string }[];
-const systemEnviado = (n = 0) => chatMock.mock.calls[n][0].system as string;
+// E4.3: o system é só a parte fixa; o bloco dinâmico vai numa mensagem `system` depois do histórico.
+const systemEnviado = (n = 0) => (chatMock.mock.calls[n][0].system as string) + '\n' + ((chatMock.mock.calls[n][0].messages ?? []) as { role: string; content: string }[]).filter((m) => m.role === 'system').map((m) => m.content).join('\n');
 
 describe('que dia é hoje', () => {
   it('o prompt ganha o bloco AGORA no fuso da conta, sempre', async () => {
@@ -263,7 +264,7 @@ describe('o bloco <estado> da agenda', () => {
   /** O que o modelo recebeu como último bloco de sistema do histórico. */
   const estadoEnviado = (n = 0) => {
     const msgs = chatMock.mock.calls[n][0].messages as { role: string; content: string }[];
-    return msgs.filter((m) => m.role === 'system').at(-1)?.content ?? null;
+    return msgs.filter((m) => m.role === 'system' && m.content.startsWith('<estado>')).at(-1)?.content ?? null;
   };
 
   beforeEach(() => {
@@ -283,14 +284,17 @@ describe('o bloco <estado> da agenda', () => {
       ],
     });
     const msgs = chatMock.mock.calls[0][0].messages as { role: string; content: string }[];
-    expect(msgs.map((m) => m.role)).toEqual(['user', 'assistant', 'user', 'system']);
-    expect(msgs[3].content.startsWith('<estado>')).toBe(true);
-    expect(systemEnviado()).not.toContain('<estado>');
-    expect(systemEnviado()).not.toContain('RESERVA PENDENTE');
-    expect(systemEnviado()).not.toContain('CONSULTA MARCADA');
-    expect(systemEnviado()).not.toContain('chame agendar (sem id)');
+    // E4.3: depois da fala do lead vêm o bloco dinâmico (AGORA, memória…) e, por último, o <estado>.
+    expect(msgs.map((m) => m.role)).toEqual(['user', 'assistant', 'user', 'system', 'system']);
+    expect(msgs[3].content.startsWith('AGORA')).toBe(true);
+    expect(msgs[4].content.startsWith('<estado>')).toBe(true);
+    const fixo = chatMock.mock.calls[0][0].system as string;
+    expect(fixo).not.toContain('<estado>');
+    expect(fixo).not.toContain('RESERVA PENDENTE');
+    expect(fixo).not.toContain('CONSULTA MARCADA');
+    expect(fixo).not.toContain('chame agendar (sem id)');
     // O relatório devolve exatamente o texto que o modelo leu.
-    expect(r.estado).toBe(msgs[3].content);
+    expect(r.estado).toBe(msgs[4].content);
   });
 
   it('descoberta: sem oferta, reserva nem marcação', async () => {

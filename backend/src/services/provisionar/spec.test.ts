@@ -15,6 +15,7 @@ import {
   etapasDoSpec,
   servicosAgendaveis,
   horasDoIntervalo,
+  avisosDoSpec,
   MAX_SERVICOS,
   MAX_FAQ,
 } from './spec';
@@ -246,7 +247,7 @@ describe('spec v1.1 — erros dos campos novos, em português e com caminho', ()
 describe('spec v1 — erros clássicos, cada um com mensagem em português e caminho', () => {
   it('1. versao diferente de 1 / 1.1', () => {
     const e = erros({ ...SPEC_MINIMO, versao: 2 });
-    expect(e[0]).toEqual({ caminho: 'versao', mensagem: 'versao precisa ser 1 ou 1.1' });
+    expect(e[0]).toEqual({ caminho: 'versao', mensagem: 'versao precisa ser 1, 1.1 ou 1.2' });
   });
 
   it('2. negocio.nome ausente', () => {
@@ -338,7 +339,7 @@ describe('spec v1 — erros clássicos, cada um com mensagem em português e cam
 
   it('12. mensagem própria em português vence a rede de segurança (negocio.nome, versao)', () => {
     const e = erros({ negocio: { segmento: 'clinica', sobre: 'x' }, agente: { nome: 'A', tom: 'direto' } });
-    expect(e).toContainEqual({ caminho: 'versao', mensagem: 'versao precisa ser 1 ou 1.1' });
+    expect(e).toContainEqual({ caminho: 'versao', mensagem: 'versao precisa ser 1, 1.1 ou 1.2' });
     expect(e).toContainEqual({ caminho: 'negocio.nome', mensagem: 'negocio.nome é obrigatório' });
     expect(e.map((x) => x.mensagem)).not.toContain('Required');
   });
@@ -376,5 +377,78 @@ describe('regras.nuncaDizer — termos vetados pelo cliente', () => {
       caminho: 'regras.nuncaDizer',
       mensagem: 'regras.nuncaDizer precisa ser uma lista de termos',
     });
+  });
+});
+
+describe('spec v1.2 (E5.1/E5.2) — campos aditivos', () => {
+  const v12 = (extra: Record<string, unknown>) => ({ ...SPEC_MINIMO, versao: 1.2, ...extra });
+
+  it('v1 e v1.1 continuam válidos e sem os campos novos preenchidos', () => {
+    for (const spec of [SPEC_MINIMO, SPEC_CLINICA, SPEC_SDR]) {
+      const s = validarSpec(spec);
+      expect(s.exemplos).toEqual([]);
+      expect(s.naoAtende).toEqual([]);
+      expect(s.agente.persona ?? null).toBeNull();
+      expect(s.politicas ?? null).toBeNull();
+    }
+    expect(validarSpec(v12({})).versao).toBe(1.2);
+    expect(validarSpec({ ...SPEC_MINIMO, versao: '1.2' }).versao).toBe(1.2);
+  });
+
+  it('persona: com persona o tom deixa de ser obrigatório (sem persona e sem tom continua erro)', () => {
+    const s = validarSpec(v12({ agente: { nome: 'Léo', persona: { personalidade: 'calma', tom: 'leve' } } }));
+    expect(s.agente.persona).toEqual({ personalidade: 'calma', tom: 'leve', tamanho: null, variedade: null });
+    expect(s.agente.tom).toBe('acolhedor');
+    expect(erros({ ...SPEC_MINIMO, agente: { nome: 'Léo' } })[0].caminho).toBe('agente.tom');
+    expect(erros(v12({ agente: { nome: 'Léo', persona: { personalidade: 'x'.repeat(501) } } }))[0]).toEqual({
+      caminho: 'agente.persona.personalidade',
+      mensagem: 'persona.personalidade passa de 500 caracteres',
+    });
+  });
+
+  it('exemplos: até 5, até 800 caracteres por item', () => {
+    const ex = { caso: 'preço', dialogo: [{ lead: 'quanto custa?', agente: 'Depende; posso te explicar.' }] };
+    expect(validarSpec(v12({ exemplos: [ex] })).exemplos).toHaveLength(1);
+    expect(erros(v12({ exemplos: Array.from({ length: 6 }, () => ex) }))[0].mensagem).toBe('exemplos: no máximo 5');
+    const grande = { caso: 'x', dialogo: [{ lead: 'a'.repeat(400), agente: 'b'.repeat(400) }, { lead: 'c', agente: 'd' }] };
+    expect(erros(v12({ exemplos: [grande] }))[0].mensagem).toContain('cada exemplo passa de 800 caracteres');
+  });
+
+  it('naoAtende: até 5 itens com situacao e resposta', () => {
+    expect(validarSpec(v12({ naoAtende: [{ situacao: 'quer emprego', resposta: 'Mande o currículo por e-mail.' }] })).naoAtende).toHaveLength(1);
+    expect(erros(v12({ naoAtende: Array.from({ length: 6 }, () => ({ situacao: 'a', resposta: 'b' })) }))[0].mensagem).toBe('naoAtende: no máximo 5');
+  });
+
+  it('vendas.roteiro aceita string e objeto estruturado, misturados', () => {
+    const s = validarSpec({
+      ...SPEC_SDR,
+      versao: 1.2,
+      vendas: { roteiro: ['Descobrir', { etapa: 'Oferta', objetivo: 'Propor a avaliação', saiQuando: 'aceitou', pulaSe: 'já pediu' }] },
+    });
+    expect(s.vendas?.roteiro[0]).toBe('Descobrir');
+    expect(s.vendas?.roteiro[1]).toMatchObject({ etapa: 'Oferta', saiQuando: 'aceitou' });
+  });
+
+  it('sempreTransferir: string ou { chave, texto } ("quando" é sinônimo); chave reservada, repetida ou inválida é erro', () => {
+    const s = validarSpec(v12({ regras: { sempreTransferir: ['urgência', { chave: 'cobranca', texto: 'cobrança' }, { chave: 'garantia', quando: 'garantia' }] } }));
+    expect(s.regras.sempreTransferir).toEqual(['urgência', { chave: 'cobranca', texto: 'cobrança' }, { chave: 'garantia', texto: 'garantia' }]);
+    expect(erros(v12({ regras: { sempreTransferir: [{ chave: 'fora_do_escopo', texto: 'x' }] } }))[0].mensagem).toContain('reservada');
+    expect(erros(v12({ regras: { sempreTransferir: [{ chave: 'item_2', texto: 'x' }] } }))[0].mensagem).toContain('reservada');
+    expect(erros(v12({ regras: { sempreTransferir: [{ chave: 'Com Espaço', texto: 'x' }] } }))[0].caminho).toContain('chave');
+    expect(
+      erros(v12({ regras: { sempreTransferir: [{ chave: 'a', texto: 'x' }, { chave: 'a', texto: 'y' }] } })).some((e) => e.mensagem.includes('mais de uma vez'))
+    ).toBe(true);
+  });
+
+  it('politicas.preco: modo fechado, frasePivo e motivo', () => {
+    const s = validarSpec(v12({ politicas: { preco: { modo: 'so_da_etapa_agendada', frasePivo: 'Na avaliação a doutora passa o valor.' } } }));
+    expect(s.politicas?.preco?.modo).toBe('so_da_etapa_agendada');
+    expect(erros(v12({ politicas: { preco: { modo: 'talvez' } } }))[0].mensagem).toContain('informar, faixa, so_da_etapa_agendada, nunca');
+  });
+
+  it('avisosDoSpec: papel sdr sem vendas avisa (nunca 400)', () => {
+    const sdrSemVendas = validarSpec({ ...SPEC_MINIMO, agente: { ...SPEC_MINIMO.agente, papel: 'sdr' } });
+    expect(avisosDoSpec(sdrSemVendas)[0]).toContain('sem o bloco `vendas`');
+    expect(avisosDoSpec(validarSpec(SPEC_SDR))).toEqual([]);
   });
 });

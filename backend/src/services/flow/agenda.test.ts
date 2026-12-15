@@ -212,13 +212,13 @@ describe('Aguardar até X horas antes da reunião', () => {
     expect((r.vars as Record<string, unknown>).agenda).toMatchObject({ inicio: novaHora.toISOString() });
   });
 
-  it('já é hora (ou a reunião é daqui a pouco): segue direto pro lembrete', async () => {
+  it('reunião daqui a 1 h (E7.2): sem lembrete — não lembra de algo que está para começar', async () => {
     const daquiA1Hora = new Date(Date.now() + 3_600_000);
     estadoDaReuniaoMock.mockResolvedValue({ status: 'scheduled', inicio: daquiA1Hora, fim: null });
     const r = await aguardar.execute(no(24), ctx({ vars: { agenda: reuniao({ inicio: daquiA1Hora.toISOString() }) } }));
     expect(r.sleep).toBeUndefined();
-    expect(r.stop).toBeFalsy();
-    expect(r.output).toMatchObject({ seguiu: 'ja_era_hora' });
+    expect(r.stop).toBe(true);
+    expect(r.stopReason).toBe('sem_lembrete_antecedencia_curta');
   });
 
   it('no simulador não dorme: o passo diz que pulou e quanto tempo seria', async () => {

@@ -118,7 +118,7 @@ describe('as definições', () => {
   it('ETAPA G: consultar_horarios pede dia/período/horário desejado; agendar não exige id e explica a reserva pendente', async () => {
     const { tools } = await definicoesDasFerramentasDeAgenda('acc-1', AGENDA);
     const consultar = tools[0].parameters as { properties: Record<string, { enum?: string[] }>; required: string[] };
-    expect(Object.keys(consultar.properties)).toEqual(['servico', 'profissional', 'dia', 'periodo', 'horario_desejado', 'a_partir_de', 'quantidade']);
+    expect(Object.keys(consultar.properties)).toEqual(['servico', 'profissional', 'quando', 'dia', 'periodo', 'horario_desejado', 'a_partir_de', 'quantidade']);
     expect(consultar.properties.quantidade).toMatchObject({ type: 'integer', minimum: 1, maximum: 3 });
     expect(consultar.properties.periodo.enum).toEqual(['manha', 'tarde', 'noite', 'qualquer']);
     expect(consultar.required).toEqual(['servico']);
@@ -761,5 +761,98 @@ describe('E2.6 — a recusa de reserva anterior à última consulta', () => {
       'NÃO marquei: a reserva pendente (terça-feira, 22/12 às 08:00) é anterior à última consulta. Reserve o horário novo ou confirme com o lead qual dos dois ele quer.'
     );
     expect(c.efeitos.agendou).toBeUndefined();
+  });
+});
+
+describe('E2.7 — consultar_horarios com `quando`', () => {
+  // Quarta-feira 16/12/2026, 10:00 em São Paulo. Marina atende seg–sex 09:00–12:00 e 13:00–18:00.
+  const AGORA = new Date('2026-12-16T13:00:00Z');
+  const SEMANA = [1, 2, 3, 4, 5].reduce<Record<string, { inicio: string; fim: string }[]>>(
+    (o, d) => ({ ...o, [String(d)]: [{ inicio: '09:00', fim: '12:00' }, { inicio: '13:00', fim: '18:00' }] }),
+    {}
+  );
+  const livre = [{ id: 'h1', profissionalId: 'u-marina', profissional: 'Dra. Marina', inicio: new Date(), fim: new Date(), rotulo: 'quinta-feira, 17/12 às 14:00' }];
+
+  const preparar = async () => {
+    agendaMock.catalogoDoAgente.mockResolvedValue({
+      ...catalogo(),
+      profissionais: [{ ...catalogo().profissionais[0], horarios: SEMANA }],
+    });
+    agendaMock.consultarHorarios.mockResolvedValue({ horarios: livre, avisos: [] });
+    const { catalogo: cat } = await definicoesDasFerramentasDeAgenda('acc-1', AGENDA);
+    const consultar = async (args: Record<string, unknown>) => {
+      agendaMock.consultarHorarios.mockClear();
+      const saida = await executarFerramentaDeAgenda('consultar_horarios', { servico: 'Botox', ...args }, ctx({ agora: AGORA }), AGENDA, cat);
+      return { saida, chamada: agendaMock.consultarHorarios.mock.calls[0]?.[0] };
+    };
+    return consultar;
+  };
+
+  it('a ferramenta declara `quando` e a descrição manda copiar as palavras do lead', async () => {
+    const { tools } = await definicoesDasFerramentasDeAgenda('acc-1', AGENDA);
+    const t = tools.find((x) => x.name === 'consultar_horarios')!;
+    expect(Object.keys((t.parameters as { properties: object }).properties)).toContain('quando');
+    expect(t.description).toMatch(/`quando`/);
+  });
+
+  it('"quinta depois do almoço" vira dia, período e horário (o código converte, com o relógio e o fuso da conta)', async () => {
+    const consultar = await preparar();
+    const { saida, chamada } = await consultar({ quando: 'quinta depois do almoço' });
+    expect(chamada).toMatchObject({ dia: '2026-12-17', periodo: 'tarde', horarioDesejado: '13:00', de: null });
+    expect(saida).not.toContain('fora_do_expediente');
+    expect(saida).toContain('1. quinta-feira, 17/12 às 14:00');
+  });
+
+  it('`quando` vence o que o modelo traduziu errado; a correção do lead vence o dia dito antes', async () => {
+    const consultar = await preparar();
+    const a = await consultar({ quando: 'amanhã', dia: '2026-12-25', periodo: 'noite' });
+    expect(a.chamada).toMatchObject({ dia: '2026-12-17', periodo: 'noite' }); // o período que `quando` não disse continua o do campo
+    const b = await consultar({ quando: 'terça de manhã, na verdade quinta' });
+    expect(b.chamada).toMatchObject({ dia: '2026-12-17', periodo: 'manha' });
+  });
+
+  it('"semana que vem" vira a_partir_de (segunda 21/12 00:00 em SP = 03:00Z)', async () => {
+    const consultar = await preparar();
+    const { chamada } = await consultar({ quando: 'semana que vem' });
+    expect(chamada.dia).toBeNull();
+    expect(chamada.de.toISOString()).toBe('2026-12-21T03:00:00.000Z');
+  });
+
+  it('sábado (sem atendimento): fora_do_expediente com o motivo, e a consulta segue para os horários dentro', async () => {
+    const consultar = await preparar();
+    const { saida, chamada } = await consultar({ quando: 'sábado de manhã' });
+    expect(chamada).toMatchObject({ dia: '2026-12-19', periodo: 'manha' });
+    expect(saida).toMatch(/^fora_do_expediente: true \(sábado, 19\/12 sem atendimento\)/);
+    expect(saida).toContain('1. quinta-feira, 17/12 às 14:00');
+    expect(saida).not.toMatch(/Ofereça|Diga ao lead|Pergunte/);
+  });
+
+  it('hora fora das faixas e período sem faixa também são fora_do_expediente', async () => {
+    const consultar = await preparar();
+    const tarde = await consultar({ quando: 'sexta às 22h' });
+    expect(tarde.saida).toContain('fora_do_expediente: true (22:00 fora do expediente de sexta, 18/12: 09:00–12:00, 13:00–18:00)');
+    const noite = await consultar({ quando: 'sexta à noite' });
+    expect(noite.saida).toContain('fora_do_expediente: true (noite fora do expediente de sexta, 18/12');
+    const dentro = await consultar({ quando: 'sexta às 15h' });
+    expect(dentro.saida).not.toContain('fora_do_expediente');
+    const meioDia = await consultar({ quando: 'sexta ao meio-dia' }); // 12:00 está no intervalo entre as faixas
+    expect(meioDia.saida).toContain('12:00 fora do expediente');
+  });
+
+  it('o que não entende volta como frase, sem consultar; sem `quando` o comportamento é o de antes', async () => {
+    const consultar = await preparar();
+    const { saida, chamada } = await consultar({ quando: 'quando der' });
+    expect(saida).toMatch(/Não entendi o "quando" "quando der"/);
+    expect(chamada).toBeUndefined();
+    const velho = await consultar({ dia: 'amanhã' });
+    expect(velho.chamada.dia).toBe('2026-12-17');
+    expect(velho.saida).not.toContain('fora_do_expediente');
+  });
+
+  it('agenda sem horários cadastrados: não há o que comparar, a linha não aparece', async () => {
+    agendaMock.consultarHorarios.mockResolvedValue({ horarios: livre, avisos: [] });
+    const { catalogo: cat } = await definicoesDasFerramentasDeAgenda('acc-1', AGENDA); // horarios: {}
+    const saida = await executarFerramentaDeAgenda('consultar_horarios', { servico: 'Botox', quando: 'sábado' }, ctx({ agora: AGORA }), AGENDA, cat);
+    expect(saida).not.toContain('fora_do_expediente');
   });
 });

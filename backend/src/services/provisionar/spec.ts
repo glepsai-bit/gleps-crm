@@ -16,6 +16,11 @@
  *   `followup.mensagens` — `aposHoras`/`maxTentativas` seguem aceitos e viram
  *   tentativas iguais.
  *
+ * v1.2 (onda 3, E5) é ADITIVA como a v1.1: spec v1/v1.1 passa igual e gera o
+ * mesmo conteúdo de prompt. Campos novos, todos opcionais: `agente.persona`,
+ * `exemplos[]`, `naoAtende[]`, `vendas.roteiro[]` com objetos,
+ * `regras.sempreTransferir[]` com `{ chave, texto }` e `politicas.preco`.
+ *
  * Toda mensagem de erro em português, porque quem lê é o operador montando o
  * JSON — e a mensagem do zod volta no 400 como `field — message`.
  */
@@ -50,6 +55,16 @@ export const MAX_TEXTOS = 60;
 export const MAX_ROTEIRO = 12;
 export const MAX_OBJECOES = 20;
 export const MAX_TENTATIVAS = 5;
+export const MAX_EXEMPLOS = 5;
+export const MAX_NAO_ATENDE = 5;
+export const MAX_CHARS_POR_EXEMPLO = 800;
+
+/** v1.2 — como a política de preço limita o que o agente diz. */
+export const MODOS_DE_PRECO = ['informar', 'faixa', 'so_da_etapa_agendada', 'nunca'] as const;
+export type ModoDePreco = (typeof MODOS_DE_PRECO)[number];
+
+/** v1.2 — chaves que o motor já usa em `motivo_transferencia`; o cliente não as reaproveita. */
+const CHAVES_RESERVADAS = ['fora_do_escopo', 'modelo_indisponivel', 'erro_modelo', 'verificador'];
 export const JANELA_PADRAO_FOLLOWUP = { inicio: '08:00', fim: '20:00' } as const;
 
 const texto = (max: number, nome: string) =>
@@ -165,6 +180,15 @@ const listaDeTermosVetados = () =>
     .optional()
     .default([]);
 
+/** v1.2 — etapa do roteiro com o que o agente precisa para pular, sair e exemplificar. */
+const etapaEstruturadaSchema = z.object({
+  etapa: texto(80, 'etapa do roteiro'),
+  objetivo: texto(300, 'objetivo da etapa'),
+  exemplo: textoOpcional(300, 'exemplo da etapa'),
+  saiQuando: textoOpcional(200, 'saiQuando da etapa'),
+  pulaSe: textoOpcional(200, 'pulaSe da etapa'),
+});
+
 /** v1.1 — o bloco de vendas (só com `agente.papel: "sdr"`). */
 const vendasSchema = z.object({
   objetivo: z
@@ -173,8 +197,9 @@ const vendasSchema = z.object({
     })
     .optional()
     .default('agendar avaliacao'),
+  // v1.2 — string (como sempre) OU objeto estruturado; os dois podem se misturar.
   roteiro: z
-    .array(texto(300, 'etapa do roteiro'))
+    .array(z.union([texto(300, 'etapa do roteiro'), etapaEstruturadaSchema]))
     .max(MAX_ROTEIRO, `vendas.roteiro: no máximo ${MAX_ROTEIRO} etapas`)
     .optional()
     .default([]),
@@ -185,6 +210,87 @@ const vendasSchema = z.object({
     .default([]),
   gatilhos: listaDeTextos(12, 200, 'gatilho'),
   fechamento: textoOpcional(500, 'vendas.fechamento'),
+});
+
+/** v1.2 — a persona sai de `regras.limites`: tem seção própria no prompt. */
+const personaSchema = z
+  .object({
+    personalidade: textoOpcional(500, 'persona.personalidade'),
+    tom: textoOpcional(400, 'persona.tom'),
+    tamanho: textoOpcional(200, 'persona.tamanho'),
+    variedade: textoOpcional(300, 'persona.variedade'),
+  })
+  .transform((p) => ({
+    personalidade: p.personalidade?.trim() || null,
+    tom: p.tom?.trim() || null,
+    tamanho: p.tamanho?.trim() || null,
+    variedade: p.variedade?.trim() || null,
+  }));
+
+const exemploSchema = z
+  .object({
+    caso: texto(60, 'caso do exemplo'),
+    dialogo: z
+      .array(z.object({ lead: texto(400, 'fala do lead'), agente: texto(400, 'fala do agente') }), {
+        required_error: 'dialogo do exemplo é obrigatório',
+      })
+      .min(1, 'dialogo precisa ter ao menos uma troca (lead e agente)')
+      .max(6, 'dialogo: no máximo 6 trocas'),
+  })
+  .superRefine((e, ctx) => {
+    const total = e.caso.length + e.dialogo.reduce((n, d) => n + d.lead.length + d.agente.length, 0);
+    if (total > MAX_CHARS_POR_EXEMPLO) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: `cada exemplo passa de ${MAX_CHARS_POR_EXEMPLO} caracteres (tem ${total}); encurte o diálogo`,
+      });
+    }
+  });
+
+const naoAtendeSchema = z.object({
+  situacao: texto(200, 'situacao de naoAtende'),
+  resposta: texto(300, 'resposta de naoAtende'),
+});
+
+/** v1.2 — item de `sempreTransferir`: texto, ou `{ chave, texto }` (`quando` é aceito como sinônimo de `texto`). */
+const itemSempreTransferirTexto = texto(200, 'item de sempreTransferir');
+const itemSempreTransferirObjeto = z
+  .object({
+    chave: z
+      .string({ required_error: 'chave é obrigatória' })
+      .trim()
+      .regex(/^[a-z][a-z0-9_]{0,39}$/, 'chave precisa ser minúscula, sem espaço, começando por letra (ex.: cobranca)'),
+    texto: textoOpcional(200, 'texto da regra de transferência'),
+    quando: textoOpcional(200, 'quando da regra de transferência'),
+  })
+  .superRefine((o, ctx) => {
+    if (!o.texto?.trim() && !o.quando?.trim()) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['texto'], message: 'informe o texto da regra de transferência' });
+    }
+    if (CHAVES_RESERVADAS.includes(o.chave) || /^item_\d+$/.test(o.chave)) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['chave'], message: `a chave "${o.chave}" é reservada; escolha outra` });
+    }
+  })
+  .transform((o) => ({ chave: o.chave, texto: (o.texto?.trim() || o.quando?.trim()) as string }));
+
+// Não é `z.union`: ele esconde o motivo atrás de "Invalid input".
+const itemSempreTransferirSchema = z.any().transform((v, ctx): string | { chave: string; texto: string } => {
+  const r =
+    typeof v === 'string' ? itemSempreTransferirTexto.safeParse(v) : itemSempreTransferirObjeto.safeParse(v);
+  if (!r.success) {
+    for (const i of r.error.issues) ctx.addIssue({ ...i });
+    return z.NEVER;
+  }
+  return r.data;
+});
+
+/** v1.2 — política de preço. */
+const politicaDePrecoSchema = z.object({
+  modo: z.enum(MODOS_DE_PRECO, {
+    errorMap: () => ({ message: `politicas.preco.modo precisa ser um de: ${MODOS_DE_PRECO.join(', ')}` }),
+  }),
+  frasePivo: textoOpcional(300, 'politicas.preco.frasePivo'),
+  motivo: textoOpcional(300, 'politicas.preco.motivo'),
 });
 
 // ---- Follow-up v1.1: intervalos por toque + compatibilidade com v1 ----
@@ -277,10 +383,10 @@ const followupSchema = z
 export const specSchema = z
   .object({
     versao: z
-      .union([z.literal(1), z.literal(1.1), z.literal('1.1')], {
-        errorMap: () => ({ message: 'versao precisa ser 1 ou 1.1' }),
+      .union([z.literal(1), z.literal(1.1), z.literal('1.1'), z.literal(1.2), z.literal('1.2')], {
+        errorMap: () => ({ message: 'versao precisa ser 1, 1.1 ou 1.2' }),
       })
-      .transform((v) => (v === '1.1' ? 1.1 : v)),
+      .transform((v) => (v === '1.1' ? 1.1 : v === '1.2' ? 1.2 : v)),
     negocio: z.object({
       nome: texto(120, 'negocio.nome'),
       segmento: z.enum(SEGMENTOS, {
@@ -293,9 +399,13 @@ export const specSchema = z
     }),
     agente: z.object({
       nome: texto(60, 'agente.nome'),
-      tom: z.enum(TONS, {
-        errorMap: () => ({ message: `tom precisa ser um de: ${TONS.join(', ')}` }),
-      }),
+      // v1.2 — com `persona`, o tom não é obrigatório (e é ignorado no prompt).
+      tom: z
+        .enum(TONS, {
+          errorMap: () => ({ message: `tom precisa ser um de: ${TONS.join(', ')}` }),
+        })
+        .optional(),
+      persona: personaSchema.optional().nullable(),
       papel: z
         .enum(PAPEIS, { errorMap: () => ({ message: `papel precisa ser um de: ${PAPEIS.join(', ')}` }) })
         .optional()
@@ -329,7 +439,13 @@ export const specSchema = z
         fuso: textoOpcional(60, 'agenda.fuso'),
         horarios: z.array(horarioSchema).max(14, 'agenda.horarios: no máximo 14 faixas').optional().default([]),
         profissionais: z
-          .array(z.object({ email: z.string().trim().email('e-mail do profissional inválido') }))
+          .array(
+            z.object({
+              email: z.string().trim().email('e-mail do profissional inválido'),
+              // E7.3 — como o lead lê o nome no lembrete ("Dra. Natiele"); ausente = nome do usuário.
+              nomeExibicao: textoOpcional(120, 'agenda.profissionais[].nomeExibicao'),
+            })
+          )
           .max(50, 'agenda.profissionais: no máximo 50')
           .optional()
           .default([]),
@@ -359,7 +475,11 @@ export const specSchema = z
     regras: z
       .object({
         nuncaResponder: listaDeTextos(30, 200, 'item de nuncaResponder'),
-        sempreTransferir: listaDeTextos(30, 200, 'item de sempreTransferir'),
+        sempreTransferir: z
+          .array(itemSempreTransferirSchema)
+          .max(30, 'item de sempreTransferir: no máximo 30 itens')
+          .optional()
+          .default([]),
         limites: listaDeTextos(30, 300, 'limite'),
         linksUteis: z.array(linkSchema).max(20, 'linksUteis: no máximo 20').optional().default([]),
         // 02/12 — termos que o cliente vetou ("gratuita", "sem compromisso").
@@ -370,6 +490,13 @@ export const specSchema = z
       })
       .optional()
       .default({ nuncaResponder: [], sempreTransferir: [], limites: [], linksUteis: [], nuncaDizer: [] }),
+    // v1.2 — o que antes ia para `regras.limites`.
+    exemplos: z.array(exemploSchema).max(MAX_EXEMPLOS, `exemplos: no máximo ${MAX_EXEMPLOS}`).optional().default([]),
+    naoAtende: z.array(naoAtendeSchema).max(MAX_NAO_ATENDE, `naoAtende: no máximo ${MAX_NAO_ATENDE}`).optional().default([]),
+    politicas: z
+      .object({ preco: politicaDePrecoSchema.optional().nullable() })
+      .optional()
+      .nullable(),
     funil: z
       .object({
         etapaAoAtender: texto(100, 'funil.etapaAoAtender').default('Em atendimento'),
@@ -413,8 +540,28 @@ export const specSchema = z
         message: 'vendas só é aceito com agente.papel = "sdr" (o padrão é "recepcao")',
       });
     }
+    if (!spec.agente?.tom && !spec.agente?.persona) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['agente', 'tom'],
+        message: `tom precisa ser um de: ${TONS.join(', ')}`,
+      });
+    }
+    // Chave de transferência repetida faria dois itens virarem o mesmo motivo.
+    const vistas = new Set<string>();
+    spec.regras?.sempreTransferir?.forEach((item, i) => {
+      if (typeof item === 'string') return;
+      if (vistas.has(item.chave)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['regras', 'sempreTransferir', i, 'chave'],
+          message: `a chave "${item.chave}" aparece mais de uma vez`,
+        });
+      }
+      vistas.add(item.chave);
+    });
   })
-  .transform((spec) => resolverExigirReserva(spec));
+  .transform((spec) => resolverExigirReserva({ ...spec, agente: { ...spec.agente, tom: spec.agente.tom ?? ('acolhedor' as Tom) } }));
 
 /**
  * `agenda.exigirReserva` efetivo: o que o spec disse (true/false) ou, ausente,
@@ -485,4 +632,23 @@ export function servicosAgendaveis(spec: SpecV1): (SpecV1['servicos'][number] & 
   return spec.servicos.filter(
     (s): s is SpecV1['servicos'][number] & { duracaoMinutos: number } => s.agendavel && s.duracaoMinutos != null
   );
+}
+
+/** O texto do item de `sempreTransferir`, venha como string ou como `{ chave, texto }`. */
+export function textoDaRegraDeTransferencia(item: string | { chave: string; texto: string }): string {
+  return typeof item === 'string' ? item : item.texto;
+}
+
+/**
+ * Avisos (nunca 400) sobre o spec: o que o provisionamento aceita, mas que
+ * provavelmente não é o que o operador queria.
+ */
+export function avisosDoSpec(spec: SpecV1): string[] {
+  const avisos: string[] = [];
+  if (spec.agente.papel === 'sdr' && !spec.vendas) {
+    avisos.push(
+      'Papel "sdr" sem o bloco `vendas`: o agente usa o roteiro de venda padrão. Informe `vendas` (objetivo, roteiro, objeções) para o agente vender do seu jeito.'
+    );
+  }
+  return avisos;
 }

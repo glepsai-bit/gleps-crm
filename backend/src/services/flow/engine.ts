@@ -259,7 +259,10 @@ export async function executeRun(params: {
       if (r.sleep) {
         // Guarda o PRÓXIMO nó, não este: ao acordar, a espera já aconteceu.
         // Sem saída, dormir não teria sentido — não há o que retomar.
-        if (!proximo) {
+        // Exceção: `retomarAqui` acorda no PRÓPRIO bloco (lembrete; toque de
+        // follow-up adiado no envio), então não precisa de saída — o último toque
+        // da cadência não tem próximo nó e ainda assim pode adiar.
+        if (!proximo && !r.sleep.retomarAqui) {
           stopReason = 'espera_sem_saida';
           break;
         }
@@ -272,7 +275,7 @@ export async function executeRun(params: {
           sleepUntil: r.sleep.until,
           // `retomarAqui`: o lembrete de reunião acorda NO PRÓPRIO bloco pra
           // conferir se a reunião ainda existe antes de seguir.
-          resumeNodeId: r.sleep.retomarAqui ? node.id : proximo.id,
+          resumeNodeId: r.sleep.retomarAqui || !proximo ? node.id : proximo.id,
         };
       }
 

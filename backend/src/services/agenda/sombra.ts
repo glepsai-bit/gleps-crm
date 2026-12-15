@@ -141,6 +141,29 @@ class CalendarioSombra {
     this.estado(chave).marcada = null;
   }
 
+  /**
+   * E6.3 — o estado de PARTIDA de uma conversa simulada (antes do primeiro turno):
+   * consulta já marcada, reserva pendente (com o que o agente já disse sobre o valor) e/ou oferta vigente.
+   */
+  semear(
+    chave: string,
+    inicial: {
+      marcada?: HorarioDaSombra | null;
+      pendente?: ReservaDaSombra | null;
+      /** Falas do agente desde a reserva (ex.: a que informa o valor); só vale com `pendente`. */
+      falas?: string[];
+      oferta?: OfertaDaConversa | null;
+    }
+  ): void {
+    const e = this.estado(chave);
+    if (inicial.marcada) e.marcada = inicial.marcada;
+    if (inicial.pendente) {
+      e.pendente = inicial.pendente;
+      e.falas = { produtoId: inicial.pendente.produtoId, textos: (inicial.falas ?? []).slice(-MAXIMO_DE_FALAS) };
+    }
+    if (inicial.oferta) e.oferta = inicial.oferta;
+  }
+
   /** Fim da conversa simulada: nada dela precisa ficar. */
   limpar(chave: string): void {
     this.porChave.delete(chave);

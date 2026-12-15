@@ -9,6 +9,7 @@
  */
 
 import type { AiAgent } from '@prisma/client';
+import { FOLLOWUP_PROMPT_HINT } from './flow/followup-graph';
 import { autoriaDaMemoria, valorDaMemoria, semExpiradas } from './ai/memoria';
 
 export { autoriaDaMemoria, valorDaMemoria };
@@ -53,7 +54,8 @@ import {
   conferirDecisao,
   schemaPedeMotivoDeTransferencia,
   MOTIVO_INTERNO_VERIFICADOR,
-  REGRAS_DE_EFEITO,
+  REGRAS_COM_FERRAMENTA,
+  fraseCitaFerramenta,
   verificarFala,
   efeitosDoTurno,
   valoresPermitidosDoAgente,
@@ -94,7 +96,7 @@ import {
   type AgendaDoAgente,
   type CatalogoDoAgente,
 } from './agenda/ferramentas';
-import { agoraPorExtenso } from './agenda/horarios';
+import { agoraPorExtenso, partesDoHorario } from './agenda/horarios';
 import { calendarioSombra } from './agenda/sombra';
 import { formatarEstado, lerOferta } from './agenda/oferta';
 import { contextoDoDisparoParaAgente } from './disparo/contexto';
@@ -255,6 +257,12 @@ export interface RunAgentInput {
    * sombra, vale `conversationId`.
    */
   chaveDeSombra?: string | null;
+  /**
+   * E6.5 — só em sombra: resultado FORÇADO de ferramenta (nome → texto que o modelo lê). A primeira
+   * chamada daquele nome no turno devolve o texto sem executar nada; a entrada é consumida (apagada do
+   * mapa), então a chamada seguinte é real. O simulador lê o mapa depois do turno para saber o que foi usado.
+   */
+  resultadosForcados?: Map<string, string>;
   /**
    * Instante (epoch ms) em que o turno deixa de iniciar ferramentas. Ausente = agora + PRAZO_DO_TURNO_MS.
    * O coordenador repassa o SEU prazo ao especialista que consulta: o turno é um só.
@@ -875,7 +883,7 @@ class AiAgentService {
       }
     }
 
-    const system = this.buildSystemPrompt({
+    const { fixo: system, dinamico: blocoDinamico } = this.montarBlocosDoSystem({
       agent,
       agora,
       hits,
@@ -902,6 +910,9 @@ class AiAgentService {
       // O <estado> da agenda vai no FIM, depois do histórico e da fala do lead:
       // o prompt fixo (prefixo do cache) não muda entre turnos, e o dado novo
       // fica onde o modelo olha para responder.
+      // E4.3: o bloco dinâmico (data/hora, quem é a pessoa, memória, resumo, trechos
+      // da base) fica depois do histórico e antes do <estado>, que é o último.
+      ...(blocoDinamico ? [{ role: 'system' as const, content: blocoDinamico }] : []),
       ...(estadoDaAgenda ? [{ role: 'system' as const, content: estadoDaAgenda }] : []),
     ];
 
@@ -998,6 +1009,12 @@ class AiAgentService {
     // falha vira frase: o modelo lê o erro e decide (tentar de novo, pedir um
     // instante) — nunca uma exceção no meio do atendimento.
     const executarChamada = async (call: ChatToolCall): Promise<string> => {
+      // E6.5: injeção de erro do simulador (só em sombra).
+      if (input.shadow === true && input.resultadosForcados?.has(call.name)) {
+        const forcado = input.resultadosForcados.get(call.name) as string;
+        input.resultadosForcados.delete(call.name);
+        return forcado;
+      }
       if (call.name === FERRAMENTA_CONSULTA) {
         return this.consultarEspecialista(input.accountId, especialistas, call.arguments, {
           conversationId: input.conversationId,
@@ -1181,6 +1198,20 @@ class AiAgentService {
           })
         : null,
       verificarTransferencia: temSpec,
+      // E3.5: de onde uma data pode vir — a plataforma e a conversa, nunca a cabeça do modelo.
+      textosComDatas:
+        depth === 0 && !!agenda
+          ? [
+              userMessage,
+              agora,
+              // "amanhã" é conta de calendário que o modelo faz bem: hoje e amanhã valem.
+              partesDoHorario(new Date(Date.now() + 24 * 60 * 60 * 1000), catalogoDeAgenda?.timezone ?? timezone).data,
+              system,
+              estadoDaAgenda ?? '',
+              ...historico.messages.map((m) => (typeof m.content === 'string' ? m.content : '')),
+              ...execucoes.map((x) => x.resultado),
+            ]
+          : null,
     });
 
     const rotaDe = (e: Record<string, unknown> | null): string | null =>
@@ -1195,6 +1226,8 @@ class AiAgentService {
     };
     type Avaliacao = ReturnType<typeof avaliar>;
     const quebrou = (a: Avaliacao): boolean => a.achados.length > 0 || a.semMotivo !== null;
+    // Há o que pedir ao modelo? `nome_de_ferramenta` o código corrige sozinho (a frase sai).
+    const pedeRefazer = (a: Avaliacao): boolean => a.achados.some((x) => !x.semRefazer) || a.semMotivo !== null;
 
     /**
      * A regeneração (uma por turno). Devolve o modelo para refazer e, se a
@@ -1204,9 +1237,12 @@ class AiAgentService {
       av: Avaliacao,
       respostaAnterior: string
     ): Promise<{ res: Awaited<ReturnType<typeof callModel>>; estruturado: Record<string, unknown> | null; fala: string } | null> => {
-      const comFerramentas = av.achados.some((a) => REGRAS_DE_EFEITO.includes(a.regra));
+      const comFerramentas = av.achados.some((a) => REGRAS_COM_FERRAMENTA.includes(a.regra));
       const inteira = comFerramentas || av.semMotivo !== null || !schema;
-      const devolucao = devolucaoJunta([...av.achados.map((a) => a.devolucao), ...(av.semMotivo ? [av.semMotivo.devolucao] : [])]);
+      const devolucao = devolucaoJunta([
+        ...av.achados.filter((a) => !a.semRefazer).map((a) => a.devolucao),
+        ...(av.semMotivo ? [av.semMotivo.devolucao] : []),
+      ]);
       logger.warn('[verificador] resposta quebrou regra; refazendo o turno uma vez', {
         agentId: agent.id,
         conversationId: input.conversationId,
@@ -1303,7 +1339,7 @@ class AiAgentService {
     const primeira = avaliar(falaAtual, estruturadoAtual);
     let avaliacao = primeira;
 
-    if (quebrou(primeira)) {
+    if (pedeRefazer(primeira)) {
       if (prazoEstourou()) {
         // Depois do prazo, a única ida ao modelo permitida já foi feita (a final,
         // sem ferramentas): mais uma estouraria o tempo do nó do fluxo.
@@ -1323,6 +1359,7 @@ class AiAgentService {
           avaliacao = avaliar(falaAtual, estruturadoAtual);
           // O que foi quebrado na primeira e corrigido na segunda fica registrado como `refez`.
           for (const a of primeira.achados) {
+            if (a.semRefazer) continue;
             if (!avaliacao.achados.some((b) => b.regra === a.regra)) verificador.push({ regra: a.regra, trecho: a.trecho, acao: 'refez' });
           }
           if (primeira.semMotivo && !avaliacao.semMotivo) {
@@ -1341,8 +1378,9 @@ class AiAgentService {
       let acao: RegistroDoVerificador['acao'] | null = null;
       let transferir = false;
 
-      if (restantes.some((a) => REGRAS_DE_EFEITO.includes(a.regra))) {
-        // O lead não pode receber "marcado" sem a ferramenta: a mensagem não sai.
+      if (restantes.some((a) => REGRAS_COM_FERRAMENTA.includes(a.regra))) {
+        // O lead não pode receber "marcado" sem a ferramenta, nem promessa que ninguém cumpre,
+        // nem data que a agenda não deu: a mensagem não sai (E3.5).
         transferir = true;
         acao = 'transferiu';
       } else if (restantes.some((a) => a.regra === 'transferencia_mal_formada')) {
@@ -1353,9 +1391,13 @@ class AiAgentService {
         const permitidos = restantes.some((a) => a.regra === 'valor_nao_permitido')
           ? (contextoDaFala(rotaDe(estruturadoAtual)).valoresPermitidos ?? [])
           : null;
+        const tiraNomes = restantes.some((a) => a.regra === 'nome_de_ferramenta');
         fala = removerFrases(
           fala,
-          (f) => fraseTemTermoVetado(f, termos) || (permitidos !== null && valoresForaDaLista(f, permitidos).length > 0)
+          (f) =>
+            fraseTemTermoVetado(f, termos) ||
+            (permitidos !== null && valoresForaDaLista(f, permitidos).length > 0) ||
+            (tiraNomes && fraseCitaFerramenta(f))
         );
         acao = 'frase_removida';
         if (!fala) {
@@ -1556,7 +1598,14 @@ class AiAgentService {
    * oito argumentos em sequência, e trocar dois de lugar por engano passaria
    * pelo compilador — todos são string ou objeto.
    */
-  private buildSystemPrompt(p: {
+  /**
+   * O system FIXO do agente (E4.3): o prompt provisionado, as etapas do funil,
+   * o contexto do negócio (uma vez só — E4.2) e o índice da base. Nada que
+   * mude por turno ou por pessoa: é o prefixo que o cache do provider reaproveita.
+   * O que varia (data/hora, quem é a pessoa, memória, resumo, trechos, <estado>)
+   * vai DEPOIS do histórico: `buildBlocoDinamico`.
+   */
+  private montarBlocosDoSystem(p: {
     agent: AiAgent;
     /** Data e hora de agora, por extenso, no fuso da conta. */
     agora?: string;
@@ -1583,7 +1632,7 @@ class AiAgentService {
     memory?: Record<string, unknown>;
     session?: Record<string, unknown>;
     historySummary?: string | null;
-  }): string {
+  }): { fixo: string; dinamico: string } {
     const { agent, hits, variables, memory, session, historySummary } = p;
     const campos = p.camposDeMemoria ?? [];
     // O que a ficha já mostra não se repete nos blocos genéricos: o mesmo fato
@@ -1609,7 +1658,11 @@ class AiAgentService {
       }
     }
 
-    const blocos = [prompt];
+    // FIXO: o que é igual em todo turno e conversa do agente. DINÂMICO: o que
+    // muda por turno ou por pessoa, entregue depois do histórico (E4.3).
+    const fixo: string[] = [prompt];
+    const dinamico: string[] = [];
+    const blocos = dinamico;
 
     // Data e hora de AGORA, antes de tudo que fala de tempo. Sem isto o modelo
     // chuta o ano do treinamento e "amanhã" vira qualquer dia.
@@ -1625,7 +1678,16 @@ class AiAgentService {
     // As etapas vêm logo depois do prompt: são instrução de FORMATO da saída
     // (o nome exato que o kanban reconhece), não contexto sobre o lead.
     const funil = formatEtapasDoFunil(p.etapas ?? []);
-    if (funil) blocos.push(funil);
+    if (funil) fixo.push(funil);
+
+    // FOLLOW-UP (E4.2): a seção não vai mais no prompt de atendimento. No nó de
+    // follow-up o objetivo do toque chega em `objetivo_do_passo`; é só então que
+    // a instrução entra. Prompt antigo que ainda traz a seção (e já recebeu o
+    // objetivo no lugar do placeholder) não duplica.
+    const objetivoDoPasso = variables?.objetivo_do_passo?.trim();
+    if (objetivoDoPasso && !prompt.includes(objetivoDoPasso)) {
+      blocos.push('FOLLOW-UP\n\n' + FOLLOWUP_PROMPT_HINT.replace('{{objetivo_do_passo}}', objetivoDoPasso));
+    }
 
     // A ordem é do mais específico pro mais genérico, porque é assim que o
     // modelo pondera: fato sobre ESTA pessoa vale mais que estado da conversa,
@@ -1692,11 +1754,16 @@ class AiAgentService {
     // ANTES dos trechos: é ele que diz ao agente que existe assunto além do
     // que a busca trouxe, e a instrução do bloco seguinte se refere a ele.
     if (p.overview) {
-      const negocio = formatBusinessContext(p.overview);
-      if (negocio) blocos.push(negocio);
+      // `negocio.sobre` UMA vez (E4.2): o prompt provisionado já traz a seção
+      // SOBRE O NEGÓCIO com o mesmo texto que o provisionamento grava como
+      // `businessContext`; repetir só gasta token e dobra o peso do texto.
+      const ctxNegocio = p.overview.businessContext?.trim() ?? '';
+      const jaNoPrompt = ctxNegocio !== '' && prompt.includes(ctxNegocio.slice(0, 120));
+      const negocio = jaNoPrompt ? '' : formatBusinessContext(p.overview);
+      if (negocio) fixo.push(negocio);
 
       const indice = formatBaseIndex(p.overview);
-      if (indice) blocos.push(indice);
+      if (indice) fixo.push(indice);
     }
 
     // Sem base vinculada não há bloco nenhum — nem o aviso de vazio, que só faz
@@ -1705,7 +1772,7 @@ class AiAgentService {
       blocos.push(formatHitsForPrompt(hits, p.motivoSemTrechos ?? 'nada_relevante'));
     }
 
-    return blocos.join('\n\n---\n\n');
+    return { fixo: fixo.join('\n\n---\n\n'), dinamico: dinamico.join('\n\n---\n\n') };
   }
 
   /**

@@ -19,6 +19,8 @@ import {
   fraseDePedidoDeDado,
   mensagemDeTransferenciaDoSpec,
   SEM_EFEITOS,
+  REGRAS_COM_FERRAMENTA,
+  fraseCitaFerramenta,
   type ContextoDaFala,
   type EfeitosDoTurno,
 } from './checagem-de-saida';
@@ -190,5 +192,106 @@ describe('várias regras no mesmo turno', () => {
       regras(['sem compromisso'])
     );
     expect(achados.map((a) => a.regra).sort()).toEqual(['marcado_sem_agendar', 'termo_vetado', 'valor_nao_permitido']);
+  });
+});
+
+describe('E3.5 — promessa sem ação', () => {
+  it('as promessas que o kit mediu (Bia) e as do backlog quebram na rota respondeu', () => {
+    for (const fala of [
+      'Perfeito, vou consultar de novo e reservar para você.',
+      'Vou verificar a disponibilidade e já te retorno.',
+      'Vou confirmar com a equipe e te aviso.',
+      'Vejo com a equipe e te retorno amanhã.',
+      'Um momento, vou checar aqui.',
+      'Deixa eu ver isso para você.',
+    ]) {
+      expect(nomes(fala), fala).toContain('promessa_sem_acao');
+    }
+  });
+
+  it('devolve o trecho, pede a ação e o turno é refeito COM ferramentas', () => {
+    const [a] = verificarFala('Claro! Vou verificar e te retorno.', ctx(), regras());
+    expect(a.trecho).toBe('Vou verificar e te retorno.');
+    expect(a.devolucao).toMatch(/Faça a ação agora/);
+    expect(REGRAS_COM_FERRAMENTA).toContain('promessa_sem_acao');
+  });
+
+  it('só na rota respondeu; pergunta, negação e fala normal passam', () => {
+    expect(nomes('Vou verificar e te retorno.', ctx({ rota: 'humano' }))).not.toContain('promessa_sem_acao');
+    expect(nomes('Vou verificar e te retorno.', ctx({ rota: null }))).not.toContain('promessa_sem_acao');
+    expect(nomes('Posso verificar para você?')).toEqual([]);
+    expect(nomes('Não vou verificar nada sem a sua confirmação.')).toEqual([]);
+    expect(nomes('Tenho quinta às 14h ou sexta às 10h. Qual prefere?')).toEqual([]);
+    expect(nomes('A avaliação dura uns 40 minutos e você sai com o plano.')).toEqual([]);
+  });
+});
+
+describe('E3.5 — nome de ferramenta', () => {
+  it('nome com sublinhado e nome em forma de código quebram; verbo comum não', () => {
+    expect(nomes('Vou usar a consultar_horarios para ver.')).toContain('nome_de_ferramenta');
+    expect(nomes('Chamei a ferramenta reservar e deu certo.')).toContain('nome_de_ferramenta');
+    expect(nomes('Use `agendar` para confirmar.')).toContain('nome_de_ferramenta');
+    expect(nomes('Está em reserva_pendente.')).toContain('nome_de_ferramenta');
+    expect(nomes('Posso reservar esse horário para você?')).toEqual([]);
+    expect(nomes('Quer agendar para quinta? Posso cancelar depois, sem custo.')).toEqual([]);
+  });
+
+  it('o código corrige sozinho: semRefazer, e a frase some com removerFrases', () => {
+    const fala = 'Tenho quinta às 14h. Usei a consultar_horarios para conferir. Qual prefere?';
+    const [a] = verificarFala(fala, ctx(), regras());
+    expect(a).toMatchObject({ regra: 'nome_de_ferramenta', semRefazer: true, trecho: 'Usei a consultar_horarios para conferir.' });
+    expect(removerFrases(fala, fraseCitaFerramenta)).toBe('Tenho quinta às 14h. Qual prefere?');
+  });
+});
+
+describe('E3.5 — data que não veio da agenda', () => {
+  const fontes = [
+    'sexta-feira, 18/12/2026, 10:00 (America/Sao_Paulo)',
+    '16/12',
+    'Lead: quero na quinta',
+    'Horários livres:\n1. quinta-feira, 17/12 às 14:00 | com Dra. Marina | id h1\n2. sexta-feira, 18/12 às 09:00 | id h2\npedido: dia 2026-12-17',
+  ];
+  const comDatas = (extra: string[] = []) => ctx({ textosComDatas: [...fontes, ...extra] });
+
+  it('data que a consulta devolveu, a de hoje e a de amanhã passam', () => {
+    expect(nomes('Tenho quinta, 17/12, às 14h ou sexta, 18/12, às 9h.', comDatas())).toEqual([]);
+    expect(nomes('Amanhã, 16/12, não atendemos; dia 17 tem vaga.', comDatas())).toEqual([]);
+    expect(nomes('Fechado para 17 de dezembro às 14h.', comDatas())).toEqual([]);
+  });
+
+  it('data inventada quebra, com a data na devolução e a frase como trecho', () => {
+    const [a] = verificarFala('Ótimo. Tenho vaga em 22/12 às 15h. Serve?', comDatas(), regras());
+    expect(a.regra).toBe('data_inventada');
+    expect(a.trecho).toBe('Tenho vaga em 22/12 às 15h.');
+    expect(a.devolucao).toMatch(/22\/12/);
+    expect(REGRAS_COM_FERRAMENTA).toContain('data_inventada');
+    expect(nomes('Que tal 23 de dezembro?', comDatas())).toContain('data_inventada');
+    expect(nomes('Pode ser dia 30?', comDatas())).toContain('data_inventada');
+  });
+
+  it('o que o lead disse vale, mesmo sem mês ("dia 21" cobre 21/12)', () => {
+    expect(nomes('Combinado, dia 21.', comDatas(['quero dia 21']))).toEqual([]);
+    expect(nomes('Combinado, 21/12.', comDatas(['quero dia 21']))).toEqual([]);
+    expect(nomes('Combinado, 21/01.', comDatas(['quero 21/12']))).toContain('data_inventada');
+  });
+
+  it('desligada sem agenda ou sem fontes; "24/7", hora e dinheiro não são data', () => {
+    expect(nomes('Vaga em 22/12.', ctx({ textosComDatas: null }))).toEqual([]);
+    expect(nomes('Vaga em 22/12.', ctx({ agendaLigada: false, textosComDatas: fontes }))).toEqual([]);
+    expect(nomes('Atendemos 24/7, às 14:00, por R$ 1.500,00.', comDatas())).toEqual([]);
+  });
+
+  it('datasCitadas lê os formatos', async () => {
+    const { datasCitadas } = await import('./checagem-de-saida');
+    expect(datasCitadas('17/12, 2026-12-18, 19 de dezembro e dia 20, dia 21 de março')).toEqual(
+      expect.arrayContaining([
+        { dia: 17, mes: 12 },
+        { dia: 18, mes: 12 },
+        { dia: 19, mes: 12 },
+        { dia: 20, mes: null },
+        { dia: 21, mes: 3 },
+      ])
+    );
+    expect(datasCitadas('às 14:00, 24/7, 3 vezes')).toEqual([]);
   });
 });

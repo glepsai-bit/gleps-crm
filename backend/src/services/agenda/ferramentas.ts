@@ -37,7 +37,8 @@
 import type { ChatToolDef } from '../ai/chat';
 import { agendaService } from '../agenda.service';
 import { formatInTimeZone, fromZonedTime } from 'date-fns-tz';
-import { resolverDia, minutosDoDia, nomeDoPeriodo, type Periodo } from './horarios';
+import { resolverDia, minutosDoDia, nomeDoPeriodo, instanteNoFuso, type Periodo, type HorariosSemanais } from './horarios';
+import { interpretarQuando } from './quando';
 import { calendarioSombra } from './sombra';
 import { formatarValor } from './valor';
 import {
@@ -113,6 +114,8 @@ export interface ContextoDeAgenda {
    * devolve. Zero consulta a mais.
    */
   efeitos: Record<string, unknown>;
+  /** "Agora" para converter "amanhã", "quinta"… Padrão: o relógio. Explícito só nos testes. */
+  agora?: Date;
 }
 
 export const NOMES_DAS_FERRAMENTAS_DE_AGENDA = [
@@ -188,7 +191,8 @@ export function validarAgendaDoAgente(raw: unknown): { agenda: AgendaDoAgente | 
 
 export interface CatalogoDoAgente {
   timezone: string;
-  profissionais: { userId: string; nome: string }[];
+  /** `horarios`: o expediente semanal de cada um (E2.7 — "fora do expediente"). */
+  profissionais: { userId: string; nome: string; horarios?: HorariosSemanais }[];
   /** `valorPadrao`: preço do serviço (0 ou ausente = sem preço). */
   servicos: { id: string; nome: string; duracaoMinutos: number; valorPadrao?: number }[];
 }
@@ -205,7 +209,7 @@ export async function definicoesDasFerramentasDeAgenda(
   const c = await agendaService.catalogoDoAgente(accountId, agenda);
   const catalogo: CatalogoDoAgente = {
     timezone: c.timezone,
-    profissionais: c.profissionais.map((p) => ({ userId: p.userId, nome: p.nome })),
+    profissionais: c.profissionais.map((p) => ({ userId: p.userId, nome: p.nome, horarios: p.horarios })),
     servicos: c.servicos,
   };
   // Sem profissional ou sem serviço ativo nas regras, a habilidade está ligada
@@ -225,9 +229,11 @@ export async function definicoesDasFerramentasDeAgenda(
     {
       name: 'consultar_horarios',
       description:
-        'Consulta horários livres. Use antes de citar qualquer horário ao lead. Passe o que o lead ' +
-        'pediu: o dia ("amanhã", "terça", "2026-10-20"), o período (manhã/tarde/noite) e/ou o horário ' +
-        'desejado ("15:00"). Sem pedido, vêm opções dos períodos que têm vaga dos próximos dias. ' +
+        'Consulta horários livres. Use antes de citar qualquer horário ao lead. O mais simples e seguro: ' +
+        'copie em `quando` as palavras do lead ("amanhã de manhã", "quinta depois do almoço", "dia 21", ' +
+        '"semana que vem", "cedo"); o sistema converte para a data e o período certos. Se o lead se corrigiu ' +
+        '("na verdade quinta"), passe a frase com a correção. Alternativa: dia, período e horário desejado ' +
+        'já separados. Sem pedido, vêm opções dos períodos que têm vaga dos próximos dias. ' +
         '`quantidade` (1 a 3, padrão 3) limita quantos horários voltam: 1 quando o lead quer "o primeiro" ou "o mais cedo". ' +
         'Pode chamar de novo com parâmetros diferentes se o lead mudar o pedido; a lista nova substitui a anterior. ' +
         `Serviços: ${listaDeServicos}. Profissionais: ${listaDeProfissionais}.`,
@@ -239,6 +245,12 @@ export async function definicoesDasFerramentasDeAgenda(
             type: 'string',
             enum: nomesDeProfissional,
             description: 'Só se o lead pediu alguém específico. Omitido = qualquer um.',
+          },
+          quando: {
+            type: 'string',
+            description:
+              'As palavras do lead sobre quando, copiadas: "amanhã à tarde", "quinta depois do almoço", "dia 21", ' +
+              '"fim da tarde", "semana que vem", "na verdade sexta". Vence `dia`, `periodo` e `horario_desejado` no que disser.',
           },
           dia: {
             type: 'string',
@@ -386,17 +398,25 @@ export async function executarFerramentaDeAgenda(
       if (nomeProf && !prof) {
         return `Profissional não reconhecido. Quem atende: ${catalogo.profissionais.map((p) => p.nome).join(', ')}.`;
       }
-      const periodo = lerPeriodo(texto(args.periodo));
+      const agoraDaConsulta = ctx.agora ?? new Date();
+      // E2.7: as palavras do lead, convertidas pelo código. O que `quando` diz vence os campos soltos.
+      const quandoTexto = texto(args.quando);
+      const quando = quandoTexto ? interpretarQuando(quandoTexto, agoraDaConsulta, catalogo.timezone) : null;
+      if (quandoTexto && !quando) {
+        return `Não entendi o "quando" "${quandoTexto}". Passe o dia ("amanhã", "quinta", "dia 21"), o período (manhã, tarde, noite) ou a hora ("15h").`;
+      }
+      const periodo = quando?.periodo ?? lerPeriodo(texto(args.periodo));
       const diaTexto = texto(args.dia);
-      const dia = diaTexto ? resolverDia(diaTexto, new Date(), catalogo.timezone) : null;
-      if (diaTexto && !dia) {
+      const dia = quando?.dia ?? (diaTexto ? resolverDia(diaTexto, agoraDaConsulta, catalogo.timezone) : null);
+      if (!quando?.dia && diaTexto && !dia) {
         return `Não entendi o dia "${diaTexto}". Passe AAAA-MM-DD, "hoje", "amanhã" ou o nome do dia (ex.: terça).`;
       }
-      const horarioDesejado = lerHorario(texto(args.horario_desejado));
-      if (texto(args.horario_desejado) && !horarioDesejado) {
+      const horarioDesejado = quando?.horario ?? lerHorario(texto(args.horario_desejado));
+      if (!quando?.horario && texto(args.horario_desejado) && !horarioDesejado) {
         return `Não entendi o horário "${texto(args.horario_desejado)}". Passe no formato HH:MM (ex.: 15:00).`;
       }
-      const de = dia ? null : dataMinima(texto(args.a_partir_de), catalogo.timezone);
+      const de = dia ? null : quando?.aPartirDe ? dataMinima(quando.aPartirDe, catalogo.timezone) : dataMinima(texto(args.a_partir_de), catalogo.timezone);
+      const foraDoExpediente = dia ? motivoForaDoExpediente({ dia, periodo, horarioDesejado, prof, catalogo }) : null;
 
       const { horarios, avisos } = await agendaService.consultarHorarios({
         accountId: ctx.accountId,
@@ -424,6 +444,9 @@ export async function executarFerramentaDeAgenda(
       const quantidade = lerQuantidade(args.quantidade);
       const mostrados = horarios.slice(0, quantidade);
       const linhas: string[] = [];
+      // E2.7: pedido fora do expediente. É dado, não instrução: o que foi pedido, por que não cabe,
+      // e logo abaixo vêm os horários mais próximos DENTRO dele.
+      if (foraDoExpediente) linhas.push(`fora_do_expediente: true (${foraDoExpediente}). Os horários abaixo são os mais próximos dentro do expediente.`);
       if (mostrados.length === 0) {
         linhas.push(
           periodo
@@ -635,6 +658,44 @@ async function resolverAlvo(
   const h = horarioDaOpcao(leitura, opcao);
   if (!h) return { recusa: recusaDeOpcao(verbo, opcao, leitura, tz) };
   return { id: h.id };
+}
+
+const NOMES_DOS_DIAS = ['domingo', 'segunda', 'terça', 'quarta', 'quinta', 'sexta', 'sábado'];
+
+/**
+ * E2.7 — o pedido cai fora do expediente? `null` = dentro (ou sem dado de expediente).
+ * Olha o dia pedido: sem faixa nenhuma ("sábado", sem atendimento), hora desejada fora de toda
+ * faixa, ou período sem faixa nenhuma nele. Vale a união dos profissionais que podem atender.
+ */
+function motivoForaDoExpediente(p: {
+  dia: string;
+  periodo: Periodo | null;
+  horarioDesejado: string | null;
+  prof: { userId: string; horarios?: HorariosSemanais } | null | undefined;
+  catalogo: CatalogoDoAgente;
+}): string | null {
+  const quem = p.prof ? [p.prof] : p.catalogo.profissionais;
+  if (quem.length === 0 || quem.some((q) => !q.horarios || Object.keys(q.horarios).length === 0)) return null;
+  const dow = Number(formatInTimeZone(instanteNoFuso(p.dia, 12 * 60, p.catalogo.timezone), p.catalogo.timezone, 'i')) % 7;
+  const rotuloDoDia = `${NOMES_DOS_DIAS[dow]}, ${p.dia.slice(8, 10)}/${p.dia.slice(5, 7)}`;
+  const faixas = quem.flatMap((q) => q.horarios?.[String(dow)] ?? []).flatMap((f) => {
+    const ini = minutosDoDia(f.inicio);
+    const fim = minutosDoDia(f.fim);
+    return ini !== null && fim !== null && fim > ini ? [{ ini, fim, texto: `${f.inicio}–${f.fim}` }] : [];
+  });
+  if (faixas.length === 0) return `${rotuloDoDia} sem atendimento`;
+  const expediente = faixas.map((f) => f.texto).join(', ');
+  const desejado = p.horarioDesejado ? minutosDoDia(p.horarioDesejado) : null;
+  if (desejado !== null && !faixas.some((f) => desejado >= f.ini && desejado < f.fim)) {
+    return `${p.horarioDesejado} fora do expediente de ${rotuloDoDia}: ${expediente}`;
+  }
+  if (p.periodo) {
+    const [ini, fim] = p.periodo === 'manha' ? [0, 12 * 60] : p.periodo === 'tarde' ? [13 * 60, 18 * 60] : [18 * 60, 24 * 60];
+    if (!faixas.some((f) => f.ini < fim && f.fim > ini)) {
+      return `${nomeDoPeriodo(p.periodo)} fora do expediente de ${rotuloDoDia}: ${expediente}`;
+    }
+  }
+  return null;
 }
 
 /** "manha" | "tarde" | "noite" → período; "qualquer", vazio ou lixo → null. */

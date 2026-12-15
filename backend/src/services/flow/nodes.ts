@@ -21,6 +21,9 @@ import { INTENCOES_DE_TRANSFERENCIA_INDEVIDA } from '../ai/saida-do-agente';
 import { agentAvailabilityService } from '../agent-availability.service';
 import { attachmentStorageService } from '../attachment-storage.service';
 import { teamService } from '../team.service';
+import { dentroDoHorario, proximaJanelaUtil, type JanelaComercial } from './janela';
+import { followupPolitica } from './followup-politica';
+import { planejarLembrete, type LembreteGuardado } from './lembrete';
 import { aiAgentService, type ContatoResumo } from '../ai-agent.service';
 import { agendaService, type ReuniaoMarcada } from '../agenda.service';
 import { transcribe } from '../ai/transcription';
@@ -239,42 +242,6 @@ const guardConditions: NodeDefinition = {
 function temSaida(node: FlowNode, branch: string, ctx: NodeContext): boolean {
   const edges = (ctx.vars.__edges as { source: string; branch?: string | null }[]) ?? [];
   return edges.some((e) => e.source === node.id && e.branch === branch);
-}
-
-function dentroDoHorario(
-  h: {
-    inicio?: string;
-    fim?: string;
-    dias?: number[];
-    timezone?: string;
-  },
-  // Data explícita: a guarda pergunta "é horário agora?", o agendamento
-  // pergunta "e às 9h de quinta?". Mesma regra, momentos diferentes.
-  quando: Date = new Date()
-): boolean {
-  const tz = h.timezone || 'America/Sao_Paulo';
-  const agora = quando;
-  // Intl é o jeito de obter hora local no fuso da conta sem trazer date-fns-tz.
-  const fmt = new Intl.DateTimeFormat('en-US', {
-    timeZone: tz,
-    hour: '2-digit',
-    minute: '2-digit',
-    weekday: 'short',
-    hour12: false,
-  });
-  const partes = Object.fromEntries(fmt.formatToParts(agora).map((p) => [p.type, p.value]));
-  const minutos = Number(partes.hour) * 60 + Number(partes.minute);
-
-  const mapaDia: Record<string, number> = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
-  const dia = mapaDia[String(partes.weekday)] ?? agora.getDay();
-  const dias = Array.isArray(h.dias) && h.dias.length > 0 ? h.dias : [1, 2, 3, 4, 5];
-  if (!dias.includes(dia)) return false;
-
-  const paraMin = (s: string) => {
-    const [hh, mm] = s.split(':').map(Number);
-    return (hh || 0) * 60 + (mm || 0);
-  };
-  return minutos >= paraMin(h.inicio!) && minutos <= paraMin(h.fim!);
 }
 
 // ============================================
@@ -736,7 +703,8 @@ function alertaDeTransferenciaIndevida(
   ctx: NodeContext
 ): { alertaTransferenciaIndevida?: true } {
   if (!intencao || !INTENCOES_DE_TRANSFERENCIA_INDEVIDA.includes(intencao)) return {};
-  if (motivo && /^item_\d+$/.test(motivo)) return {};
+  // Qualquer chave que não seja `fora_do_escopo` vem de uma regra do cliente (item_N ou a chave dele, v1.2).
+  if (motivo && motivo !== 'fora_do_escopo') return {};
   logger.warn('[flow] transferência com intenção de atendimento', {
     conversationId: ctx.conversationId,
     intencao,
@@ -1013,6 +981,57 @@ const crmUpdateContact: NodeDefinition = {
   },
 };
 
+/**
+ * O bloco de envio de um toque de follow-up: o `fuN_envia` do template (ids
+ * fixos, é o que faz agente antigo ser pego sem re-provisionar) ou qualquer
+ * `chat.reply` com `followup: true` no config.
+ */
+export function ehEnvioDeFollowup(node: FlowNode): boolean {
+  return /^fu\d+_envia$/.test(node.id) || cfg(node).followup === true;
+}
+
+/** Quantas vezes um toque pode ser adiado (janela de horário, teto) antes de ser descartado. */
+const MAX_ADIAMENTOS_DO_TOQUE = 3;
+
+/**
+ * E7.4 — antes de enviar o toque: janela de 24 h, janela de horário e teto
+ * diário da conta (ver `followup-politica.ts`). Devolve o resultado do nó
+ * quando o envio é barrado (adiado ou descartado), ou null para enviar.
+ */
+async function barrarFollowup(ctx: NodeContext, texto: string): Promise<NodeResult | null> {
+  const a = await followupPolitica.avaliar(ctx.accountId, ctx.conversationId);
+  const v = a.veredito;
+  if (v.ok) return null;
+
+  const adiamentos = num(ctx.vars.__fuAdiado, 0);
+  const base = {
+    texto,
+    barrado: v.motivo,
+    detalhe: v.detalhe,
+    canal: a.canal,
+    enviadosHoje: a.enviadosHoje,
+    tetoDiario: a.tetoDiario,
+  };
+  logger.info('[flow] toque de follow-up não enviado', {
+    accountId: ctx.accountId,
+    conversationId: ctx.conversationId,
+    runId: ctx.runId,
+    motivo: v.motivo,
+    detalhe: v.detalhe,
+  });
+
+  if (v.retomarEm && adiamentos < MAX_ADIAMENTOS_DO_TOQUE) {
+    // Dorme e acorda NESTE bloco (como o lembrete): a conversa pode ter mudado,
+    // e a mensagem do lead cancela os runs que dormem.
+    return {
+      sleep: { until: v.retomarEm, retomarAqui: true },
+      vars: { __fuAdiado: adiamentos + 1 },
+      output: { ...base, adiadoPara: v.retomarEm.toISOString() },
+    };
+  }
+  return { stop: true, stopReason: `followup_${v.motivo}`, output: base };
+}
+
 const chatReply: NodeDefinition = {
   type: 'chat.reply',
   label: 'Responder no WhatsApp',
@@ -1046,12 +1065,20 @@ const chatReply: NodeDefinition = {
       return { stop: true, stopReason: 'humano_assumiu_durante_o_fluxo', output: { texto } };
     }
 
+    // E7.4 — POLÍTICA DE ENVIO DO FOLLOW-UP, conferida aqui, no envio, para
+    // todos os agentes (inclusive os provisionados antes da regra existir).
+    const ehFollowup = ehEnvioDeFollowup(node);
+    if (ehFollowup) {
+      const barrado = await barrarFollowup(ctx, texto);
+      if (barrado) return barrado;
+    }
+
     const r = await whatsappSendService.send(ctx.accountId, {
       conversationId: ctx.conversationId,
       type: 'text',
       content: texto,
       sender_type: 'ai_bot',
-      metadata: { flowId: ctx.flowId, runId: ctx.runId },
+      metadata: { flowId: ctx.flowId, runId: ctx.runId, ...(ehFollowup ? { followup: true } : {}) },
     });
 
     return {
@@ -1462,6 +1489,10 @@ const flowAguardar: NodeDefinition = {
 async function aguardarAntesDaReuniao(node: FlowNode, ctx: NodeContext): Promise<NodeResult> {
   const c = cfg(node);
   const horas = Math.min(Math.max(num(c.antesHoras, 24), 1), 24 * 7);
+  // E7.2 — consulta marcada para menos de `antesHoras`: lembrete `antesHorasCurto`
+  // antes (padrão 2 h); a menos de `minimoHoras` (padrão 3 h), nenhum. Ver lembrete.ts.
+  const minimoHoras = Math.max(num(c.minimoHoras, 3), 0);
+  const curtoHoras = Math.min(Math.max(num(c.antesHorasCurto, 2), 0.5), horas);
   const agenda = (ctx.vars.agenda ?? null) as ReuniaoMarcada | null;
   if (!agenda?.eventoId || !agenda.inicio) {
     return { stop: true, stopReason: 'sem_reuniao', output: { motivo: 'nenhuma reunião marcada neste atendimento' } };
@@ -1484,30 +1515,79 @@ async function aguardarAntesDaReuniao(node: FlowNode, ctx: NodeContext): Promise
     if (estado.inicio && estado.inicio.getTime() !== inicio.getTime()) inicio = estado.inicio;
   }
 
-  const alvo = new Date(inicio.getTime() - horas * UNIDADES.horas);
-  const agendaAtual: ReuniaoMarcada = { ...agenda, inicio: inicio.toISOString() };
+  // E7.3 — como o lead lê o nome do profissional: `nomeExibicao` ("Dra. Natiele")
+  // ou, sem ele, o nome do usuário. Resolvido a cada passagem (a tela pode ter mudado).
+  const profissionalExibicao = await nomeDeExibicao(ctx, agenda);
+  const agendaAtual: ReuniaoMarcada & { profissionalExibicao: string } = {
+    ...agenda,
+    inicio: inicio.toISOString(),
+    profissionalExibicao,
+  };
   const legivel = duracaoLegivel(horas, 'horas');
 
-  if (alvo.getTime() <= Date.now()) {
-    // Já é hora (ou já passou — reunião marcada pra daqui a pouco): segue.
+  const plano = planejarLembrete({
+    inicio,
+    agora: new Date(),
+    antesHoras: horas,
+    curtoHoras,
+    minimoHoras,
+    eventoId: agenda.eventoId,
+    guardado: (ctx.vars.__lembrete ?? null) as LembreteGuardado | null,
+  });
+
+  if (!plano.alvo) {
     return {
-      vars: { agenda: agendaAtual, __aguardandoReuniao: null },
-      output: { reuniao: agendaAtual.rotulo, antes: legivel, seguiu: 'ja_era_hora' },
+      stop: true,
+      stopReason: 'sem_lembrete_antecedencia_curta',
+      vars: { agenda: agendaAtual, __aguardandoReuniao: null, __lembrete: null },
+      output: {
+        reuniao: agendaAtual.rotulo,
+        motivo: `a consulta é daqui a menos de ${minimoHoras} h: nenhum lembrete`,
+      },
+    };
+  }
+  const alvo = plano.alvo;
+  const antes = plano.regra === 'curto' ? duracaoLegivel(curtoHoras, 'horas') : legivel;
+
+  if (alvo.getTime() <= Date.now()) {
+    // Já é hora (a retomada chegou no alvo): segue para o lembrete.
+    return {
+      vars: { agenda: agendaAtual, __aguardandoReuniao: null, __lembrete: null },
+      output: { reuniao: agendaAtual.rotulo, antes, seguiu: 'ja_era_hora' },
     };
   }
 
   if (ctx.vars.__simulador) {
     return {
       vars: { agenda: agendaAtual },
-      output: { reuniao: agendaAtual.rotulo, antes: legivel, retomaEm: alvo.toISOString(), pulado: 'simulador', duracao: `${legivel} antes da reunião` },
+      output: { reuniao: agendaAtual.rotulo, antes, regra: plano.regra, retomaEm: alvo.toISOString(), pulado: 'simulador', duracao: `${antes} antes da reunião` },
     };
   }
 
+  const guardado: LembreteGuardado = { eventoId: agenda.eventoId, inicio: inicio.toISOString(), alvo: alvo.toISOString() };
   return {
     sleep: { until: alvo, retomarAqui: true },
-    vars: { agenda: agendaAtual, __aguardandoReuniao: agenda.eventoId },
-    output: { reuniao: agendaAtual.rotulo, antes: legivel, retomaEm: alvo.toISOString(), esperou: `até ${legivel} antes da reunião` },
+    vars: { agenda: agendaAtual, __aguardandoReuniao: agenda.eventoId, __lembrete: guardado },
+    output: { reuniao: agendaAtual.rotulo, antes, regra: plano.regra, retomaEm: alvo.toISOString(), esperou: `até ${antes} antes da reunião` },
   };
+}
+
+/** `nomeExibicao` do profissional (E7.3); sem ele, o nome do usuário que veio com a reunião. */
+async function nomeDeExibicao(ctx: NodeContext, agenda: ReuniaoMarcada): Promise<string> {
+  if (!agenda.profissionalId || ctx.vars.__simulador || agenda.simulado) return agenda.profissional;
+  try {
+    const p = await prisma.agendaProfissional.findFirst({
+      where: { userId: agenda.profissionalId, accountId: ctx.accountId },
+      select: { nomeExibicao: true },
+    });
+    return p?.nomeExibicao?.trim() || agenda.profissional;
+  } catch (err) {
+    logger.warn('[flow] não foi possível ler o nome de exibição do profissional', {
+      accountId: ctx.accountId,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return agenda.profissional;
+  }
 }
 
 const UNIDADES: Record<string, number> = {
@@ -1548,31 +1628,8 @@ export function duracaoLegivel(valor: number, unidade: string): string {
   return `${valor} ${nome}`;
 }
 
-interface JanelaComercial {
-  inicio?: string;
-  fim?: string;
-  dias?: number[];
-  timezone?: string;
-}
-
-/**
- * Empurra a data para dentro do expediente.
- *
- * Follow-up às 3h da manhã é pior que follow-up nenhum: acorda o lead, marca a
- * empresa como robô e é o tipo de coisa que gera bloqueio em vez de resposta.
- * Anda de meia em meia hora até achar a janela — bruto, mas atravessa fim de
- * semana e feriado configurado sem virar aritmética de calendário.
- */
-export function proximaJanelaUtil(quando: Date, h: JanelaComercial): Date {
-  const PASSO_MS = 30 * 60_000;
-  const MAX_TENTATIVAS = 24 * 2 * 10; // dez dias de busca; então desiste e manda
-  let d = new Date(quando);
-  for (let i = 0; i < MAX_TENTATIVAS; i++) {
-    if (dentroDoHorario({ ...h }, d)) return d;
-    d = new Date(d.getTime() + PASSO_MS);
-  }
-  return quando;
-}
+// `proximaJanelaUtil` mudou para ./janela; segue exportada daqui para quem já importava.
+export { proximaJanelaUtil };
 
 // ============================================
 // Registro

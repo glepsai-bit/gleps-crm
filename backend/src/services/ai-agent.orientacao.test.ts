@@ -101,7 +101,8 @@ beforeEach(() => {
 const rodar = (over: Record<string, unknown> = {}) =>
   aiAgentService.run({ accountId: ACC, agentId: 'ag-1', userMessage: 'quanto custa?', ...over });
 
-const system = () => chatMock.mock.calls[0][0].system as string;
+// E4.3: o system é só a parte fixa; o bloco dinâmico vai numa mensagem `system` depois do histórico.
+const system = () => (chatMock.mock.calls[0][0].system as string) + '\n' + ((chatMock.mock.calls[0][0].messages ?? []) as { role: string; content: string }[]).filter((m) => m.role === 'system').map((m) => m.content).join('\n');
 
 describe('nível 1 — a trava anti-invenção não depende da busca dar certo', () => {
   it('busca vazia AINDA instrui a não inventar — era o furo', async () => {
@@ -221,13 +222,16 @@ describe('nível 3 — sobre o negócio', () => {
     expect(s).toContain('clínicas de estética');
   });
 
-  it('vem depois do prompt do agente e da memória — do específico ao genérico', async () => {
+  it('E4.3: o prompt e o negócio ficam no system fixo; a pessoa e a memória, no bloco dinâmico depois do histórico', async () => {
     overviewMock.mockResolvedValue(overview({ businessContext: 'A Gleps vende CRM.' }));
     await rodar({ memory: { faturamento: 'R$ 80 mil' } });
 
-    const s = system();
-    expect(s.indexOf('Você é o Marcus.')).toBeLessThan(s.indexOf('SOBRE ESTA PESSOA'));
-    expect(s.indexOf('SOBRE ESTA PESSOA')).toBeLessThan(s.indexOf('SOBRE O NEGÓCIO'));
+    const fixo = chatMock.mock.calls[0][0].system as string;
+    expect(fixo.indexOf('Você é o Marcus.')).toBeLessThan(fixo.indexOf('SOBRE O NEGÓCIO'));
+    expect(fixo).not.toContain('SOBRE ESTA PESSOA');
+    expect(fixo).not.toContain('R$ 80 mil');
+    expect(system()).toContain('SOBRE ESTA PESSOA');
+    expect(system()).toContain('R$ 80 mil');
   });
 
   it('base sem contexto preenchido não gera cabeçalho solto', async () => {

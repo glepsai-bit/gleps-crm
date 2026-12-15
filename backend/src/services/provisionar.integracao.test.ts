@@ -184,6 +184,10 @@ beforeEach(() => {
   testarChaveMock.mockResolvedValue({ ok: true, message: 'Conexao OK' });
 });
 
+/** E4.3: o bloco dinâmico (memória, quem é a pessoa) vai numa mensagem `system` depois do histórico. */
+const dinamicoDe = (c: { messages: { role: string; content: string }[] }) =>
+  c.messages.filter((m) => m.role === 'system').map((m) => m.content).join('\n');
+
 describe('POST /admin/provisionar/agente', () => {
   it('cria base+docs, serviços, etapas, agenda, agente (prompt por seções) e fluxo em sombra — versão 1', async () => {
     const { token, user } = await superAdmin();
@@ -197,7 +201,11 @@ describe('POST /admin/provisionar/agente', () => {
     expect(d.productIds).toHaveLength(2);
     expect(Object.keys(d.etapas)).toEqual(['Em atendimento', 'Agendado', 'Com humano']);
     expect(d.profissionais).toEqual({ 'carlos@clinicavidaplena.com': carlos!.id });
-    expect(d.avisos).toEqual([]);
+    // E7.4: a conta do cenário tem inbox WhatsApp (Evolution, não oficial) e a clínica liga o follow-up —
+    // o ÚNICO aviso esperado é o do canal; qualquer outro aviso continua sendo falha.
+    expect(d.avisos).toHaveLength(1);
+    expect(d.avisos[0]).toContain('Evolution API (canal NÃO oficial');
+    expect(d.avisos[0]).toContain('janela de 24 h');
 
     // Base + 3 documentos marcados como do provisionamento, pendentes de indexação.
     const base = await prismaTest.knowledgeBase.findUnique({ where: { id: d.knowledgeBaseId } });
@@ -387,7 +395,7 @@ describe('POST /admin/provisionar/agente', () => {
     expect(agente!.systemPrompt).not.toContain('atendente virtual');
 
     const sobre = await prismaTest.knowledgeDoc.findFirst({ where: { baseId: d.knowledgeBaseId, title: 'Sobre o negócio' } });
-    expect(sobre?.content).toContain('- Limpeza de pele — R$ 180,00 por sessão (duração 60 min)');
+    expect(sobre?.content).toContain('- Limpeza de pele — R$ 180,00 por sessão');
 
     const flow = await prismaTest.flow.findUnique({ where: { id: d.flowId } });
     const graph = flow!.graph as { nodes: { id: string; type: string; config: Record<string, unknown> }[] };
@@ -804,15 +812,15 @@ describe('POST /agente/:id/simular (sombra, nada grava)', () => {
     // turno é identificado pela mensagem do lead em qualquer posição, não pela última.)
     const chamadas = chatMock.mock.calls.map((c) => c[0] as { system: string; messages: { role: string; content: string }[] });
     const confirmoDaA = chamadas.find(
-      (c) => c.system.includes('- nome: Ana') && c.messages.some((m) => m.role === 'user' && m.content === 'sim, confirmo')
+      (c) => dinamicoDe(c).includes('- nome: Ana') && c.messages.some((m) => m.role === 'user' && m.content === 'sim, confirmo')
     );
     // 2B: o fato vem no <estado> (depois do histórico), não no prompt fixo.
     expect(confirmoDaA?.system).not.toContain('RESERVA PENDENTE');
-    expect(confirmoDaA?.messages.find((m) => m.role === 'system')?.content).toMatch(/\nreserva_pendente: [^n].*Consulta clínica \(segura até às \d\d:\d\d\)\n/);
+    expect(confirmoDaA?.messages.filter((m) => m.role === 'system').pop()?.content).toMatch(/\nreserva_pendente: [^n].*Consulta clínica \(segura até às \d\d:\d\d\)\n/);
 
     // Sequencial: toda chamada da A vem antes de qualquer chamada da B.
-    const ultimaDaA = chamadas.map((c, i) => (c.system.includes('- nome: Ana') ? i : -1)).filter((i) => i >= 0).pop()!;
-    const primeiraDaB = chamadas.findIndex((c) => c.system.includes('- nome: Bruno'));
+    const ultimaDaA = chamadas.map((c, i) => (dinamicoDe(c).includes('- nome: Ana') ? i : -1)).filter((i) => i >= 0).pop()!;
+    const primeiraDaB = chamadas.findIndex((c) => dinamicoDe(c).includes('- nome: Bruno'));
     expect(ultimaDaA).toBeGreaterThanOrEqual(0);
     expect(primeiraDaB).toBeGreaterThan(ultimaDaA);
 
@@ -929,13 +937,13 @@ describe('POST /agente/:id/simular (sombra, nada grava)', () => {
     // E o <estado> desse turno já dizia que estava marcado.
     const chamadas = chatMock.mock.calls.map((c) => c[0] as { system: string; messages: { role: string; content: string }[] });
     const turnoDoObrigada = chamadas.find((c) => c.messages.some((m) => m.role === 'user' && m.content === 'obrigada!'));
-    const estadoDoObrigada = turnoDoObrigada?.messages.find((m) => m.role === 'system')?.content;
+    const estadoDoObrigada = turnoDoObrigada?.messages.filter((m) => m.role === 'system').pop()?.content;
     expect(estadoDoObrigada).toContain('fase: agendado');
     expect(estadoDoObrigada).toMatch(/\nagendamento: .+, Dr\. Carlos, Consulta clínica \(marcado\)\n/);
     expect(turnoDoObrigada?.system).not.toContain('CONSULTA MARCADA');
     // No turno do primeiro "confirmo" a reserva ainda estava pendente — e não havia consulta marcada.
     const turnoDoConfirmo = chamadas.find((c) => c.messages.some((m) => m.role === 'user' && m.content === 'sim, confirmo'));
-    const estadoDoConfirmo = turnoDoConfirmo?.messages.find((m) => m.role === 'system')?.content;
+    const estadoDoConfirmo = turnoDoConfirmo?.messages.filter((m) => m.role === 'system').pop()?.content;
     expect(estadoDoConfirmo).toMatch(/\nreserva_pendente: [^n]/);
     expect(estadoDoConfirmo).toContain('agendamento: nenhum');
 
@@ -958,7 +966,7 @@ describe('POST /agente/:id/simular (sombra, nada grava)', () => {
     const agentId = criado.body.data.agentId as string;
 
     chatMock.mockImplementation(async (req: { messages: { role: string; content: string }[] }) => {
-      const ultima = req.messages.at(-1)?.content ?? '';
+      const ultima = [...req.messages].reverse().find((m) => m.role === 'user')?.content ?? '';
       if (ultima === 'quebra') throw new Error('provider caiu');
       return respostaChat(JSON.stringify({ mensagem_de_resposta: 'ok', intencao: 'outro', rota: 'respondeu', resumo: 'ok' }));
     });
@@ -1012,9 +1020,9 @@ describe('POST /agente/:id/simular (sombra, nada grava)', () => {
 
     const chamadas = chatMock.mock.calls.map((c) => c[0] as { system: string; messages: { role: string; content: string }[] });
     const promptDe = (lead: string): string => {
-      const chamada = chamadas.find((c) => c.messages.at(-1)?.content === lead);
+      const chamada = chamadas.find((c) => c.messages.filter((m) => m.role === 'user').at(-1)?.content === lead);
       if (!chamada) throw new Error(`nenhuma chamada ao modelo com o lead "${lead}"`);
-      return chamada.system;
+      return `${chamada.system}\n${dinamicoDe(chamada)}`;
     };
 
     // Sem `contato`: nem o título, nem o bloco do contato.
@@ -1031,7 +1039,7 @@ describe('POST /agente/:id/simular (sombra, nada grava)', () => {
     expect(promptDe('oi')).not.toContain('QUEM É ESTA PESSOA');
     expect(promptDe('olá')).not.toContain('QUEM É ESTA PESSOA');
     // Em nenhuma chamada um título vazou para o modelo.
-    for (const c of chamadas) for (const t of titulos) expect(c.system).not.toContain(t);
+    for (const c of chamadas) for (const t of titulos) expect(`${c.system}\n${dinamicoDe(c)}`).not.toContain(t);
   });
 
   it('[F4] contato inválido na simulação → 400 em português, com o caminho', async () => {
@@ -1084,7 +1092,7 @@ describe('POST /agente/:id/simular (sombra, nada grava)', () => {
     const ORIGINAL = 'Entendo. A avaliação é uma consulta completa, sem compromisso de seguir com tratamento.';
     const REESCRITA = 'Entendo. A avaliação é uma consulta completa, e você decide depois se quer seguir.';
     chatMock.mockImplementation(async (req: { messages: { role: string; content: string }[] }) => {
-      const ultima = req.messages.at(-1)?.content ?? '';
+      const ultima = [...req.messages].reverse().find((m) => m.role === 'user')?.content ?? '';
       if (ultima === DEVOLUCAO) {
         // A reescrita tenta mudar a rota: não pode — só a fala é trocada.
         return respostaChat(JSON.stringify({ mensagem_de_resposta: REESCRITA, intencao: 'outro', rota: 'humano', motivo_transferencia: 'fora_do_escopo', resumo: 'mudou' }));
@@ -1217,7 +1225,10 @@ describe('[1D] simulação assíncrona, nome do lead e custo (E6.1, E6.4, E1.6)'
         ],
       });
     expect(res.status, JSON.stringify(res.body)).toBe(200);
-    const sistemas = chatMock.mock.calls.map((c) => (c[0] as { system: string }).system);
+    const sistemas = chatMock.mock.calls.map((c) => {
+      const req = c[0] as { system: string; messages: { role: string; content: string }[] };
+      return `${req.system}\n${dinamicoDe(req)}`;
+    });
     expect(sistemas.some((x) => x.includes('TituloSecreto') || x.includes('OutroTitulo'))).toBe(false);
     expect(sistemas.some((x) => x.includes('Marina'))).toBe(true);
     expect(res.body.data.conversas[0].nome).toBe('TituloSecreto'); // continua rótulo do relatório

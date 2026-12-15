@@ -8,6 +8,7 @@
  *      ├─ humano    → [etapa: Com humano] → [transferir para atendente]
  *      ├─ encerrou  → [resolver conversa]
  *      └─ agendou   → [etapa: Agendado] → [aguardar até Xh antes] → [lembrete]
+ *                      (consulta a menos de 24h: lembrete 2h antes; a menos de 3h: nenhum — E7.2)
  *
  * Decisões que fogem da letra do contrato, e por quê (ver docs/PROVISIONAMENTO.md):
  * - A transcrição de áudio fica no GATILHO (`transcreverAudio`), não num nó
@@ -23,6 +24,8 @@
  *   (em `mensagemAoTransferir`) só sai se ele não escreveu nada. O bloco
  *   "Avisar o lead" que existia aqui mandaria a mensagem fixa SEMPRE — duas
  *   mensagens para o lead.
+ * - E7.4: o envio do toque (`fuN_envia`) confere, no código, a janela de 24 h, a janela de
+ *   horário e o teto diário da conta (`flow/followup-politica.ts`) — vale para todos os agentes.
  * - O follow-up segue o trio da cadência existente (aguardar → conferir →
  *   agente escreve → envia), um trio por intervalo de `followup.tentativas`,
  *   dentro de `followup.janela`.
@@ -71,12 +74,24 @@ export const NOS = {
 const X = { esquerda: 60, centro: 380, direita: 700, maisDireita: 1020 };
 const PASSO_Y = 140;
 
-/** O lembrete que o lead recebe X horas antes — lê `{{agenda.*}}` gravado pelo bloco de atendimento. */
+/**
+ * O lembrete que o lead recebe antes da consulta — lê `{{agenda.*}}` gravado
+ * pelo bloco de atendimento (E7.3).
+ *
+ * Neutro quanto a gênero de propósito: "Avaliação marcado" / "Limpeza marcada"
+ * dependia do gênero do serviço, que o código não conhece. Sem predicativo,
+ * não há o que concordar. `profissionalExibicao` é preenchido pelo nó de espera
+ * (`agenda.profissionais[].nomeExibicao` do spec, ou o nome do usuário).
+ */
 export const TEXTO_DO_LEMBRETE =
-  'Oi! Passando para lembrar: {{agenda.servico}} marcado para {{agenda.rotulo}} com {{agenda.profissional}}. Se precisar remarcar, é só me avisar por aqui.';
+  'Oi! Lembrete do seu horário: {{agenda.servico}}, {{agenda.rotulo}}, com {{agenda.profissionalExibicao}}. Se precisar remarcar, é só me avisar por aqui.';
 
 /** Horas antes da reunião em que o lembrete sai. */
 export const HORAS_ANTES_DO_LEMBRETE = 24;
+/** E7.2 — consulta marcada para menos de 24 h: lembrete tantas horas antes. */
+export const HORAS_ANTES_DO_LEMBRETE_CURTO = 2;
+/** E7.2 — consulta a menos de tantas horas: nenhum lembrete. */
+export const HORAS_MINIMAS_PARA_LEMBRETE = 3;
 
 export function montarGrafo(p: ParametrosDoTemplate): FlowGraph {
   const { agentId, spec, etapas } = p;
@@ -200,7 +215,13 @@ export function montarGrafo(p: ParametrosDoTemplate): FlowGraph {
       id: NOS.aguardarReuniao,
       type: 'flow.aguardar',
       label: `Aguardar até ${HORAS_ANTES_DO_LEMBRETE}h antes da reunião`,
-      config: { modo: 'antes_da_reuniao', antesHoras: HORAS_ANTES_DO_LEMBRETE },
+      config: {
+        modo: 'antes_da_reuniao',
+        antesHoras: HORAS_ANTES_DO_LEMBRETE,
+        // E7.2: a menos de 24 h, lembra 2 h antes; a menos de 3 h, não lembra.
+        antesHorasCurto: HORAS_ANTES_DO_LEMBRETE_CURTO,
+        minimoHoras: HORAS_MINIMAS_PARA_LEMBRETE,
+      },
       position: { x: X.maisDireita, y: yPortas + PASSO_Y },
     });
     no({

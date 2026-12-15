@@ -399,3 +399,67 @@ describe('uma regeneração só, somando as regras', () => {
     expect(r.verificador).toEqual([]);
   });
 });
+
+describe('E3.5 — promessa sem ação, nome de ferramenta e data inventada', () => {
+  it('promessa sem ação: refaz COM ferramentas; a 2ª promessa transfere com verificador', async () => {
+    chatMock
+      .mockResolvedValueOnce(respostaChat(saida({ mensagem_de_resposta: 'Vou consultar de novo e reservar para você.' })))
+      .mockResolvedValueOnce(respostaChat(saida({ mensagem_de_resposta: 'Vou verificar e te retorno.' })));
+
+    const r = await rodar();
+
+    expect(chatMock).toHaveBeenCalledTimes(2);
+    expect(chamada(1).toolChoice).toBeUndefined(); // refeita com ferramentas
+    expect(r.structured).toMatchObject({ rota: 'humano', motivo_transferencia: 'verificador', mensagem_de_resposta: FIXA });
+    expect(r.motivoInternoDeTransferencia).toBe('verificador');
+    expect(r.verificador).toEqual([{ regra: 'promessa_sem_acao', trecho: 'Vou verificar e te retorno.', acao: 'transferiu' }]);
+  });
+
+  it('promessa na 1ª, fala concreta na 2ª: sai a nova, registrada como refez', async () => {
+    chatMock
+      .mockResolvedValueOnce(respostaChat(saida({ mensagem_de_resposta: 'Vou verificar e te retorno.' })))
+      .mockResolvedValueOnce(respostaChat(saida({ mensagem_de_resposta: 'Não tenho vaga na quinta. Posso na sexta de manhã?' })));
+    const r = await rodar();
+    expect(chatMock).toHaveBeenCalledTimes(2);
+    expect(r.structured).toMatchObject({ rota: 'respondeu', mensagem_de_resposta: 'Não tenho vaga na quinta. Posso na sexta de manhã?' });
+    expect(r.verificador).toEqual([{ regra: 'promessa_sem_acao', trecho: 'Vou verificar e te retorno.', acao: 'refez' }]);
+  });
+
+  it('nome de ferramenta: sai sem a frase, sem gastar regeneração, com alerta', async () => {
+    chatMock.mockResolvedValueOnce(
+      respostaChat(saida({ mensagem_de_resposta: 'Tenho quinta às 14h. Usei a consultar_horarios para conferir. Serve?' }))
+    );
+    const r = await rodar();
+    expect(chatMock).toHaveBeenCalledTimes(1);
+    expect(r.structured).toMatchObject({ rota: 'respondeu', mensagem_de_resposta: 'Tenho quinta às 14h. Serve?' });
+    expect(r.verificador).toEqual([
+      { regra: 'nome_de_ferramenta', trecho: 'Usei a consultar_horarios para conferir.', acao: 'frase_removida' },
+    ]);
+    expect(loggerMock.warn).toHaveBeenCalledWith('[verificador] segunda falha; o código corrigiu a resposta', expect.objectContaining({ regras: ['nome_de_ferramenta'] }));
+  });
+
+  it('data inventada: refaz com ferramentas; a data que o lead trouxe e a que a consulta devolveu passam', async () => {
+    chatMock
+      .mockResolvedValueOnce(respostaChat(saida({ mensagem_de_resposta: 'Tenho vaga em 22/12 às 15h. Serve?' })))
+      .mockResolvedValueOnce(respostaChat(saida({ mensagem_de_resposta: 'Tenho vaga na quinta às 14h. Serve?' })));
+    const r = await rodar();
+    expect(chatMock).toHaveBeenCalledTimes(2);
+    expect(chamada(1).toolChoice).toBeUndefined();
+    expect(r.verificador).toEqual([{ regra: 'data_inventada', trecho: 'Tenho vaga em 22/12 às 15h.', acao: 'refez' }]);
+
+    chatMock.mockReset();
+    chatMock.mockResolvedValueOnce(respostaChat(saida({ mensagem_de_resposta: 'Combinado, dia 22/12 às 15h. Serve?' })));
+    const ok = await rodar({ userMessage: 'pode ser dia 22 às 15h' });
+    expect(chatMock).toHaveBeenCalledTimes(1);
+    expect(ok.verificador).toEqual([]);
+  });
+
+  it('data inventada na 2ª vez: a mensagem não sai (verificador)', async () => {
+    chatMock
+      .mockResolvedValueOnce(respostaChat(saida({ mensagem_de_resposta: 'Tenho vaga em 22/12 às 15h.' })))
+      .mockResolvedValueOnce(respostaChat(saida({ mensagem_de_resposta: 'Então 23/12 às 10h.' })));
+    const r = await rodar();
+    expect(r.structured).toMatchObject({ rota: 'humano', motivo_transferencia: 'verificador', mensagem_de_resposta: FIXA });
+    expect(r.verificador?.[0]).toMatchObject({ regra: 'data_inventada', acao: 'transferiu' });
+  });
+});

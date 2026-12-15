@@ -1,10 +1,20 @@
 /**
  * PROVISIONAMENTO — o systemPrompt montado por SEÇÕES a partir do spec.
  *
- * Seções fixas, nesta ordem: IDENTIDADE · SOBRE O NEGÓCIO · CATÁLOGO · COMO
- * ATENDER · COMO VENDER (só papel sdr) · AGENDA · REGRAS · TRANSFERÊNCIA ·
- * ESTILO · FOLLOW-UP (só com cadência) · FORMATO DA RESPOSTA. Uma seção sem
- * conteúdo no spec não entra — prompt curto é prompt obedecido.
+ * ONDA 3 (E4.3): instruções primeiro, dados no fim, e nada que varie por turno
+ * (data, nome do lead, memória) — o prompt é a parte FIXA do agente, idêntica
+ * byte a byte em todo turno e conversa (prefixo de cache). Ordem: IDENTIDADE ·
+ * PERSONA (v1.2) · REGRAS (precedência) · TRANSFERÊNCIA · ESTILO · AGENDA
+ * (ferramentas) · COMO ATENDER · COMO VENDER (só papel sdr) · QUEM NÃO
+ * ATENDEMOS (v1.2) · EXEMPLOS (v1.2) · SOBRE O NEGÓCIO e CATÁLOGO (em XML) ·
+ * FORMATO DA RESPOSTA. Uma seção sem conteúdo no spec não entra — prompt curto
+ * é prompt obedecido.
+ *
+ * ONDA 3 (E4.2): o catálogo não mostra duração nem "sob consulta" (o modelo
+ * copiava o rótulo para o lead); `negocio.sobre` entra uma vez (o motor não
+ * repete o `businessContext` quando ele já está aqui); a seção FOLLOW-UP não
+ * está mais no prompt de atendimento: o motor a injeta só no nó de follow-up
+ * (`FOLLOWUP_PROMPT_HINT` com o objetivo do toque).
  *
  * ETAPA G (piloto da Sofia) mudou quatro coisas que deixavam o agente pior:
  * - IDENTIDADE não se apresenta como "atendente virtual"; só confirma que é
@@ -19,7 +29,8 @@
  * base, etapas reais) o `ai-agent.service` acrescenta em tempo de execução.
  */
 
-import { servicosAgendaveis, type SpecV1 } from './spec';
+import { servicosAgendaveis, textoDaRegraDeTransferencia, type SpecV1 } from './spec';
+import { regraDePrecoParaOPrompt, valorDoServicoPodeAparecer } from './politica-preco';
 import {
   INTENCOES,
   ROTAS,
@@ -27,7 +38,6 @@ import {
   MOTIVO_FORA_DO_ESCOPO,
   chavesDeTransferencia,
 } from '../ai/saida-do-agente';
-import { FOLLOWUP_PROMPT_HINT } from '../flow/followup-graph';
 
 /** Teto do prompt gerado. Acima disso o operador precisa encurtar o briefing. */
 export const LIMITE_PROMPT_CHARS = 30_000;
@@ -91,29 +101,32 @@ export function moeda(v: number): string {
 }
 
 /**
- * Linha do catálogo: "Nome — R$ X por <unidade> (duração Y min) — descrição".
- * Sem valor (ausente/null) → "valor sob consulta"; `valorPadrao: 0` → "gratuito";
- * sem unidade → só o valor; sem duração → sem parênteses. É a mesma linha que
+ * Linha do catálogo: "Nome — R$ X por <unidade> — descrição" (E4.2: sem duração
+ * e sem "sob consulta" — rótulo interno que o modelo repetia ao lead).
+ * Sem valor (ausente/null) → a linha vem sem valor; `valorPadrao: 0` →
+ * "gratuito"; sem unidade → só o valor. `mostrarValor: false` (E5.2: a política
+ * de preço esconde o valor) omite o valor de tratamento. É a mesma linha que
  * vai para o doc "Sobre o negócio".
  */
-export function linhaDoCatalogo(s: SpecV1['servicos'][number]): string {
-  const preco =
-    s.valorPadrao == null
-      ? 'valor sob consulta'
-      : s.valorPadrao > 0
-        ? `${moeda(s.valorPadrao)}${s.unidade ? ` ${UNIDADE[s.unidade]}` : ''}`
-        : 'gratuito';
-  const duracao = s.duracaoMinutos != null ? ` (duração ${s.duracaoMinutos} min)` : '';
-  const desc = s.descricao?.trim() ? ` — ${s.descricao.trim()}` : '';
-  return `${s.nome.trim()} — ${preco}${duracao}${desc}`;
+export function linhaDoCatalogo(s: SpecV1['servicos'][number], mostrarValor = true): string {
+  const partes = [s.nome.trim()];
+  if (s.valorPadrao != null && (mostrarValor || s.valorPadrao <= 0)) {
+    partes.push(s.valorPadrao > 0 ? `${moeda(s.valorPadrao)}${s.unidade ? ` ${UNIDADE[s.unidade]}` : ''}` : 'gratuito');
+  }
+  if (s.descricao?.trim()) partes.push(s.descricao.trim());
+  return partes.join(' — ');
+}
+
+/** A linha do catálogo já filtrada pela `politicas.preco` do spec (prompt e base usam a mesma). */
+export function linhaDoCatalogoDoSpec(spec: SpecV1, s: SpecV1['servicos'][number]): string {
+  return linhaDoCatalogo(s, valorDoServicoPodeAparecer(spec, s));
 }
 
 function secaoIdentidade(spec: SpecV1): string {
   const { agente, negocio } = spec;
-  const linhas = [
-    `Você é ${agente.nome}, ${PAPEL[agente.papel]} de ${negocio.nome} (${SEGMENTO[negocio.segmento]}), no WhatsApp.`,
-    `Seu tom é ${TOM[agente.tom]}.`,
-  ];
+  const linhas = [`Você é ${agente.nome}, ${PAPEL[agente.papel]} de ${negocio.nome} (${SEGMENTO[negocio.segmento]}), no WhatsApp.`];
+  // v1.2: com persona, o tom mora na seção PERSONA e `agente.tom` é ignorado.
+  if (!temPersona(spec)) linhas.push(`Seu tom é ${TOM[agente.tom]}.`);
   if (agente.apresentacao?.trim()) {
     linhas.push(
       `Na primeira mensagem de uma conversa nova, apresente-se de forma natural, usando como base (inspiração, não frase pronta para repetir): "${agente.apresentacao.trim()}". Depois não se apresente de novo.`
@@ -127,28 +140,51 @@ function secaoIdentidade(spec: SpecV1): string {
   return `IDENTIDADE\n\n${linhas.join('\n')}`;
 }
 
+function temPersona(spec: SpecV1): boolean {
+  const p = spec.agente.persona;
+  return !!p && !!(p.personalidade || p.tom || p.tamanho || p.variedade);
+}
+
+/** v1.2 — a persona logo depois da identidade: como o agente soa, não o que ele faz. */
+function secaoPersona(spec: SpecV1): string {
+  const p = spec.agente.persona;
+  if (!p || !temPersona(spec)) return '';
+  const linhas: string[] = [];
+  if (p.personalidade) linhas.push(`Personalidade: ${p.personalidade}`);
+  if (p.tom) linhas.push(`Tom: ${p.tom}`);
+  if (p.tamanho) linhas.push(`Tamanho das mensagens: ${p.tamanho}`);
+  if (p.variedade) linhas.push(`Variedade: ${p.variedade}`);
+  return `PERSONA\n\n${linhas.join('\n')}`;
+}
+
 function secaoNegocio(spec: SpecV1): string {
   const n = spec.negocio;
   const partes = [n.sobre.trim()];
   if (n.endereco?.trim()) partes.push(`Endereço: ${n.endereco.trim()}`);
   if (n.contato?.trim()) partes.push(`Contato: ${n.contato.trim()}`);
   if (n.diferenciais.length > 0) partes.push(`Diferenciais:\n${lista(n.diferenciais)}`);
-  return `SOBRE O NEGÓCIO\n\n${partes.join('\n')}`;
+  return `SOBRE O NEGÓCIO\n\n<negocio>\n${partes.join('\n')}\n</negocio>`;
 }
 
 function secaoCatalogo(spec: SpecV1): string {
   if (spec.servicos.length === 0) return '';
-  const linhas = spec.servicos.map((s) => `- ${linhaDoCatalogo(s)}`);
-  const regras = [
-    'Cite o preço exatamente como está aqui, com a unidade informada ("por sessão", "por mês"…). Para item SEM unidade, diga só o valor — nunca acrescente "cada", "por sessão" ou "por mês" por conta própria.',
-  ];
+  const linhas = spec.servicos.map((s) => `- ${linhaDoCatalogoDoSpec(spec, s)}`);
+  const regras: string[] = [];
+  const mostraValor = spec.servicos.some((s) => (s.valorPadrao ?? 0) > 0 && valorDoServicoPodeAparecer(spec, s));
+  if (mostraValor) {
+    regras.push(
+      'Cite o preço exatamente como está aqui, com a unidade informada ("por sessão", "por mês"…). Para item SEM unidade, diga só o valor — nunca acrescente "cada", "por sessão" ou "por mês" por conta própria.'
+    );
+  }
   if (spec.servicos.some((s) => s.valorPadrao == null)) {
-    regras.push('"Valor sob consulta": não invente nem estime. Diga que a equipe passa o valor e ofereça o próximo passo (agendamento ou transferência).');
+    regras.push('Item sem valor na lista: não invente nem estime. Diga que a equipe passa o valor e ofereça o próximo passo (agendamento ou transferência).');
   }
+  regras.push(...regraDePrecoParaOPrompt(spec));
   if (spec.servicos.some((s) => !s.agendavel)) {
-    regras.push('Só os itens com duração se marcam pelas ferramentas de agenda; os outros você apresenta e encaminha.');
+    regras.push('Só os serviços que as ferramentas de agenda listam se marcam por elas; os outros você apresenta e encaminha.');
   }
-  return `CATÁLOGO\n\n${linhas.join('\n')}\n\nRegras do catálogo:\n${lista(regras)}`;
+  const regrasTxt = regras.length > 0 ? `\n\nRegras do catálogo:\n${lista(regras)}` : '';
+  return `CATÁLOGO\n\n<catalogo>\n${linhas.join('\n')}\n</catalogo>${regrasTxt}`;
 }
 
 function secaoComoAtender(spec: SpecV1): string {
@@ -182,7 +218,7 @@ function secaoComoVender(spec: SpecV1): string {
   const blocos: string[] = [`Objetivo da conversa: ${OBJETIVO_DE_VENDA[objetivo]}.`];
   const roteiro = v && v.roteiro.length > 0 ? v.roteiro : ROTEIRO_PADRAO;
   blocos.push(
-    `Roteiro (siga o roteiro; pule a etapa cujo dado a pessoa já deu e, quando ela já trouxe o interesse, vá para a oferta):\n${numerada(roteiro)}`
+    `Roteiro (siga o roteiro; pule a etapa cujo dado a pessoa já deu e, quando ela já trouxe o interesse, vá para a oferta):\n${numerada(roteiro.map(textoDaEtapa))}`
   );
   if (v && v.gatilhos.length > 0) {
     blocos.push(`Quando oferecer (gatilhos — ao ver um deles, é hora de propor o próximo passo):\n${lista(v.gatilhos)}`);
@@ -196,6 +232,18 @@ function secaoComoVender(spec: SpecV1): string {
   }
   blocos.push('Nunca pressione: se a pessoa disser que não é o momento, aceite e deixe a porta aberta.');
   return `COMO VENDER\n\n${blocos.join('\n\n')}`;
+}
+
+type EtapaDoRoteiro = NonNullable<SpecV1['vendas']>['roteiro'][number];
+
+/** Etapa do roteiro em uma linha: a string como veio, ou o objeto v1.2 por extenso. */
+function textoDaEtapa(e: EtapaDoRoteiro): string {
+  if (typeof e === 'string') return e;
+  const partes = [`${e.etapa.trim()} — ${e.objetivo.trim()}`];
+  if (e.exemplo?.trim()) partes.push(`Exemplo: "${e.exemplo.trim()}"`);
+  if (e.saiQuando?.trim()) partes.push(`Sai quando: ${e.saiQuando.trim()}`);
+  if (e.pulaSe?.trim()) partes.push(`Pule se: ${e.pulaSe.trim()}`);
+  return partes.join('. ');
 }
 
 /** Célula de tabela markdown: sem quebra de linha nem barra vertical. */
@@ -249,7 +297,11 @@ function secaoRegras(spec: SpecV1): string {
     );
   }
   if (r.sempreTransferir.length > 0) {
-    blocos.push(`SEMPRE transfira para um humano (rota "humano") quando aparecer:\n${lista(r.sempreTransferir)}`);
+    // Item com chave (v1.2) diz qual `motivo_transferencia` usar; o sem chave segue como sempre.
+    const itens = r.sempreTransferir.map((i) =>
+      typeof i === 'string' ? i : `${textoDaRegraDeTransferencia(i)} (motivo_transferencia: ${i.chave})`
+    );
+    blocos.push(`SEMPRE transfira para um humano (rota "humano") quando aparecer:\n${lista(itens)}`);
   }
   if (r.limites.length > 0) blocos.push(`Limites:\n${lista(r.limites)}`);
   if (r.linksUteis.length > 0) {
@@ -287,21 +339,22 @@ function secaoEstilo(): string {
   );
 }
 
-function secaoFollowup(spec: SpecV1): string {
-  if (!spec.followup.ativo) return '';
-  const f = spec.followup;
-  const partes = ['FOLLOW-UP\n\n' + FOLLOWUP_PROMPT_HINT];
-  if (f.mensagens.length > 0) {
-    partes.push(
-      'Mensagem de referência de cada toque (adapte ao contexto; onde estiver {{nome}}, use o nome do lead se souber, senão omita):\n' +
-        f.mensagens.map((m, i) => `- Toque ${i + 1}: "${m.trim()}"`).join('\n')
-    );
-  } else {
-    partes.push(
-      `Mensagem de referência do follow-up (adapte ao contexto; onde estiver {{nome}}, use o nome do lead se souber, senão omita): "${f.mensagem.trim()}"`
-    );
-  }
-  return partes.join('\n\n');
+/** v1.2 — quem não é atendido e a resposta cordial (fora de `regras.limites`). */
+function secaoNaoAtende(spec: SpecV1): string {
+  if (spec.naoAtende.length === 0) return '';
+  const itens = spec.naoAtende.map((n) => `- ${n.situacao.trim()} → ${n.resposta.trim()}`);
+  return `QUEM NÃO ATENDEMOS\n\nQuando a pessoa for um destes casos, responda com cordialidade neste sentido (adapte as palavras):\n${itens.join('\n')}`;
+}
+
+/** v1.2 — exemplos de tom e sequência, em XML. */
+function secaoExemplos(spec: SpecV1): string {
+  if (spec.exemplos.length === 0) return '';
+  const attr = (t: string) => t.trim().replace(/"/g, "'").replace(/\s*\n+\s*/g, ' ');
+  const blocos = spec.exemplos.map(
+    (e) =>
+      `<exemplo caso="${attr(e.caso)}">\n${e.dialogo.map((d) => `Lead: ${d.lead.trim()}\nAgente: ${d.agente.trim()}`).join('\n')}\n</exemplo>`
+  );
+  return `EXEMPLOS\n\nSão exemplos de tom e sequência; varie as palavras, não copie.\n\n${blocos.join('\n\n')}`;
 }
 
 function secaoFormato(): string {
@@ -320,19 +373,25 @@ function secaoFormato(): string {
   );
 }
 
-/** Monta o prompt. Lança se passar do teto — o 400 explica o que encurtar. */
+/**
+ * Monta o prompt (a parte FIXA do agente). Lança se passar do teto — o 400
+ * explica o que encurtar. O follow-up NÃO entra aqui (E4.2): o motor o injeta
+ * no nó de follow-up.
+ */
 export function montarPrompt(spec: SpecV1): string {
   const secoes = [
     secaoIdentidade(spec),
-    secaoNegocio(spec),
-    secaoCatalogo(spec),
-    secaoComoAtender(spec),
-    secaoComoVender(spec),
-    secaoAgenda(spec),
+    secaoPersona(spec),
     secaoRegras(spec),
     secaoTransferencia(spec),
     secaoEstilo(),
-    secaoFollowup(spec),
+    secaoAgenda(spec),
+    secaoComoAtender(spec),
+    secaoComoVender(spec),
+    secaoNaoAtende(spec),
+    secaoExemplos(spec),
+    secaoNegocio(spec),
+    secaoCatalogo(spec),
     secaoFormato(),
   ].filter((s) => s.trim() !== '');
   const prompt = secoes.join(SEPARADOR);
@@ -370,7 +429,7 @@ export function schemaDeSaida(spec?: Pick<SpecV1, 'regras'>) {
   const chaves = chavesDeTransferencia(itens);
   const motivos = [...chaves, MOTIVO_FORA_DO_ESCOPO];
   const legenda = [
-    ...chaves.map((k, i) => `${k} = ${String(itens[i]).trim().slice(0, 80)}`),
+    ...chaves.map((k, i) => `${k} = ${textoDaRegraDeTransferencia(itens[i]).trim().slice(0, 80)}`),
     `${MOTIVO_FORA_DO_ESCOPO} = a pessoa insiste num pedido que você não pode atender`,
   ].join('; ');
   return {

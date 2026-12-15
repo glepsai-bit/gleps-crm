@@ -56,6 +56,9 @@ model Account {
   /// Aquecimento: falha de infraestrutura (Evolution fora, timeout) pausa a
   /// conta inteira até aqui, sem punir nenhum número (migration 0070).
   warmupInfraPausaAte    DateTime?     @map("warmup_infra_pausa_ate") @db.Timestamptz
+  /// Política de envio do follow-up (E7.4, migration 0081): janela de horário,
+  /// teto diário e janela de 24 h. NULL = padrão (flow/followup-politica.ts).
+  followupPolitica       Json?         @map("followup_politica")
 
   // Evolution API Integration (WhatsApp non-official) — T-022 FitPark
   // @deprecated Usar SystemSettings global. Estes campos permanecem como override
@@ -940,6 +943,8 @@ model AgendaProfissional {
   horarios         Json    @default("{}")
   /// Folga entre um atendimento e o próximo, em minutos.
   intervaloMinutos Int     @default(0) @map("intervalo_minutos")
+  /// Como o lead lê o nome ("Dra. Natiele"). NULL = nome do usuário (E7.3, migration 0081).
+  nomeExibicao     String? @map("nome_exibicao") @db.VarChar(120)
 
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz
   updatedAt DateTime @default(now()) @updatedAt @map("updated_at") @db.Timestamptz

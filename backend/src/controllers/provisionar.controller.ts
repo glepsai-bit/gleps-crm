@@ -10,6 +10,7 @@ import {
 } from '../services/provisionar.service';
 import { specSchema, parseEmPortugues, SEGMENTOS, type Segmento } from '../services/provisionar/spec';
 import { simulacoesService } from '../services/provisionar/simulacoes';
+import { sessoesService } from '../services/provisionar/sessoes';
 import { conversasTeste } from '../services/provisionar/conversas-teste';
 
 /**
@@ -62,6 +63,70 @@ const iaSchema = z.object({
     .nullable(),
 });
 
+const horarioInicialSchema = z
+  .object({
+    servico: z.string().trim().min(1, 'servico é obrigatório').max(120),
+    inicio: z.string().trim().min(1, 'inicio é obrigatório (ISO 8601)').max(40),
+    profissional: z.string().trim().min(1, 'profissional é obrigatório').max(120),
+  })
+  .strict('só aceita servico, inicio e profissional');
+
+// E6.3 — o estado de partida da conversa simulada.
+const estadoInicialSchema = z
+  .object({
+    agendamento: horarioInicialSchema.nullish(),
+    reservaPendente: horarioInicialSchema.nullish(),
+    oferta: z
+      .array(
+        z
+          .object({
+            inicio: z.string().trim().min(1, 'inicio é obrigatório (ISO 8601)').max(40),
+            profissional: z.string().trim().min(1, 'profissional é obrigatório').max(120),
+            servico: z.string().trim().min(1).max(120).optional(),
+          })
+          .strict('só aceita inicio, profissional e servico')
+      )
+      .max(8, 'a oferta tem no máximo 8 horários')
+      .nullish(),
+    valorJaInformado: z.boolean({ invalid_type_error: 'valorJaInformado precisa ser true ou false' }).nullish(),
+  })
+  .strict('estadoInicial só aceita agendamento, reservaPendente, oferta e valorJaInformado');
+
+// E6.5 — resultado forçado de ferramenta num turno (1 = primeira mensagem do lead).
+const injetarErroSchema = z
+  .array(
+    z
+      .object({
+        turno: z.number({ invalid_type_error: 'turno precisa ser número' }).int().min(1, 'turno começa em 1').max(40, 'turno passa de 40'),
+        ferramenta: z.string().trim().min(1, 'ferramenta é obrigatória').max(80),
+        resultado: z.string().min(1, 'resultado é obrigatório').max(2000, 'resultado passa de 2000 caracteres'),
+      })
+      .strict('injetarErro só aceita turno, ferramenta e resultado')
+  )
+  .max(20, 'no máximo 20 injeções por conversa');
+
+const contatoSimuladoSchema = z
+  .object({
+    nome: z
+      .string({ invalid_type_error: 'contato.nome precisa ser texto' })
+      .trim()
+      .min(1, 'contato.nome vazio: omita o campo para simular um contato sem nome')
+      .max(80, 'contato.nome passa de 80 caracteres')
+      .nullish(),
+  })
+  .strict('contato só aceita o campo nome');
+
+const sessaoSchema = z.object({
+  nome: z.string().trim().min(1).max(80).optional(),
+  contato: contatoSimuladoSchema.nullish(),
+  estadoInicial: estadoInicialSchema.nullish(),
+  injetarErro: injetarErroSchema.nullish(),
+});
+
+const sessaoMensagemSchema = z.object({
+  mensagem: z.string().trim().min(1, 'mensagem vazia').max(2000, 'mensagem passa de 2000 caracteres'),
+});
+
 const simularSchema = z.object({
   conversas: z
     .array(
@@ -86,6 +151,9 @@ const simularSchema = z.object({
           })
           .strict('contato só aceita o campo nome')
           .nullish(),
+        // E6.3 / E6.5 — ver docs/PROVISIONAMENTO.md 6.6c.
+        estadoInicial: estadoInicialSchema.nullish(),
+        injetarErro: injetarErroSchema.nullish(),
       })
     )
     .min(1, 'informe ao menos uma conversa')
@@ -216,6 +284,57 @@ export class ProvisionarController {
     try {
       const jobId = parseEmPortugues(uuid('jobId'), req.params.jobId);
       res.json({ data: await simulacoesService.obter(req.params.agentId as string, jobId) });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /** E6.6 — POST …/simular/sessao: abre uma conversa mantida entre chamadas. */
+  async sessaoCriar(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const body = parseEmPortugues(sessaoSchema, req.body ?? {});
+      const agente = await provisionarService.agenteParaSimular(req.params.agentId as string);
+      const sessao = await sessoesService.criar({
+        accountId: agente.accountId,
+        agentId: agente.agentId,
+        nome: body.nome ?? null,
+        contato: body.contato ?? null,
+        estadoInicial: body.estadoInicial ?? null,
+        injetarErro: body.injetarErro ?? null,
+      });
+      res.status(201).json({ data: sessao });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /** E6.6 — POST …/simular/sessao/:id/mensagem — { mensagem }. */
+  async sessaoMensagem(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const id = parseEmPortugues(uuid('sessaoId'), req.params.id);
+      const body = parseEmPortugues(sessaoMensagemSchema, req.body ?? {});
+      res.json({ data: await sessoesService.mensagem(req.params.agentId as string, id, body.mensagem) });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /** E6.6 — GET …/simular/sessao/:id. */
+  async sessaoObter(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const id = parseEmPortugues(uuid('sessaoId'), req.params.id);
+      res.json({ data: sessoesService.obter(req.params.agentId as string, id) });
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /** E6.6 — DELETE …/simular/sessao/:id. */
+  async sessaoEncerrar(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const id = parseEmPortugues(uuid('sessaoId'), req.params.id);
+      sessoesService.encerrar(req.params.agentId as string, id);
+      res.json({ data: { encerrada: true } });
     } catch (error) {
       next(error);
     }

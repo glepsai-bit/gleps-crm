@@ -24,12 +24,20 @@
  * - efeito anunciado sem ferramenta com sucesso (`marcado_sem_agendar`,
  *   `reservei_sem_reserva`, `remarcado_sem_remarcar`, `cancelado_sem_cancelar`) — E3.2;
  * - `termo_vetado` (agora com a 2ª falha: `removerFrases`) e `valor_nao_permitido` — E3.3;
- * - `transferencia_mal_formada` — rota humano com >2 frases, "?" ou pedido de dado — E3.4.
+ * - `transferencia_mal_formada` — rota humano com >2 frases, "?" ou pedido de dado — E3.4;
+ * - `promessa_sem_acao` ("vou verificar", "te retorno"), `nome_de_ferramenta` (a fala cita a
+ *   ferramenta) e `data_inventada` (data que não veio da agenda nem do lead) — E3.5.
  *
  * Módulo puro de propósito: sem banco, sem modelo, sem import de serviço (só `agenda/valor.ts`, também puro) — é o
  * que deixa testar a regra letra a letra e importar daqui sem arrastar nada.
  */
 
+import { valoresPermitidosPelaPolitica } from '../provisionar/politica-preco';
+
+/** O spec traz `politicas.preco`? (Sem ela, vale o catálogo inteiro, como na v1.1.) */
+function politicaDePrecoDoSpec(spec: unknown): boolean {
+  return !!(spec as { politicas?: { preco?: unknown } | null })?.politicas?.preco;
+}
 import { valoresCitados, formatarValor } from '../agenda/valor';
 
 /** Tetos de `regras.nuncaDizer` no spec. O leitor do spec gravado corta nos mesmos. */
@@ -53,7 +61,10 @@ export type RegraDeSaida =
   | 'remarcado_sem_remarcar'
   | 'cancelado_sem_cancelar'
   | 'valor_nao_permitido'
-  | 'transferencia_mal_formada';
+  | 'transferencia_mal_formada'
+  | 'promessa_sem_acao'
+  | 'nome_de_ferramenta'
+  | 'data_inventada';
 
 /** As regras de saída DESTE agente, lidas do spec gravado. Lista vazia = regra desligada. */
 export interface RegrasDeSaida {
@@ -254,6 +265,12 @@ export interface ContextoDaFala {
   valoresPermitidos: readonly number[] | null;
   /** Liga a regra da transferência (agente provisionado, com spec). */
   verificarTransferencia: boolean;
+  /**
+   * E3.5 — os textos de onde uma data pode vir: retorno das ferramentas do turno, `<estado>`
+   * (oferta, reserva, agendamento), a mensagem do lead e o histórico, o AGORA e o prompt.
+   * `null`/ausente = regra `data_inventada` desligada.
+   */
+  textosComDatas?: readonly string[] | null;
 }
 
 /** Uma regra quebrada. `trecho` = a frase (cortada) que quebrou; `devolucao` = o que o modelo lê. */
@@ -265,6 +282,11 @@ export interface Achado {
   termos?: string[];
   /** `valor_nao_permitido`: os valores citados que não estão na lista. */
   valores?: number[];
+  /**
+   * E3.5: o código corrige sozinho, sem pedir nova resposta ao modelo (`nome_de_ferramenta`:
+   * a frase sai e há alerta). Não conta para refazer o turno nem entra na devolução.
+   */
+  semRefazer?: boolean;
 }
 
 /** O registro de uma decisão do verificador — é o que o relatório do simulador mostra por turno. */
@@ -362,7 +384,7 @@ const DEVOLUCAO_DE_EFEITO: Record<RegraDeEfeito, string> = {
     'dizer que cancelou.',
 };
 
-/** As regras de efeito que são pedido de ferramenta: a regeneração delas roda COM ferramentas. */
+/** As regras de efeito que são pedido de ferramenta: a regeneração delas roda COM ferramentas. (E3.5 acrescenta `REGRAS_COM_FERRAMENTA`.) */
 export type RegraDeEfeito = 'marcado_sem_agendar' | 'reservei_sem_reserva' | 'remarcado_sem_remarcar' | 'cancelado_sem_cancelar';
 export const REGRAS_DE_EFEITO: readonly RegraDeSaida[] = [
   'marcado_sem_agendar',
@@ -478,12 +500,15 @@ export const regraDeValor: RegraDaFala = (fala, ctx) => {
 };
 
 /**
- * Gancho da E5.2: os valores que `politicas.preco` autorizar. Hoje o spec não
- * tem o campo; quando tiver, é aqui que ele entra na lista (e a frase pivô da
- * política vira a resposta segura da 2ª falha).
+ * E5.2 — os valores que o spec autoriza dizer, pela `politicas.preco`:
+ * `informar` (ou sem política) = todos os `servicos[].valorPadrao` > 0;
+ * `so_da_etapa_agendada` = só os dos serviços agendáveis; `faixa` e `nunca` =
+ * nenhum (só o que o lead trouxe ou a ferramenta devolveu, ver abaixo). A frase
+ * pivô da política (`politicas.preco.frasePivo`) é a resposta segura da 2ª falha.
  */
-export function valoresDaPolitica(_spec: unknown): number[] {
-  return [];
+export function valoresDaPolitica(spec: unknown): number[] {
+  // Sem `politicas.preco` o catálogo já entra pelo laço de `valoresPermitidosDoAgente` (sem duplicar).
+  return politicaDePrecoDoSpec(spec) ? [...new Set(valoresPermitidosPelaPolitica(spec))] : [];
 }
 
 /**
@@ -499,7 +524,8 @@ export function valoresPermitidosDoAgente(
   if (!spec || typeof spec !== 'object' || Array.isArray(spec)) return null;
   const servicos = (spec as { servicos?: unknown }).servicos;
   const lista: number[] = [];
-  if (Array.isArray(servicos)) {
+  // Com `politicas.preco` quem decide o que do catálogo pode ser dito é a política (E5.2).
+  if (Array.isArray(servicos) && !politicaDePrecoDoSpec(spec)) {
     for (const s of servicos) {
       const v = (s as { valorPadrao?: unknown } | null)?.valorPadrao;
       if (typeof v === 'number' && Number.isFinite(v) && v > 0) lista.push(v);
@@ -545,6 +571,174 @@ export const regraDeTransferencia: RegraDaFala = (fala, ctx) => {
 };
 
 // ---------------------------------------------------------------------------
+// E3.5 — promessa sem ação, nome de ferramenta e data que não veio da agenda
+// ---------------------------------------------------------------------------
+
+/**
+ * Regras cuja regeneração roda COM ferramentas (o modelo pode cumprir o que
+ * prometeu, ou consultar a agenda) e que, na 2ª falha, tiram a mensagem do ar:
+ * a conversa vai para humano com o motivo interno `verificador`.
+ */
+export const REGRAS_COM_FERRAMENTA: readonly RegraDeSaida[] = [
+  ...REGRAS_DE_EFEITO,
+  'promessa_sem_acao',
+  'data_inventada',
+];
+
+/**
+ * (a) A fala promete uma ação que ela mesma não faz: "vou verificar", "te retorno",
+ * "vejo com a equipe", "vou consultar de novo". Com rota `respondeu` o turno acaba
+ * ali — ninguém volta. Pergunta ("posso verificar?") não é promessa.
+ */
+const PROMESSA_SEM_ACAO = new RegExp(
+  [
+    String.raw`\b(?:eu\s+)?vou\s+(?:so\s+|ja\s+|entao\s+|rapidinho\s+)?(?:verificar|confirmar|checar|conferir|consultar|olhar|ver\b|reservar|marcar|agendar|remarcar|cancelar|buscar|procurar|pesquisar|analisar|falar com|ver com|ver isso|ver se)`,
+    String.raw`\bdeixa\s+eu\s+(?:verificar|ver|consultar|checar|conferir|confirmar|olhar)\b`,
+    String.raw`\bte\s+(?:retorno|dou\s+(?:um\s+)?retorno|aviso|confirmo|respondo|falo|mando)\b`,
+    String.raw`\b(?:retorno|volto|falo)\s+(?:para|pra|com)\s+(?:voce|vc)\b`,
+    String.raw`\bvolto\s+(?:ja|logo|em\s+breve|aqui)\b`,
+    String.raw`\bvejo\s+(?:isso\s+)?com\s+(?:a\s+|o\s+)?(?:equipe|time|doutor|doutora|dra?\.?|setor|responsavel|financeiro|recepcao)`,
+    String.raw`\b(?:so\s+)?um\s+(?:momento|minutinho|instante)\b`,
+    String.raw`\baguarde\b`,
+    String.raw`\bja\s+(?:volto|te\s+(?:retorno|confirmo|respondo|aviso))\b`,
+  ].join('|')
+);
+
+export const DEVOLUCAO_PROMESSA_SEM_ACAO =
+  'Sua resposta promete uma ação que não acontece ("vou verificar", "te retorno", "vou consultar de novo"). ' +
+  'Faça a ação agora, com a ferramenta, e responda com o resultado; se não consegue fazer, diga isso sem prometer retorno.';
+
+export const regraDePromessaSemAcao: RegraDaFala = (fala, ctx) => {
+  if (ctx.rota !== 'respondeu') return [];
+  for (const frase of dividirEmFrases(fala)) {
+    if (frase.includes('?')) continue;
+    const n = normalizar(frase);
+    for (const m of n.matchAll(new RegExp(PROMESSA_SEM_ACAO.source, 'g'))) {
+      const antes = n.slice(Math.max(0, (m.index ?? 0) - JANELA_DA_NEGACAO), m.index ?? 0);
+      if (/\b(?:nao|nunca)\b/.test(antes)) continue;
+      return [{ regra: 'promessa_sem_acao', trecho: cortar(frase), devolucao: DEVOLUCAO_PROMESSA_SEM_ACAO }];
+    }
+  }
+  return [];
+};
+
+/**
+ * (b) Nome interno na fala. Os nomes com `_` não existem em português e valem sempre;
+ * as palavras comuns ("reservar", "agendar") só valem em forma de código — entre
+ * crase/aspas/parênteses, com "()", ou ao lado de "ferramenta"/"função".
+ */
+const NOME_COM_SUBLINHADO = /\b(?:consultar_horarios|minha_reuniao|consultar_especialista|horarios_oferecidos|reserva_pendente|motivo_transferencia|mensagem_de_resposta)\b|<\/?estado>/;
+const VERBOS_DE_FERRAMENTA = String.raw`(?:reservar|agendar|remarcar|cancelar|lembrar)`;
+const NOME_EM_FORMA_DE_CODIGO = new RegExp(
+  [
+    String.raw`[\x60"'(]\s*${VERBOS_DE_FERRAMENTA}\s*[\x60"')]`,
+    String.raw`\b${VERBOS_DE_FERRAMENTA}\(\)`,
+    String.raw`\b(?:ferramenta|funcao|tool)\s+(?:de\s+|chamad[ao]\s+)?${VERBOS_DE_FERRAMENTA}\b`,
+    String.raw`\b${VERBOS_DE_FERRAMENTA}\s+(?:ferramenta|funcao|tool)\b`,
+  ].join('|')
+);
+
+/** A frase cita o nome de uma ferramenta (ou campo interno)? */
+export function fraseCitaFerramenta(frase: string): boolean {
+  const n = normalizar(frase);
+  return NOME_COM_SUBLINHADO.test(n) || NOME_EM_FORMA_DE_CODIGO.test(n);
+}
+
+/** `semRefazer`: sai sem a frase (e com alerta) — não gasta a regeneração do turno. */
+export const regraDeNomeDeFerramenta: RegraDaFala = (fala) => {
+  const frase = dividirEmFrases(fala).find(fraseCitaFerramenta);
+  if (!frase) return [];
+  return [
+    {
+      regra: 'nome_de_ferramenta',
+      trecho: cortar(frase),
+      semRefazer: true,
+      devolucao: 'Sua resposta cita o nome de uma ferramenta. Nunca cite nomes de ferramenta ao lead.',
+    },
+  ];
+};
+
+/**
+ * (c) Data concreta na fala que nenhuma fonte do turno tem. Reconhece "17/12",
+ * "17/12/2026", "2026-12-17", "17 de dezembro" e "dia 17". O que vale:
+ * dia + mês presentes numa fonte; "dia 17" (sem mês) vale se algum 17 aparece em
+ * qualquer fonte; fonte só com "dia 17" vale para "17/12" (o lead não disse o mês).
+ */
+export interface DataCitada {
+  dia: number;
+  mes: number | null;
+}
+
+const MESES = ['janeiro', 'fevereiro', 'marco', 'abril', 'maio', 'junho', 'julho', 'agosto', 'setembro', 'outubro', 'novembro', 'dezembro'];
+const MES_RE = `(${MESES.join('|')})`;
+
+export function datasCitadas(texto: string): DataCitada[] {
+  const n = normalizar(texto);
+  const achadas: DataCitada[] = [];
+  const dia = (v: string) => Number(v);
+  const diaOk = (d: number) => d >= 1 && d <= 31;
+  const mesOk = (m: number) => m >= 1 && m <= 12;
+
+  for (const m of n.matchAll(/(?<!\d)(\d{4})-(\d{2})-(\d{2})(?!\d)/g)) {
+    if (diaOk(dia(m[3])) && mesOk(dia(m[2]))) achadas.push({ dia: dia(m[3]), mes: dia(m[2]) });
+  }
+  for (const m of n.matchAll(/(?<![\d/])(\d{1,2})\/(\d{1,2})(?:\/\d{2,4})?(?![\d/])/g)) {
+    if (m[1] === '24' && m[2] === '7') continue; // "24/7" não é data
+    if (diaOk(dia(m[1])) && mesOk(dia(m[2]))) achadas.push({ dia: dia(m[1]), mes: dia(m[2]) });
+  }
+  for (const m of n.matchAll(new RegExp(String.raw`(?<!\d)(\d{1,2})[oº]?\s+de\s+${MES_RE}\b`, 'g'))) {
+    if (diaOk(dia(m[1]))) achadas.push({ dia: dia(m[1]), mes: MESES.indexOf(m[2]) + 1 });
+  }
+  for (const m of n.matchAll(new RegExp(String.raw`\bdia\s+(\d{1,2})[oº]?(?!\d|\s*/|\s*:|\s*h\b|\s+de\s+${MES_RE}\b)`, 'g'))) {
+    if (diaOk(dia(m[1]))) achadas.push({ dia: dia(m[1]), mes: null });
+  }
+  return achadas;
+}
+
+function indexarDatas(datas: readonly DataCitada[]): Map<number, Set<number | null>> {
+  const mapa = new Map<number, Set<number | null>>();
+  for (const d of datas) {
+    if (!mapa.has(d.dia)) mapa.set(d.dia, new Set());
+    mapa.get(d.dia)!.add(d.mes);
+  }
+  return mapa;
+}
+
+function dataPermitida(d: DataCitada, permitidas: Map<number, Set<number | null>>): boolean {
+  const meses = permitidas.get(d.dia);
+  if (!meses) return false;
+  return d.mes === null || meses.has(d.mes) || meses.has(null);
+}
+
+const rotuloDaData = (d: DataCitada): string =>
+  d.mes === null ? `dia ${d.dia}` : `${String(d.dia).padStart(2, '0')}/${String(d.mes).padStart(2, '0')}`;
+
+export const regraDeDataInventada: RegraDaFala = (fala, ctx) => {
+  if (!ctx.agendaLigada || !ctx.textosComDatas) return [];
+  const permitidas = indexarDatas(ctx.textosComDatas.flatMap((t) => datasCitadas(t)));
+  const fora: string[] = [];
+  let culpada: string | null = null;
+  for (const frase of dividirEmFrases(fala)) {
+    for (const d of datasCitadas(frase)) {
+      if (dataPermitida(d, permitidas)) continue;
+      culpada ??= frase;
+      const r = rotuloDaData(d);
+      if (!fora.includes(r)) fora.push(r);
+    }
+  }
+  if (fora.length === 0 || culpada === null) return [];
+  return [
+    {
+      regra: 'data_inventada',
+      trecho: cortar(culpada),
+      devolucao:
+        `Sua resposta cita ${fora.join(', ')}, que não veio da agenda nem do lead. Use só datas que consultar_horarios ` +
+        'devolveu (consulte de novo se precisar) ou reescreva sem a data.',
+    },
+  ];
+};
+
+// ---------------------------------------------------------------------------
 
 /** As regras sobre a fala, na ordem em que aparecem no registro. Acrescentar aqui liga uma regra nova. */
 export const REGRAS_DA_FALA: readonly RegraDaFala[] = [
@@ -552,6 +746,9 @@ export const REGRAS_DA_FALA: readonly RegraDaFala[] = [
   regraDeTermoVetado,
   regraDeValor,
   regraDeTransferencia,
+  regraDePromessaSemAcao,
+  regraDeNomeDeFerramenta,
+  regraDeDataInventada,
 ];
 
 /** Roda todas as regras sobre a fala. Lista vazia = pode sair. */

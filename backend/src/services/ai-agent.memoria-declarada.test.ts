@@ -103,7 +103,8 @@ beforeEach(() => {
   chatMock.mockResolvedValue(resposta());
 });
 
-const systemDe = (n = 0) => chatMock.mock.calls[n][0].system as string;
+// E4.3: o system é só a parte fixa; o bloco dinâmico vai numa mensagem `system` depois do histórico.
+const systemDe = (n = 0) => (chatMock.mock.calls[n][0].system as string) + '\n' + ((chatMock.mock.calls[n][0].messages ?? []) as { role: string; content: string }[]).filter((m) => m.role === 'system').map((m) => m.content).join('\n');
 const lembrarEnviado = (n = 0) =>
   (chatMock.mock.calls[n][0].tools as { name: string; description: string; parameters: Record<string, unknown> }[]).find(
     (t) => t.name === 'lembrar'

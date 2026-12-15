@@ -21,6 +21,12 @@
 **v1.3-onda2 — 2C (15/12/2026, saída do agente: intenção, motivos e `encerrou`).** O schema de saída do agente provisionado passou a ter seis campos, nesta ordem: `intencao`, `rota`, `motivo_transferencia`, `motivo_encerramento`, `mensagem_de_resposta`, `resumo` (todos obrigatórios; os motivos são `null` fora da rota correspondente) e a rota ganhou `encerrou`. Quem pede para parar sai por `encerrou`/`pediu_parar`: a conversa é resolvida, o follow-up pendente é cancelado e o telefone ganha opt-out. Rota `humano` sem `motivo_transferencia` volta ao modelo uma vez; na segunda falha transfere com o motivo interno `verificador`. O relatório da simulação traz `intencao`, `motivo_transferencia` e `motivo_encerramento` por turno e para na rota `encerrou`. A linha do FORMATO sobre `encerrou` entrou e a caixa alta ("É PROIBIDO", "Responda SEMPRE") saiu. **Quando vale:** o schema e o prompt são gravados no agente — **só um novo `POST /admin/provisionar/agente` (re-provisionar) muda um agente existente**; o fluxo **não precisa** ser regravado (a porta `encerrou` já existia no template) e o tratamento no bloco "Atender" (opt-out, cancelamento) vale para todo fluxo no deploy. Agente não provisionado ou com schema antigo segue como estava. Seção 4.3.
 
 **v1.3-onda2 — 2D (15/12/2026, verificador de saída: efeito sem ferramenta, valor, termo vetado, mensagem de transferência).** O módulo da checagem de saída ganhou regras plugáveis (seção 4.2): (1) **efeito anunciado sem ferramenta com sucesso** (`marcado_sem_agendar`, `reservei_sem_reserva`, `remarcado_sem_remarcar`, `cancelado_sem_cancelar`) — "marcada", "segue reservada", "você recebe um lembrete" etc. num turno em que `agendar`/`reservar`/`remarcar`/`cancelar` não teve sucesso; (2) **`valor_nao_permitido`** — todo "R$ X"/"X reais" tem de estar nos `servicos[].valorPadrao` do spec (ou no preço do catálogo, ou ter sido dito pelo lead/devolvido por ferramenta no turno); (3) **`termo_vetado`** ganhou a 2ª falha (a frase com o termo sai); (4) **`transferencia_mal_formada`** — rota `humano` com mais de 2 frases, "?" ou pedido de dado. **Uma regeneração por turno, somando todas as regras**; com regra de efeito o turno é refeito **com ferramentas**. 2ª falha: o código corrige (frase removida, mensagem fixa `transferencia.mensagemAoCliente`, ou a mensagem não sai e a conversa vai para `humano` com motivo interno `verificador`). O relatório do simulador traz **`verificador: [{regra, trecho, acao}]` por turno** (`[]` quando nada foi quebrado; seção 6.6). **Mudança de comportamento (vale para todo agente no deploy, sem re-provisionar):** `termo_vetado` na 2ª falha deixou de sair com o termo (antes: a reescrita saía mesmo vetada); agente **com agenda ligada** passa pela regra de efeito; agente **com spec gravado** passa pelas regras de valor e de transferência. O toque de follow-up (`ai.agent`) agora trata a rota `encerrou` (seção 4.3). Seções 4.2, 4.3 e 6.6.
+**v1.4-onda3 — E4.2 + E4.3 (15/12/2026, prompt: catálogo sem rótulo interno, `negocio.sobre` uma vez, follow-up só no nó de follow-up, parte fixa antes da dinâmica).** O prompt gerado muda para **todos os agentes no próximo provisionamento** (re-provisionar). (1) Catálogo sem `(duração N min)` e sem `valor sob consulta`: serviço sem valor aparece só pelo nome. (2) `negocio.sobre` entra uma vez: o motor não acrescenta o `businessContext` da base quando o prompt já o traz. (3) A seção FOLLOW-UP saiu do prompt de atendimento; o motor a injeta só quando o nó recebe `objetivo_do_passo` (follow-up). (4) Nova ordem, instruções primeiro e dados no fim; o `systemPrompt` é a parte **fixa**, igual byte a byte a cada turno. (5) Em tempo de execução, data/hora, "quem é a pessoa", memórias, resumo e trechos da base saem do `system` e vão num bloco `system` **depois do histórico**, antes do `<estado>`. Seção 4 e 4.0.
+**v1.4-onda3 — E5.1 + E5.2 (15/12/2026, spec v1.2 aditivo e política de preço).** `versao` aceita `1.2`; spec v1/v1.1 continua válido. Campos novos, todos opcionais: `agente.persona`, `exemplos[]`, `naoAtende[]`, `vendas.roteiro[]` com objetos, `regras.sempreTransferir[]` com `{ chave, texto }` e `politicas.preco`. `agente.tom` deixa de ser obrigatório quando há `persona`. `GET …/agente/:id` devolve `base.documentos[]`. Seção 3.2.
+**v1.4-onda3 — E3.5 (15/12/2026, verificador: promessa sem ação, nome de ferramenta, data que não veio da agenda).** Três regras novas no verificador (seção 4.2): `promessa_sem_acao` ("vou verificar", "te retorno", "vejo com a equipe", "vou consultar de novo"… na rota `respondeu`: refaz **com ferramentas**; na 2ª, a mensagem não sai e a conversa vai para `humano` com motivo interno `verificador`), `nome_de_ferramenta` (a frase que cita `consultar_horarios`, `reserva_pendente`, "a ferramenta reservar"… **sai sem regeneração**, com alerta no log; se nada sobra, transfere) e `data_inventada` (data concreta que não está no retorno das ferramentas do turno, no `<estado>`, no AGORA/hoje/amanhã, no prompt, no histórico nem na mensagem do lead: refaz com ferramentas; na 2ª, vai para humano com `verificador`). Vale para todos os agentes no deploy (as duas últimas só com agenda ligada); sem re-provisionar. Seção 4.2.
+**v1.4-onda3 — E2.7 (15/12/2026, `consultar_horarios` converte data e período coloquiais).** `consultar_horarios` ganhou o parâmetro `quando`: as palavras do lead copiadas ("amanhã de manhã", "quinta depois do almoço", "dia 21", "fim da tarde", "semana que vem", "na verdade sexta"); o **código** converte com a data e a hora atuais no fuso da conta e o que `quando` diz vence `dia`/`periodo`/`horario_desejado`. Pedido fora do expediente (dia sem atendimento, hora fora das faixas, período sem faixa) devolve os horários mais próximos dentro dele, com a linha `fora_do_expediente: true (<motivo>)` antes da lista. Sem re-provisionar (definição da ferramenta em tempo de execução). Seção 4.1b.
+**v1.4-onda3 — E6.3 + E6.5 + E6.6 (15/12/2026, simulador: estado de partida, erro injetado e sessão).** Tudo **aditivo** (o corpo e o relatório de antes não mudam). (1) **`estadoInicial` por conversa** (E6.3): consulta marcada, reserva pendente, oferta e "valor já dito" carregados no calendário em memória antes do 1º turno; `minha_reuniao`/`remarcar`/`cancelar`/`agendar` e o `<estado>` funcionam a partir dele. (2) **`injetarErro` por conversa** (E6.5): `[{ turno, ferramenta, resultado }]` força o resultado de uma ferramenta; o `toolCall` vem com `injetado: true` e a conversa traz `injecoesNaoUsadas` quando uma entrada não valeu. O relatório por turno já trazia `estado`, `intencao`, motivos, `verificador`, tokens e custo (2B/2C/2D/E1.6). (3) **Sessão** (E6.6): `POST …/simular/sessao`, `POST …/sessao/:id/mensagem`, `GET`/`DELETE …/sessao/:id` — conversa mantida entre chamadas, para o lead do kit reagir à resposta. Sem migration, sem re-provisionar. Seção 6.6c.
+**v1.4-onda3 — E7.2 + E7.3 + E7.4 (15/12/2026, lembrete e follow-up: antecedência, texto, janela de horário, teto e janela de 24 h).** (1) **Lembrete (E7.2):** consulta a 24 h ou mais, lembrete 24 h antes (como antes); entre 3 h e 24 h, **2 h antes**; a menos de 3 h, **nenhum** (o run termina com `stopReason: sem_lembrete_antecedencia_curta`). A regra mora no nó de espera: vale para **todos os agentes já no deploy**, sem re-provisionar. (2) **Texto (E7.3):** `Oi! Lembrete do seu horário: {{agenda.servico}}, {{agenda.rotulo}}, com {{agenda.profissionalExibicao}}. …` (neutro quanto a gênero) e campo opcional `agenda.profissionais[].nomeExibicao` ("Dra. Natiele"; sem ele, o nome do usuário); migration 0081. **O texto está no grafo gravado: só chega a um agente existente no próximo `POST /admin/provisionar/agente` (re-provisionar).** (3) **Follow-up (E7.4):** o envio de cada toque (`fuN_envia`) confere, no código, a janela de 24 h desde a última mensagem do lead, a janela de horário da conta (padrão 08:00-20:00, seg-sáb, fuso da conta) e o teto diário de toques da conta (padrão 50); vale para **todos os agentes no deploy**. Política por conta em `GET/PUT /admin/provisionar/conta/:accountId/followup`. Aviso em `avisos[]` quando a conta tem WhatsApp não oficial (Evolution) e o spec liga o follow-up. **Atenção, mudança de comportamento:** a janela de 24 h bloqueia por padrão — toque que cairia mais de 24 h depois da última mensagem do lead **não sai** (ex.: `tentativas: ["1d", …]`); para liberar, `PUT … { "bloquearForaDe24h": false }`. Seções 3.2 (`nomeExibicao`), 5 e 5.2.
 
 **v1.2 — 15/12/2026 (onda 1, "destravar os agentes").** Aditivo: um spec v1/v1.1 sem campo
 novo provisiona e gera o MESMO prompt. Quebra de formato só no relatório do simulador (marcada).
@@ -250,7 +256,7 @@ curl -s -X POST $API/admin/provisionar/agente/$AGENT/publicar -H "Authorization:
 atualiza; se um POST falhar no meio, repita o mesmo POST — ele conserta. Nunca
 duplica agente, fluxo, base, serviço ou etapa.
 
-## 3. O spec (versão 1.1 — v1 continua aceito)
+## 3. O spec (versão 1.2 — v1 e v1.1 continuam aceitos)
 
 Zod completo com mensagens em português. Tudo que não está marcado *obrigatório*
 tem default. Strings são `trim()`adas. Campos marcados **v1.1** são novos; omitidos,
@@ -295,7 +301,7 @@ o comportamento é o da v1.
     "ativo": true,
     "fuso": "America/Sao_Paulo",                 // IANA; muda o fuso da CONTA se diferente
     "horarios": [{ "dias": [1,2,3,4,5], "inicio": "08:00", "fim": "18:00" }],   // ≤ 14 faixas; dias 0=dom … 6=sáb; HH:MM; fim > inicio
-    "profissionais": [{ "email": "usuario-da-conta@x.com" }],                    // ≤ 50; precisa ser usuário ATIVO da conta
+    "profissionais": [{ "email": "usuario-da-conta@x.com", "nomeExibicao": "Dra. Natiele" }],  // ≤ 50; usuário ATIVO da conta; nomeExibicao opcional (≤ 120): como o lead lê o nome no lembrete (sem ele, o nome do usuário)
     "antecedenciaMinimaHoras": 2,                // 0–168 (padrão 2)
     "exigirReserva": false                       // opcional (ausente = ligado se algum serviço agendável tem valorPadrao > 0) — trava: só marca com reserva pendente e,
                                                  // em serviço com valorPadrao > 0, depois de o agente dizer o valor (seção 4.1)
@@ -431,28 +437,79 @@ Fechamento: Proponha o horário mais próximo e confirme.
   "agente": { "nome": "Nina", "tom": "formal" } }
 ```
 
+### 3.2 Spec v1.2 — campos novos (E5.1, E5.2; v1.4-onda3)
+
+`"versao": 1.2` (também `"1.2"`). **Aditivo:** spec v1/v1.1 passa sem mudar e gera o mesmo conteúdo de prompt
+(a ordem das seções mudou para todos, ver seção 4). Todos os campos abaixo são opcionais.
+
+| Campo | Forma | No prompt |
+|---|---|---|
+| `agente.persona` | `{ personalidade ≤500, tom ≤400, tamanho ≤200, variedade ≤300 }` | seção **PERSONA** logo depois da identidade. Com persona, `agente.tom` é **ignorado** (e deixa de ser obrigatório); `agente.apresentacao` segue só na abertura da 1ª mensagem |
+| `exemplos[]` | até 5 × `{ caso ≤60, dialogo: [{ lead, agente }] }`, até 800 caracteres por item | seção **EXEMPLOS** em XML, antes do negócio |
+| `naoAtende[]` | até 5 × `{ situacao ≤200, resposta ≤300 }` | seção **QUEM NÃO ATENDEMOS** |
+| `vendas.roteiro[]` | string **ou** `{ etapa ≤80, objetivo ≤300, exemplo?, saiQuando?, pulaSe? }`, misturáveis | `2. Oferta — objetivo. Exemplo: "…". Sai quando: …. Pule se: …` |
+| `regras.sempreTransferir[]` | string (vira `item_N`, como antes) **ou** `{ chave, texto }` (`quando` é aceito no lugar de `texto`) | a `chave` vira valor do enum de `motivo_transferencia`; o prompt diz `… (motivo_transferencia: <chave>)`. Chave: `^[a-z][a-z0-9_]{0,39}$`, única; `fora_do_escopo`, `verificador`, `erro_modelo`, `modelo_indisponivel` e `item_N` são reservadas |
+| `regras.nuncaDizer[]` | até 30 termos (E3.3) | não entra no prompt; liga o verificador |
+| `politicas.preco` | `{ modo, frasePivo ≤300, motivo ≤300 }` | ver abaixo |
+
+**Nome do campo de transferência.** O backlog escrevia `{ chave, quando }`; a decisão da onda 3 é `{ chave, texto }`
+(como o item string) e `quando` fica como sinônimo aceito. Nomes seguem os da 15/12 (`naoAtende[]`, roteiro
+`{ etapa, objetivo, exemplo, saiQuando, pulaSe }`), não os da ARQ (`politicas.naoFit[]`).
+
+**Avisos, nunca 400.** Papel `sdr` sem o bloco `vendas` provisiona com o roteiro padrão e devolve um aviso em `avisos[]`.
+
+**`politicas.preco.modo` (E5.2).**
+
+| Modo | Catálogo do prompt e documento "Sobre o negócio" da base | Verificador (`valor_nao_permitido`) |
+|---|---|---|
+| `informar` (padrão, e o que vale sem `politicas`) | todos os valores | todos os `servicos[].valorPadrao` |
+| `so_da_etapa_agendada` | valor só do serviço agendável; o de tratamento sai | só os valores dos agendáveis |
+| `faixa` | nenhum valor por item; vale a `frasePivo` | nenhum do catálogo |
+| `nunca` | nenhum valor; regra "nunca cite valor em reais" | nenhum do catálogo |
+
+Em qualquer caso o verificador também aceita o valor que o **lead** trouxe e o que uma **ferramenta** devolveu no
+turno (o preço da reserva). A `frasePivo` entra no prompt ("se perguntarem, responda neste sentido") e no documento da
+base, e é a resposta segura da 2ª falha do verificador. O provisionamento **filtra** o que ele mesmo gera na base;
+`conhecimento.textos`/`faq` do cliente com valor fora da política **não são alterados**, mas voltam em `avisos[]`.
+`GET …/agente/:agentId` devolve `base: { id, documentos: [{ titulo, texto }] }` com os documentos gerados
+(origem `provisionamento`), para o kit conferir o filtro.
+
 ## 4. O prompt gerado — seções e de onde vêm
 
-Seções fixas, nesta ordem, separadas por `---`. Seção sem conteúdo no spec **não entra**.
+Seções nesta ordem (v1.4-onda3, E4.3: instruções primeiro, dados no fim), separadas por `---`.
+Seção sem conteúdo no spec **não entra**. O prompt é a parte **fixa** do agente: nada de data,
+nome do lead ou memória.
 
 | Seção | Vem de | O que diz |
 |---|---|---|
-| **IDENTIDADE** | `agente.nome/papel/tom/apresentacao`, `negocio.nome/segmento` | "Você é Sofia, responsável pela pré-venda … de Studio Luz" (sem "atendente virtual"); `apresentacao` como **inspiração** para a 1ª mensagem; **não se declara IA por conta própria — se perguntarem, confirma com naturalidade**; nunca diz que é humano |
-| **SOBRE O NEGÓCIO** | `negocio.sobre/endereco/contato/diferenciais` | texto do negócio |
-| **CATÁLOGO** | `servicos[]` (todos) | `- Nome — R$ X por <unidade> (duração Y min) — descrição`; sem valor → `valor sob consulta`, `valorPadrao: 0` → `gratuito`; regra: **nunca inventar "cada"/"por sessão" fora da unidade informada**; só itens com duração se agendam |
-| **COMO ATENDER** | `triagem.perguntas`, `triagem.camposMemoria` | responde a dúvida antes da triagem; uma pergunta por vez; `lembrar` com os campos; consultar a base quando a resposta não está no prompt; **PROIBIDO "vou confirmar com a equipe" sem transferir** — ou tem a informação, ou transfere dizendo o motivo |
-| **COMO VENDER** (só `papel: sdr`) | `vendas.*` | objetivo; roteiro numerado (ou padrão de 4 passos); gatilhos; objeções em tabela; fechamento; "nunca pressione" |
-| **AGENDA** (só com `agenda.ativo`) | `agenda.antecedenciaMinimaHoras`, `agenda.exigirReserva` | roteiro `consultar_horarios (com o dia/período que a pessoa deu; sem eles, as primeiras opções; "o primeiro" = quantidade 1) → reservar → agendar`; fecho conforme os serviços agendáveis: **com valor** "diga dia, hora e valor e pergunte se pode marcar → no sim, agendar", **sem valor** "a escolha de um horário oferecido já é a confirmação: reservar e agendar no mesmo turno" (misto: os dois); a reserva fica guardada na conversa (`agendar` sem id); nunca inventar horário; sem o atalho "agendar aceita o horário direto" (seção 4.1) |
-| **REGRAS** | `regras.*` | precedência ("vale o spec") no topo; nunca responder / sempre transferir (rota `humano`) / limites / links permitidos |
+| **IDENTIDADE** | `agente.nome/papel/tom/apresentacao`, `negocio.nome/segmento` | "Você é Sofia, responsável pela pré-venda … de Studio Luz" (sem "atendente virtual"); `apresentacao` como **inspiração** para a 1ª mensagem; **não se declara IA por conta própria — se perguntarem, confirma com naturalidade**; nunca diz que é humano. Com `persona`, a linha do tom sai (o tom está em PERSONA) |
+| **PERSONA** (v1.2) | `agente.persona` | personalidade, tom, tamanho, variedade — logo depois da identidade |
+| **REGRAS** | `regras.*` | precedência ("vale o spec") no topo; nunca responder / sempre transferir (rota `humano`; item com chave diz `motivo_transferencia: <chave>`) / limites / links permitidos. `nuncaDizer` não entra no prompt |
 | **TRANSFERÊNCIA** | `transferencia.mensagemAoCliente` | quando transferir; **ao transferir, escreve 1–2 frases de orientação** (o motivo e que a equipe responde por aqui — a pessoa só aguarda; urgência → transfere com a orientação do briefing, sem perguntar sintoma) que são **enviadas antes**; a mensagem fixa só sai se não escrever nada; `resumo` para a equipe |
 | **ESTILO** | fixo | português, sem emoji/markdown, ≤ 3 frases, uma pergunta, áudio não transcrito → pedir texto |
-| **FOLLOW-UP** (só com `followup.ativo`) | `followup.mensagens` ou `followup.mensagem` | a dica `{{objetivo_do_passo}}` da cadência + a mensagem de referência (por toque, se houver) |
-| **FORMATO DA RESPOSTA** | fixo | JSON `{ mensagem_de_resposta, rota: respondeu\|humano, resumo }` — com rota `humano`, `mensagem_de_resposta` é a orientação |
+| **AGENDA** (só com `agenda.ativo`) | `agenda.antecedenciaMinimaHoras`, `agenda.exigirReserva` | as ferramentas: roteiro `consultar_horarios (com o dia/período que a pessoa deu; sem eles, as primeiras opções; "o primeiro" = quantidade 1) → reservar → agendar`; fecho conforme os serviços agendáveis: **com valor** "diga dia, hora e valor e pergunte se pode marcar → no sim, agendar", **sem valor** "a escolha de um horário oferecido já é a confirmação: reservar e agendar no mesmo turno" (misto: os dois); a reserva fica guardada na conversa (`agendar` sem id); nunca inventar horário (seção 4.1) |
+| **COMO ATENDER** | `triagem.perguntas`, `triagem.camposMemoria` | responde a dúvida antes da triagem; uma pergunta por vez; `lembrar` com os campos; consultar a base quando a resposta não está no prompt; **PROIBIDO "vou confirmar com a equipe" sem transferir** — ou tem a informação, ou transfere dizendo o motivo |
+| **COMO VENDER** (só `papel: sdr`) | `vendas.*` | objetivo; roteiro numerado (string ou objeto v1.2; ou padrão de 4 passos); gatilhos; objeções em tabela; fechamento; "nunca pressione" |
+| **QUEM NÃO ATENDEMOS** (v1.2) | `naoAtende[]` | `- situação → resposta cordial` |
+| **EXEMPLOS** (v1.2) | `exemplos[]` | `<exemplo caso="…">Lead:/Agente:</exemplo>` com "são exemplos de tom e sequência; varie as palavras, não copie" |
+| **SOBRE O NEGÓCIO** | `negocio.sobre/endereco/contato/diferenciais` | dentro de `<negocio>…</negocio>`; é a **única** vez em que o texto entra (o motor não repete o `businessContext`) |
+| **CATÁLOGO** | `servicos[]` (todos), `politicas.preco` | dentro de `<catalogo>…</catalogo>`: `- Nome — R$ X por <unidade> — descrição`; **sem duração e sem "sob consulta"** (serviço sem valor aparece só pelo nome), `valorPadrao: 0` → `gratuito`; regras do catálogo (nunca inventar "cada"/"por sessão"; item sem valor: não inventar; política de preço; só os serviços que as ferramentas de agenda listam se marcam) |
+| **FORMATO DA RESPOSTA** | fixo | JSON `{ intencao, rota, motivo_transferencia, motivo_encerramento, mensagem_de_resposta, resumo }` — com rota `humano`, `mensagem_de_resposta` é a orientação |
 
-Em tempo de execução a plataforma acrescenta, por conta própria: data/hora de agora no
-fuso da conta, "quem é esta pessoa" (cadastro + histórico), memórias, resumo do
-histórico, `SOBRE O NEGÓCIO` da base (`businessContext`), índice da base e trechos
-recuperados. O operador não escreve nada disso.
+O **follow-up não está mais no prompt de atendimento** (E4.2): o objetivo de cada toque já vive
+no nó de follow-up do fluxo (`template-fluxo`); o motor injeta a dica `{{objetivo_do_passo}}` só
+quando o nó a recebe.
+
+### 4.0 O que o motor acrescenta, e onde (E4.3)
+
+O `system` enviado ao modelo é só a parte fixa: o prompt, as etapas do funil, o `SOBRE O NEGÓCIO`
+da base (só se o prompt ainda não o traz — agentes provisionados antes da onda 3) e o índice da base.
+Depois do **histórico e da fala do lead** vão, nesta ordem, duas mensagens `system`:
+(1) o **bloco dinâmico** — data/hora de agora no fuso da conta, o objetivo do follow-up (só no nó de
+follow-up), "quem é esta pessoa", contexto do disparo, memórias e ficha, resumo do histórico,
+trechos recuperados da base; (2) o `<estado>` da agenda. O teto de cerca de 1.500 caracteres do bloco
+**não é imposto** (trechos da base e memória variam); o ganho de cache vem de o prefixo ficar fixo.
+O operador não escreve nada disso.
 
 ### 4.1 Agenda em tempo de execução — id de horário, estado e travas (02/12/2026)
 
@@ -498,6 +555,25 @@ Limites conhecidos (02/12/2026):
 - **Sem a trava, `remarcar` com horário de outro serviço converte a consulta** — o
   comportamento de antes; o título do evento continua com o nome do serviço antigo.
 
+### 4.1b `consultar_horarios` — o `quando` do lead (E2.7, v1.4-onda3)
+
+A ferramenta aceita `quando`: as palavras do lead, copiadas. O código (`agenda/quando.ts`, módulo puro com testes) converte com a data e a hora **atuais no fuso da conta**; o que `quando` disser vence `dia`, `periodo` e `horario_desejado` (que continuam aceitos). Não entendeu: `Não entendi o "quando" "<texto>". Passe o dia ("amanhã", "quinta", "dia 21"), o período (manhã, tarde, noite) ou a hora ("15h").`
+
+| O lead diz | Vira |
+|---|---|
+| hoje, amanhã, depois de amanhã, daqui a 3 dias | a data civil |
+| quinta, quinta-feira, quinta que vem | a **próxima** quinta (no mesmo dia da semana, a da semana seguinte) |
+| quinta da semana que vem | a quinta da semana seguinte (semana de segunda a domingo) |
+| semana que vem, mês que vem (sem dia) | `a_partir_de` = a próxima segunda / dia 1º do mês seguinte |
+| dia 21, 21 de março, 21/03 | a próxima data (dia 21 já passado neste mês = o do mês seguinte) |
+| de manhã, à tarde, à noite | período (`boa tarde`/`mais tarde` não contam) |
+| depois do almoço | tarde, perto das 13:00 · antes do almoço = manhã, perto das 11:00 |
+| cedo, cedinho | manhã, perto das 08:00 · fim da tarde = tarde, 17:00 · fim da manhã = manhã, 11:00 |
+| 15h, 15:30, às 15, meio-dia, 3 da tarde | horário desejado (sem período, 1 a 6 vira tarde: "às 3" = 15:00) |
+| na verdade quinta, melhor sábado à tarde, terça não, quinta | vence o que vem depois do marcador (ou o último dia citado); o período de antes continua se a correção não o repete |
+
+**Fora do expediente.** Se o dia pedido não tem atendimento (ex.: sábado), a hora desejada está fora de todas as faixas do dia, ou o período não tem faixa nele, o resultado traz antes da lista: `fora_do_expediente: true (sábado, 19/12 sem atendimento). Os horários abaixo são os mais próximos dentro do expediente.` (motivos: `<dia> sem atendimento` · `22:00 fora do expediente de sexta, 18/12: 09:00–18:00` · `noite fora do expediente de …`). É só dado: a consulta segue e devolve os horários dentro do expediente (a oferta gravada é a dos horários devolvidos). Sem dado de expediente (agenda sem horários cadastrados) a linha não aparece. **Fora deste pacote:** "depois das 16h" vira "perto das 16h", não filtro; datas por extenso ("vinte e um") não são lidas.
+
 ### 4.2 Verificador de saída — regras plugáveis (15/12/2026; v1.3-onda2, 2D)
 
 Antes de a resposta sair (atendimento real, "Testar" e `/simular`) o código confere o texto que vai ao lead
@@ -522,7 +598,15 @@ da 2ª falha sobre a primeira resposta. O que as ferramentas fizeram no turno (r
 | `termo_vetado` | termo de `regras.nuncaDizer` sem "não" nos 24 caracteres antes (regra do corretor `--vetado`) | "Sua resposta usa '<termo>', que este cliente não permite. Reescreva sem ele." (vários: "'a' e 'b' … sem eles") | **a frase que contém o termo sai**; se não sobra nada, transfere com `verificador` |
 | `valor_nao_permitido` | "R$ X" / "X reais" (`agenda/valor.ts`) fora da lista de valores permitidos | "Sua resposta cita R$ 200,00, que não é um valor autorizado. Os valores que você pode citar são: R$ 150,00. Reescreva sem esse valor." | **a frase com o valor sai**; se não sobra nada, transfere com `verificador` |
 | `transferencia_mal_formada` | rota `humano` com mais de 2 frases, ou "?", ou pedido de dado | "Esta conversa vai para a equipe. Reescreva a mensagem em no máximo duas frases, sem pergunta e sem pedir nenhum dado (nome, telefone, documento, comprovante, cartão): …" | vale `transferencia.mensagemAoCliente` no lugar (o motivo que o modelo deu fica) |
+| `promessa_sem_acao` | rota `respondeu` com "vou verificar", "te retorno", "vejo com a equipe", "vou consultar de novo"… (E3.5) | "Sua resposta promete uma ação que não acontece … Faça a ação agora, com a ferramenta, e responda com o resultado; se não consegue fazer, diga isso sem prometer retorno." | a mensagem **não sai**: `humano`, motivo interno `verificador`, `transferencia.mensagemAoCliente` |
+| `nome_de_ferramenta` | a fala cita o nome de uma ferramenta ou campo interno (E3.5) | — (sem regeneração) | **a frase sai** (`frase_removida`), com alerta no log |
+| `data_inventada` | data concreta que nenhuma fonte do turno tem (E3.5) | "Sua resposta cita 22/12, que não veio da agenda nem do lead. Use só datas que consultar_horarios devolveu (consulte de novo se precisar) ou reescreva sem a data." | a mensagem **não sai**: `humano`, motivo interno `verificador` |
 | `humano_sem_motivo` | ver 4.3 | ver 4.3 | transfere com `verificador` (a decisão do modelo fica) |
+
+**Nome de ferramenta e promessa e data (E3.5, v1.4-onda3) — detalhes.**
+- `promessa_sem_acao`: só na rota `respondeu`; frase com "?" ou negação logo antes ("não vou verificar") não conta. Padrões: "vou verificar/confirmar/checar/conferir/consultar/olhar/ver/reservar/marcar…", "deixa eu ver…", "te retorno/te aviso/te confirmo", "vejo com a equipe", "um momento", "aguarde", "já volto". Devolução: "Sua resposta promete uma ação que não acontece (…). Faça a ação agora, com a ferramenta, e responda com o resultado; se não consegue fazer, diga isso sem prometer retorno." A regeneração roda com ferramentas.
+- `nome_de_ferramenta`: nomes com `_` (`consultar_horarios`, `minha_reuniao`, `horarios_oferecidos`, `reserva_pendente`, `<estado>`…) valem sempre; os verbos comuns (reservar, agendar, remarcar, cancelar, lembrar) só em forma de código (crase, aspas, "()") ou ao lado de "ferramenta"/"função" — "posso reservar?" passa. **O código corrige sozinho**: a frase sai (`acao: "frase_removida"` no relatório), não gasta a regeneração do turno e o log traz `[verificador] segunda falha; o código corrigiu a resposta`. Nada sobrando, transfere com `verificador`.
+- `data_inventada`: reconhece `17/12`, `17/12/2026`, `2026-12-17`, `17 de dezembro` e `dia 17`. Vale a data que aparece em qualquer fonte do turno (retorno das ferramentas, `<estado>`, AGORA, hoje e amanhã, prompt, histórico, mensagem do lead). "Dia 21" dito pelo lead (sem mês) cobre "21/12". `24/7`, horas e valores não são data. Só com agenda ligada e sem especialista consultado. **Decisão:** a 2ª falha vai para humano com `verificador` (o backlog previa "o código monta a oferta a partir de nova consulta"; ficou de fora por exigir escolher serviço e profissional sem o modelo).
 
 **Efeito anunciado (E3.2) — detalhes.**
 - Lê cada frase da fala; **frase com "?" não anuncia efeito** ("Posso marcar para quinta?"); **negação logo antes** (24 caracteres:
@@ -652,7 +736,7 @@ Ids dos nós são fixos (`gatilho`, `guardas`, `agrupar`, `atende`, `ainda_em_at
 ids**, então runs dormindo (follow-up, lembrete) retomam no lugar certo. (v1.1 tirou o
 `avisar_transferencia`; um run que dormia nele não existe — o bloco não dormia.)
 
-Lembrete enviado: `Oi! Passando para lembrar: {{agenda.servico}} marcado para {{agenda.rotulo}} com {{agenda.profissional}}. Se precisar remarcar, é só me avisar por aqui.`
+Lembrete enviado (E7.3): `Oi! Lembrete do seu horário: {{agenda.servico}}, {{agenda.rotulo}}, com {{agenda.profissionalExibicao}}. Se precisar remarcar, é só me avisar por aqui.` O nó de espera preenche `agenda.profissionalExibicao` (`nomeExibicao` do profissional ou o nome do usuário). Quando sai: 24 h antes; consulta a menos de 24 h, 2 h antes; a menos de 3 h, não sai (config `antesHoras` 24, `antesHorasCurto` 2, `minimoHoras` 3 no nó `aguardar_reuniao`; ausentes valem os padrões, então grafo antigo também segue a regra).
 
 ### 5.1 Onde o template foge da letra do contrato (e por quê)
 
@@ -675,6 +759,25 @@ Lembrete enviado: `Oi! Passando para lembrar: {{agenda.servico}} marcado para {{
   interpolação): ele usa o nome do lead se souber.
 - **`inboxIds` omitido grava `null`** (= todas as inboxes), não a lista do momento — uma
   inbox criada depois já entra.
+
+### 5.2 Follow-up: política de envio por conta e canal não oficial (E7.4)
+
+Regras conferidas **no envio** (nó `chat.reply` dos ids `fuN_envia`, ou com `followup: true` no config), para todos os agentes, sem re-provisionar. Ordem; a primeira que barra decide:
+
+1. **Janela de 24 h** desde a última mensagem do lead (`bloquearForaDe24h`, padrão ligado). Fora dela o toque **não sai e não é adiado**: o run termina com `stopReason: followup_fora_da_janela_24h` e o passo do fluxo mostra `output.barrado`, `canal`, `detalhe`. O WhatsApp da plataforma é a Evolution (Baileys, não oficial); mensagem-modelo da API oficial não está implementada, então o resultado seria o mesmo em qualquer canal.
+2. **Janela de horário** (`janela`: `inicio`, `fim`, `dias`; padrão 08:00-20:00, seg-sáb, fuso da conta). Fora dela o toque **dorme** e acorda no mesmo bloco na próxima janela (`output.adiadoPara`).
+3. **Teto diário** de toques da conta (`tetoDiario`, padrão 50, dia civil no fuso da conta; conta só as mensagens marcadas `metadata.followup`; 0 desliga o follow-up). Estourou: dorme até a primeira janela do dia seguinte.
+
+Um toque é adiado no máximo 3 vezes; depois termina com `stopReason: followup_<motivo>`. A mensagem do lead cancela o toque que dormia, como sempre.
+
+```bash
+# política da conta (super admin); campos ausentes ficam como estão
+curl -s -X PUT "$API/admin/provisionar/conta/$ACCOUNT_ID/followup" -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{ "janela": { "inicio": "09:00", "fim": "18:00", "dias": [1,2,3,4,5] }, "tetoDiario": 30, "bloquearForaDe24h": true }'
+# -> { "data": { "politica": { "janela": {...}, "tetoDiario": 30, "bloquearForaDe24h": true }, "personalizada": true, "timezone": "America/Sao_Paulo" } }
+```
+
+**Aviso no provisionamento:** `avisos[]` traz o texto "O WhatsApp desta conta é conectado pela Evolution API (canal NÃO oficial, Baileys)…" quando o spec tem `followup.ativo` e a conta tem inbox WhatsApp ativa (hoje toda inbox WhatsApp é Evolution; a conta não distingue oficial de não oficial). Migration 0081: `accounts.followup_politica` (JSON) e `agenda_profissionais.nome_exibicao`.
 
 ## 6. Endpoints
 
@@ -772,7 +875,7 @@ conversa; duas conversas no mesmo horário não se bloqueiam); `lembrar` não pe
 contato). O id de horário é preso à conversa simulada: ela precisa chamar `consultar_horarios`
 para ter um (seção 4.1). Depois de marcar, `minha_reuniao`, `remarcar` e `cancelar` enxergam a
 consulta do calendário em memória, e o bloco AGORA traz "CONSULTA MARCADA" como em produção.
-Cada conversa simulada começa vazia: não dá para iniciar uma já com consulta marcada. Depois de uma rota `humano` ou `encerrou` a conversa para (em produção quem responde é a pessoa, ou a conversa foi resolvida).
+Cada conversa simulada começa vazia, a menos que traga `estadoInicial` (seção 6.6c). Depois de uma rota `humano` ou `encerrou` a conversa para (em produção quem responde é a pessoa, ou a conversa foi resolvida).
 Erro num turno encerra só aquela conversa; modelo indisponível/recusado **não** é erro: vira `rota: "humano"` com `motivoTransferencia` (v1.2). Cada turno traz `toolCalls: [{ nome, argumentos,
 resultadoResumo }]` (v1.1 — antes era só o nome) e `efeitos` (`agendou` continua reportado). Desde 15/12, também `checagemDeSaida`: `null` quando nada foi
 devolvido ao modelo; senão `{ "regra": "termo_vetado", "termos": ["sem compromisso"], "resolveu": true,
@@ -835,6 +938,30 @@ curl -s $API/admin/provisionar/agente/$AGENT/simulacoes/$JOB -H "Authorization: 
 `status`: `na_fila` (há outra simulação da mesma conta rodando) → `rodando` → `pronto` (traz
 `relatorio`, o mesmo do síncrono) | `erro` (traz `erro`; reiniciar o servidor no meio também
 termina em `erro` — reenvie). Resultado fica ≥ 7 dias. Poll sugerido: a cada 5–10 s.
+
+### 6.6c `estadoInicial`, `injetarErro` e sessão (v1.4-onda3 — E6.3, E6.5, E6.6)
+**`estadoInicial`** (opcional, por conversa do `/simular` e da sessão). Nomes, não ids: `servico` e `profissional` são os do catálogo do agente (sem diferenciar maiúsculas); `inicio` é ISO 8601 (sem fuso vale o fuso da conta). Use datas **futuras**.
+```json
+{ "nome": "Remarcar", "mensagens": ["preciso remarcar"],
+  "estadoInicial": {
+    "agendamento":    { "servico": "Consulta clínica", "inicio": "2026-12-22T10:00:00-03:00", "profissional": "Dr. Carlos" },
+    "reservaPendente": { "servico": "Consulta clínica", "inicio": "2026-12-22T14:00:00-03:00", "profissional": "Dr. Carlos" },
+    "oferta": [ { "inicio": "2026-12-22T10:00:00-03:00", "profissional": "Dr. Carlos", "servico": "Consulta clínica" } ],
+    "valorJaInformado": true } }
+```
+Todos os campos são opcionais. `agendamento` = o lead já tem a consulta (`minha_reuniao` a vê, `remarcar` e `cancelar` agem sobre ela, fase `agendado`). `reservaPendente` = horário segurado (30 min) esperando o "sim"; `valorJaInformado: true` registra que o agente já disse o valor do serviço (a trava `exigirReserva` deixa `agendar` marcar; `false`/ausente: ela recusa). `oferta` = a lista numerada vigente (`servico` por item é opcional: vale o do agendamento/reserva ou o único serviço; `reservar(opcao=N)` resolve nela). Serviço/profissional que não existe, `inicio` ilegível ou agente sem agenda: **só aquela conversa** volta com `erro` ("estadoInicial.agendamento.servico "X" não existe. Serviços do agente: …") e nenhum turno roda; chave desconhecida dentro de `estadoInicial` = 400.
+
+**`injetarErro`** (opcional, por conversa): `[ { "turno": 1, "ferramenta": "agendar", "resultado": "NÃO marquei: esse horário acabou de ser ocupado. Consulte os horários de novo." } ]`. `turno` conta a partir de 1 (a mensagem do lead). **Vale uma vez**: a primeira chamada daquela ferramenta no turno recebe `resultado` (texto que o modelo lê; nada é executado) e a chamada seguinte é real — assim "consulta de novo" funciona. No relatório o `toolCall` traz `"injetado": true`; entrada que não chegou a valer (turno não alcançado, ferramenta não chamada) aparece em `conversa.injecoesNaoUsadas: [{ turno, ferramenta }]`. ≤ 20 entradas, `resultado` ≤ 2000 caracteres. Só existe em sombra.
+
+**Sessão** — a conversa mantida entre chamadas; quem fala pelo lead é o kit, que lê a resposta antes de decidir a fala seguinte:
+```sh
+S=$(curl -s -X POST $API/admin/provisionar/agente/$AGENT/simular/sessao -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{ "nome": "Lead que reage", "contato": { "nome": "Marina" }, "estadoInicial": { … }, "injetarErro": [ … ] }' | jq -r .data.sessaoId)   # 201
+curl -s -X POST $API/admin/provisionar/agente/$AGENT/simular/sessao/$S/mensagem -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' -d '{ "mensagem": "quero marcar" }'
+curl -s $API/admin/provisionar/agente/$AGENT/simular/sessao/$S -H "Authorization: Bearer $TOKEN"      # tudo até agora
+curl -s -X DELETE $API/admin/provisionar/agente/$AGENT/simular/sessao/$S -H "Authorization: Bearer $TOKEN"
+```
+`POST …/sessao` aceita `nome`, `contato`, `estadoInicial`, `injetarErro` (todos opcionais; corpo vazio vale). `POST …/mensagem` devolve `{ sessaoId, numero, turno, turnosFeitos, encerrada, agendou, expiraEm }`, onde `turno` é **o mesmo objeto de turno do relatório** (`resposta`, `rota`, `estado`, `toolCalls`, `verificador`, tokens, custo…) e `encerrada` é `null`, `"humano"` ou `"encerrou"`. Regras: histórico e calendário em memória ficam na sessão; **vale 30 min sem uso** (404 depois — abra outra); a memória é do processo, então **reiniciar o servidor derruba as sessões** (404); no máx. **20 sessões abertas por conta** (429 `SESSOES_DEMAIS`) e **40 turnos por sessão** (409 `SESSAO_CHEIA`); depois de `humano`/`encerrou` a mensagem seguinte é **409 `SESSAO_ENCERRADA`** (como na bateria); chamadas simultâneas na mesma sessão esperam a vez; falha do modelo/timeout num turno = **502 `SIMULACAO_TURNO_FALHOU`** e a sessão fica como estava (repita a fala). `GET` devolve `turnos[]` e `injecoesNaoUsadas`. A sessão não gasta fila de job: cada mensagem é uma chamada síncrona (≤ 60 s).
 
 ### 6.7 `GET /admin/provisionar/conversas-teste/:segmento`
 `clinica | estetica | academia | servicos | outro` → 12 conversas (6 do segmento + 6 comuns), cada uma

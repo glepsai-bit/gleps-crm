@@ -20,19 +20,33 @@ const secoesDe = (prompt: string) =>
 describe('montarPrompt — spec completo (clínica, papel recepcao)', () => {
   const prompt = montarPrompt(validarSpec(SPEC_CLINICA));
 
-  it('tem as seções na ordem fixa (sem COMO VENDER: papel recepcao)', () => {
+  it('E4.3: instruções primeiro, dados (negócio e catálogo) no fim; sem FOLLOW-UP no prompt de atendimento', () => {
     expect(secoesDe(prompt)).toEqual([
       'IDENTIDADE',
-      'SOBRE O NEGÓCIO',
-      'CATÁLOGO',
-      'COMO ATENDER',
-      'AGENDA',
       'REGRAS',
       'TRANSFERÊNCIA',
       'ESTILO',
-      'FOLLOW-UP',
+      'AGENDA',
+      'COMO ATENDER',
+      'SOBRE O NEGÓCIO',
+      'CATÁLOGO',
       'FORMATO DA RESPOSTA',
     ]);
+    expect(prompt).not.toContain('FOLLOW-UP');
+    expect(prompt).not.toContain('{{objetivo_do_passo}}');
+  });
+
+  it('E4.3: o prompt é a parte FIXA — igual byte a byte a cada montagem, sem data, hora nem memória', () => {
+    expect(montarPrompt(validarSpec(SPEC_CLINICA))).toBe(prompt);
+    expect(prompt).not.toMatch(/AGORA|Hoje é|O QUE SABEMOS|ONDE ESTAMOS|<estado>/);
+  });
+
+  it('E4.2: negocio.sobre aparece uma vez; negócio e catálogo em XML', () => {
+    expect(prompt.split('Clínica médica com foco em atenção primária').length - 1).toBe(1);
+    expect(prompt).toContain('<negocio>\nClínica médica');
+    expect(prompt).toContain('</negocio>');
+    expect(prompt).toContain('<catalogo>\n- Consulta clínica');
+    expect(prompt).toContain('</catalogo>');
   });
 
   it('IDENTIDADE: nome, papel, negócio e tom — sem "atendente virtual"; apresentação é inspiração; só confirma IA se perguntarem', () => {
@@ -53,12 +67,14 @@ describe('montarPrompt — spec completo (clínica, papel recepcao)', () => {
     expect(prompt).toContain('- Sem fila: hora marcada');
   });
 
-  it('CATÁLOGO: "Nome — R$ X (duração Y min) — descrição"; sem valor → "valor sob consulta"; regra de não inventar unidade', () => {
-    expect(prompt).toContain('- Consulta clínica — R$ 250,00 (duração 30 min) — Consulta com clínico geral');
-    expect(prompt).toContain('- Avaliação — valor sob consulta (duração 20 min)');
+  it('CATÁLOGO (E4.2): "Nome — R$ X — descrição", sem duração e sem "sob consulta"; regra de não inventar unidade', () => {
+    expect(prompt).toContain('- Consulta clínica — R$ 250,00 — Consulta com clínico geral');
+    expect(prompt).toContain('- Avaliação\n');
     expect(prompt).toContain('Para item SEM unidade, diga só o valor — nunca acrescente "cada", "por sessão" ou "por mês" por conta própria.');
-    expect(prompt).toContain('"Valor sob consulta": não invente nem estime.');
-    expect(prompt).not.toContain('Só os itens com duração se marcam'); // todos agendáveis
+    expect(prompt).toContain('Item sem valor na lista: não invente nem estime.');
+    expect(prompt).not.toContain('(duração');
+    expect(prompt).not.toContain('sob consulta');
+    expect(prompt).not.toContain('Só os serviços que as ferramentas de agenda listam'); // todos agendáveis
   });
 
   it('COMO ATENDER: triagem, lembrar, base — e PROIBIDO "vou confirmar com a equipe" sem transferir', () => {
@@ -150,12 +166,6 @@ describe('montarPrompt — spec completo (clínica, papel recepcao)', () => {
     expect(prompt).not.toContain('não escreva despedida');
   });
 
-  it('FOLLOW-UP (compat v1) carrega {{objetivo_do_passo}} e a mensagem única de referência', () => {
-    expect(prompt).toContain('{{objetivo_do_passo}}');
-    expect(prompt).toContain('Mensagem de referência do follow-up');
-    expect(prompt).toContain('"Oi {{nome}}, ficou alguma dúvida? Posso ajudar."');
-  });
-
   it('ESTILO e FORMATO: sem emoji, uma pergunta por vez, JSON com rota; com rota humano a mensagem é a orientação', () => {
     expect(prompt).toContain('sem emoji');
     expect(prompt).toContain('Uma pergunta por vez');
@@ -167,17 +177,16 @@ describe('montarPrompt — spec completo (clínica, papel recepcao)', () => {
 describe('montarPrompt — papel sdr (v1.1): COMO VENDER e CATÁLOGO com unidade', () => {
   const prompt = montarPrompt(validarSpec(SPEC_SDR));
 
-  it('COMO VENDER entra entre COMO ATENDER e AGENDA', () => {
+  it('COMO VENDER vem logo depois de COMO ATENDER (o processo), antes dos dados', () => {
     expect(secoesDe(prompt)).toEqual([
       'IDENTIDADE',
-      'SOBRE O NEGÓCIO',
-      'CATÁLOGO',
-      'COMO ATENDER',
-      'COMO VENDER',
-      'AGENDA',
       'TRANSFERÊNCIA',
       'ESTILO',
-      'FOLLOW-UP',
+      'AGENDA',
+      'COMO ATENDER',
+      'COMO VENDER',
+      'SOBRE O NEGÓCIO',
+      'CATÁLOGO',
       'FORMATO DA RESPOSTA',
     ]);
   });
@@ -197,18 +206,19 @@ describe('montarPrompt — papel sdr (v1.1): COMO VENDER e CATÁLOGO com unidade
     expect(prompt).toContain('Nunca pressione');
   });
 
-  it('CATÁLOGO: unidade por item, item sem duração, item sem valor', () => {
-    expect(prompt).toContain('- Avaliação — valor sob consulta (duração 30 min)');
-    expect(prompt).toContain('- Limpeza de pele — R$ 180,00 por sessão (duração 60 min)');
+  it('CATÁLOGO: unidade por item, item sem valor, sem duração', () => {
+    expect(prompt).toContain('- Avaliação\n');
+    expect(prompt).toContain('- Limpeza de pele — R$ 180,00 por sessão\n');
     expect(prompt).toContain('- Plano mensal — R$ 390,00 por mês — 4 sessões por mês');
-    expect(prompt).toContain('- Pacote 10 sessões — R$ 1.500,00 por pacote (duração 60 min)');
-    expect(prompt).toContain('Só os itens com duração se marcam pelas ferramentas de agenda');
+    expect(prompt).toContain('- Pacote 10 sessões — R$ 1.500,00 por pacote');
+    expect(prompt).not.toContain('(duração');
+    expect(prompt).toContain('Só os serviços que as ferramentas de agenda listam se marcam por elas');
   });
 
-  it('FOLLOW-UP: uma mensagem de referência por toque', () => {
-    expect(prompt).toContain('- Toque 1: "Oi {{nome}}, ficou alguma dúvida sobre a avaliação?"');
-    expect(prompt).toContain('- Toque 3: "Se preferir, retomo em outro momento — me avisa."');
-    expect(prompt).not.toContain('Mensagem de referência do follow-up (adapte');
+  it('FOLLOW-UP (E4.2): fora do prompt de atendimento; os toques vivem no objetivo de cada nó (template-fluxo)', () => {
+    expect(prompt).not.toContain('FOLLOW-UP');
+    expect(prompt).not.toContain('Toque 1');
+    expect(prompt).not.toContain('{{objetivo_do_passo}}');
   });
 
   it('papel sdr sem bloco vendas: COMO VENDER com o roteiro padrão', () => {
@@ -237,36 +247,37 @@ describe('linhaDoCatalogo', () => {
         { nome: 'E', valorPadrao: null, agendavel: false },
       ],
     }).servicos;
-    expect(s.map(linhaDoCatalogo)).toEqual([
-      'A — R$ 50,00 por hora (duração 60 min)',
+    expect(s.map((x) => linhaDoCatalogo(x))).toEqual([
+      'A — R$ 50,00 por hora',
       'B — R$ 50,00',
-      'C — valor sob consulta (duração 15 min)',
-      // 0 é gratuito; ausente ou null é "valor sob consulta" — não se confundem.
+      // Sem valor: a linha vem sem valor (nada de "sob consulta" nem duração).
+      'C',
+      // 0 é gratuito; ausente ou null é item sem valor — não se confundem.
       'D — gratuito — d',
-      'E — valor sob consulta',
+      'E',
     ]);
   });
 
-  it('a regra "valor sob consulta" só entra no prompt quando algum item está sem valor (0 é gratuito, não falta de valor)', () => {
+  it('a regra do item sem valor só entra no prompt quando algum item está sem valor (0 é gratuito, não falta de valor)', () => {
     const comGratuito = montarPrompt(validarSpec({ ...SPEC_MINIMO, servicos: [{ nome: 'Avaliação', valorPadrao: 0, duracaoMinutos: 30 }, { nome: 'Consulta', valorPadrao: 200, duracaoMinutos: 30 }] }));
-    expect(comGratuito).toContain('Avaliação — gratuito (duração 30 min)');
-    expect(comGratuito).not.toContain('Valor sob consulta');
+    expect(comGratuito).toContain('Avaliação — gratuito');
+    expect(comGratuito).not.toContain('Item sem valor na lista');
     const semValor = montarPrompt(validarSpec({ ...SPEC_MINIMO, servicos: [{ nome: 'Avaliação', duracaoMinutos: 30 }] }));
-    expect(semValor).toContain('Avaliação — valor sob consulta (duração 30 min)');
-    expect(semValor).toContain('"Valor sob consulta": não invente nem estime');
+    expect(semValor).toContain('<catalogo>\n- Avaliação\n</catalogo>');
+    expect(semValor).toContain('Item sem valor na lista: não invente nem estime');
   });
 });
 
 describe('montarPrompt — spec mínimo', () => {
   const prompt = montarPrompt(validarSpec(SPEC_MINIMO));
 
-  it('seções sem conteúdo não entram (catálogo, vender, agenda, regras, follow-up)', () => {
+  it('seções sem conteúdo não entram (catálogo, vender, agenda, regras, persona, exemplos)', () => {
     expect(secoesDe(prompt)).toEqual([
       'IDENTIDADE',
-      'SOBRE O NEGÓCIO',
-      'COMO ATENDER',
       'TRANSFERÊNCIA',
       'ESTILO',
+      'COMO ATENDER',
+      'SOBRE O NEGÓCIO',
       'FORMATO DA RESPOSTA',
     ]);
   });
@@ -364,5 +375,95 @@ describe('FORMATO (E3.1 / E4.1): sem caixa alta e com a linha do encerrou', () =
   it('o tom é normal: nada de "É PROIBIDO" nem "Responda SEMPRE"', () => {
     expect(formato).not.toContain('PROIBIDO');
     expect(formato).not.toContain('SEMPRE');
+  });
+});
+
+describe('spec v1.2 no prompt (E5.1) e política de preço (E5.2)', () => {
+  const base = { ...SPEC_CLINICA, versao: 1.2 };
+
+  it('spec sem os campos novos: nenhuma seção nova', () => {
+    const p = montarPrompt(validarSpec(SPEC_CLINICA));
+    for (const t of ['PERSONA', 'EXEMPLOS', 'QUEM NÃO ATENDEMOS']) expect(secoesDe(p)).not.toContain(t);
+  });
+
+  it('persona: seção logo depois da identidade; o tom do agente é ignorado; nada disso dentro de REGRAS', () => {
+    const p = montarPrompt(
+      validarSpec({
+        ...base,
+        agente: { ...SPEC_CLINICA.agente, tom: 'formal', persona: { personalidade: 'calma e curiosa', tamanho: 'até 2 frases', variedade: 'não repita o bordão' } },
+      })
+    );
+    expect(secoesDe(p).slice(0, 2)).toEqual(['IDENTIDADE', 'PERSONA']);
+    expect(p).toContain('Personalidade: calma e curiosa');
+    expect(p).toContain('Tamanho das mensagens: até 2 frases');
+    expect(p).not.toContain('Seu tom é');
+    const regras = p.split('\n\n---\n\n').find((b) => b.startsWith('REGRAS')) ?? '';
+    expect(regras).not.toContain('calma e curiosa');
+  });
+
+  it('exemplos em XML, antes do negócio, com a instrução de variar', () => {
+    const p = montarPrompt(
+      validarSpec({ ...base, exemplos: [{ caso: 'pergunta de "preço"', dialogo: [{ lead: 'quanto é?', agente: 'Depende do que você precisa.' }] }] })
+    );
+    expect(p).toContain('<exemplo caso="pergunta de \'preço\'">\nLead: quanto é?\nAgente: Depende do que você precisa.\n</exemplo>');
+    expect(p).toContain('são exemplos de tom e sequência'.replace('são', 'São'));
+    expect(p).toContain('varie as palavras, não copie');
+    const s = secoesDe(p);
+    expect(s.indexOf('EXEMPLOS')).toBeLessThan(s.indexOf('SOBRE O NEGÓCIO'));
+  });
+
+  it('naoAtende vira a seção QUEM NÃO ATENDEMOS', () => {
+    const p = montarPrompt(validarSpec({ ...base, naoAtende: [{ situacao: 'quem procura emprego', resposta: 'Mande o currículo por e-mail.' }] }));
+    expect(p).toContain('- quem procura emprego → Mande o currículo por e-mail.');
+  });
+
+  it('roteiro estruturado renderiza etapa, objetivo, exemplo, saída e pulo', () => {
+    const p = montarPrompt(
+      validarSpec({ ...SPEC_SDR, versao: 1.2, vendas: { roteiro: ['Descobrir', { etapa: 'Oferta', objetivo: 'propor a avaliação', exemplo: 'Que tal quinta?', saiQuando: 'aceitou', pulaSe: 'já pediu horário' }] } })
+    );
+    expect(p).toContain('1. Descobrir\n2. Oferta — propor a avaliação. Exemplo: "Que tal quinta?". Sai quando: aceitou. Pule se: já pediu horário');
+  });
+
+  it('sempreTransferir com chave: o prompt diz qual motivo usar, o enum leva a chave e item sem chave segue item_N', () => {
+    const spec = validarSpec({ ...base, regras: { sempreTransferir: ['urgência', { chave: 'cobranca', texto: 'cobrança em atraso' }] } });
+    expect(montarPrompt(spec)).toContain('- cobrança em atraso (motivo_transferencia: cobranca)');
+    expect(montarPrompt(spec)).toContain('- urgência\n');
+    const motivos = (schemaDeSaida(spec).properties as unknown as Record<string, { enum: unknown[] }>).motivo_transferencia.enum;
+    expect(motivos).toEqual(['item_1', 'cobranca', 'fora_do_escopo', null]);
+  });
+
+  const comPreco = (preco: Record<string, unknown>) =>
+    montarPrompt(
+      validarSpec({
+        ...base,
+        servicos: [
+          { nome: 'Avaliação', duracaoMinutos: 30, valorPadrao: 150 },
+          { nome: 'Implante', valorPadrao: 4000, agendavel: false },
+        ],
+        politicas: { preco },
+      })
+    );
+
+  it('modo informar: valores como sempre; a frase pivô entra como "Sobre preço"', () => {
+    const p = comPreco({ modo: 'informar', frasePivo: 'Parcelamos em 10x.' });
+    expect(p).toContain('- Implante — R$ 4.000,00');
+    expect(p).toContain('Sobre preço: Parcelamos em 10x.');
+  });
+
+  it('modo so_da_etapa_agendada: só o valor do serviço agendável aparece; o de tratamento nunca', () => {
+    const p = comPreco({ modo: 'so_da_etapa_agendada', frasePivo: 'A doutora passa o valor na avaliação.' });
+    expect(p).toContain('- Avaliação — R$ 150,00');
+    expect(p).toContain('- Implante\n');
+    expect(p).not.toContain('4.000');
+    expect(p).toContain('A doutora passa o valor na avaliação.');
+  });
+
+  it('modos faixa e nunca: nenhum valor no catálogo', () => {
+    for (const modo of ['faixa', 'nunca']) {
+      const p = comPreco({ modo });
+      expect(p).not.toContain('R$ 150');
+      expect(p).not.toContain('4.000');
+    }
+    expect(comPreco({ modo: 'nunca' })).toContain('nunca cite valor em reais');
   });
 });

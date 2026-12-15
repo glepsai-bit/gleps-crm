@@ -62,7 +62,12 @@ describe('grafo com agenda e follow-up (clínica, compat v1)', () => {
     expect(porta(g, 'encerrou')).toBe(NOS.resolver);
     expect(porta(g, 'agendou')).toBe(NOS.etapaAgendar);
     expect(no(g, NOS.etapaAgendar)?.config).toEqual({ etapa: 'agendado' });
-    expect(no(g, NOS.aguardarReuniao)?.config).toEqual({ modo: 'antes_da_reuniao', antesHoras: 24 });
+    expect(no(g, NOS.aguardarReuniao)?.config).toEqual({
+      modo: 'antes_da_reuniao',
+      antesHoras: 24,
+      antesHorasCurto: 2,
+      minimoHoras: 3,
+    });
     expect(no(g, NOS.lembrete)?.config).toEqual({ texto: TEXTO_DO_LEMBRETE });
   });
 

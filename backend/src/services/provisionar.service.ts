@@ -41,6 +41,8 @@ import type { HorariosSemanais } from './agenda/horarios';
 import { exigirModeloValido, invalidarCacheDeModelos, modelosDaConta } from './ai/modelos';
 import { alertasDaConta } from './modelos-alerta.service';
 import { registrarExecutor } from './provisionar/simulacoes';
+import { registrarMotorDeSessao } from './provisionar/sessoes';
+import { semearEstadoInicial, ehEstadoInicialInvalido, type EstadoInicial } from './provisionar/estado-inicial';
 import {
   lerUsage,
   somarTokens,
@@ -56,9 +58,12 @@ import { accountIntegrationsService } from './account-integrations.service';
 import { openaiProvider } from './ai/openai-provider';
 import { anthropicProvider } from './ai/anthropic-provider';
 import { inboxChannelService } from './inbox.service';
-import { validarSpec, etapasDoSpec, servicosAgendaveis, type SpecV1 } from './provisionar/spec';
-import { montarPrompt, schemaDeSaida, linhaDoCatalogo, PromptLongoDemaisError } from './provisionar/prompt';
+import { validarSpec, etapasDoSpec, servicosAgendaveis, avisosDoSpec, type SpecV1 } from './provisionar/spec';
+import { montarPrompt, schemaDeSaida, linhaDoCatalogoDoSpec, PromptLongoDemaisError } from './provisionar/prompt';
+import { politicaDePreco, valoresPermitidosPelaPolitica } from './provisionar/politica-preco';
+import { valoresCitados } from './agenda/valor';
 import { montarGrafo, nomeDoFluxo, type EtapasDoFluxo } from './provisionar/template-fluxo';
+import { followupPolitica } from './flow/followup-politica';
 
 /**
  * ETAPA G — modelo padrão do provisionamento (venda): `gpt-4.1`. O PATCH
@@ -106,6 +111,18 @@ export interface ConversaSimulada {
    * Sem `nome`, o contato não tem nome — e o bloco nem entra no prompt.
    */
   contato?: { nome?: string | null } | null;
+  /** E6.3 — o estado de partida (consulta marcada, reserva pendente, oferta, valor já dito). Ver docs 6.6c. */
+  estadoInicial?: EstadoInicial | null;
+  /** E6.5 — força o resultado de uma ferramenta num turno (1 = primeira mensagem). A 1ª chamada daquele nome no turno recebe `resultado`. */
+  injetarErro?: InjecaoDeErro[] | null;
+}
+
+export interface InjecaoDeErro {
+  turno: number;
+  ferramenta: string;
+  resultado: string;
+  /** Interno: já consumida. */
+  usada?: boolean;
 }
 
 /** Uma ferramenta chamada num turno: o que o modelo pediu e o que recebeu. */
@@ -114,6 +131,8 @@ export interface ChamadaSimulada {
   argumentos: Record<string, unknown>;
   /** O começo do que a ferramenta devolveu ao modelo (uma linha). */
   resultadoResumo: string | null;
+  /** E6.5 — `true` quando o resultado veio de `injetarErro`, não da ferramenta. */
+  injetado?: true;
 }
 
 export interface TurnoSimulado {
@@ -170,6 +189,8 @@ export interface ConversaDoRelatorio {
   erro: string | null;
   tokens: TokensDoRelatorio;
   custoUsd: CustoDoRelatorio | null;
+  /** E6.5 — entradas de `injetarErro` que não chegaram a valer (turno não alcançado ou ferramenta não chamada). */
+  injecoesNaoUsadas?: { turno: number; ferramenta: string }[];
 }
 
 export interface RelatorioDaSimulacao {
@@ -200,7 +221,7 @@ class ProvisionarService {
     motivo?: MotivoDoProvisionamento;
   }): Promise<{ resposta: RespostaDoProvisionamento; criado: boolean }> {
     const { accountId, spec } = p;
-    const avisos: string[] = [];
+    const avisos: string[] = avisosDoSpec(spec);
 
     const conta = await prisma.account.findUnique({
       where: { id: accountId },
@@ -282,6 +303,12 @@ class ProvisionarService {
 
     // ---- 6. Fluxo ----
     const flowId = await this.sincronizarFluxo(accountId, agente.id, existente?.id ?? null, spec, etapas, avisos);
+
+    // E7.4 — follow-up ligado em conta com WhatsApp não oficial (Evolution): avisa o risco e as regras de envio.
+    if (spec.followup.ativo) {
+      const aviso = await followupPolitica.avisoDeCanal(accountId);
+      if (aviso) avisos.push(aviso);
+    }
 
     // ---- 7. Versão ----
     const versao = (existente?.specVersao ?? 0) + 1;
@@ -387,6 +414,8 @@ class ProvisionarService {
         profissionais: profissionais.map((u) => ({ userId: u.id, nome: u.nome, email: u.email })),
       },
       servicos: await this.servicosDoSpec(accountId, agente.spec),
+      // E5.2 — os documentos que o provisionamento gerou na base (o kit confere o filtro de preço).
+      base: await this.baseDoAgente(accountId, agente.knowledgeBaseId),
       usuarios,
       inboxes,
       ia: {
@@ -401,6 +430,16 @@ class ProvisionarService {
         criadoPor: v.criadoPor,
       })),
     };
+  }
+
+  private async baseDoAgente(accountId: string, baseId: string | null) {
+    if (!baseId) return { id: null, documentos: [] as { titulo: string; texto: string }[] };
+    const docs = await prisma.knowledgeDoc.findMany({
+      where: { accountId, baseId, sourceRef: ORIGEM_DOC },
+      select: { title: true, content: true },
+      orderBy: { createdAt: 'asc' },
+    });
+    return { id: baseId, documentos: docs.map((d) => ({ titulo: d.title, texto: d.content ?? '' })) };
   }
 
   /**
@@ -686,6 +725,98 @@ class ProvisionarService {
     return { resumo, conversas: resultados };
   }
 
+  /**
+   * Um turno da simulação: roda o motor em sombra e monta o turno do relatório. Compartilhado pela
+   * bateria (`simularConversa`) e pela sessão (E6.6). Erro do motor/timeout sobe como exceção.
+   * `forcados` (E6.5) é consumido pelo motor; o que sumiu do mapa foi usado.
+   */
+  async rodarTurno(
+    c: { accountId: string; agentId: string; chave: string; contato?: { nome?: string | null } | null; historia: ChatMessage[] },
+    lead: string,
+    forcados?: Map<string, string>
+  ): Promise<{ turno: TurnoSimulado; rota: string | null; agendou: boolean; resposta: string | null; usados: string[] }> {
+    const antes = forcados ? [...forcados.keys()] : [];
+    const r = await comTimeout(
+      aiAgentService.run({
+        accountId: c.accountId,
+        agentId: c.agentId,
+        userMessage: lead,
+        preloadedHistory: c.historia.slice(-MAX_HISTORICO_SIMULADO),
+        // Sombra: ferramentas de agenda consultam de verdade mas reservam
+        // e marcam só em memória; `lembrar` sem contato não grava. Nada
+        // toca Conversation/Message/CalendarEvent.
+        shadow: true,
+        chaveDeSombra: c.chave,
+        resultadosForcados: forcados,
+        // E1.5: modelo sumido/parâmetro recusado vira transferência (`motivoTransferencia`), como em produção.
+        tratarErroDeModelo: true,
+        contactId: null,
+        // O nome do lead é o que o TESTE declara em `contato.nome` — nunca
+        // o título da conversa. "Real: desiste com o valor" chegava como
+        // nome ("Entendo, Real.") e ainda contava ao modelo o que o teste
+        // esperava. Sem `contato.nome`, o contato não tem nome.
+        contato: { nome: c.contato?.nome?.trim() || null, conversasAnteriores: 0 },
+        memory: {},
+        session: {},
+      }),
+      TIMEOUT_POR_TURNO_MS
+    );
+    const usados = forcados ? antes.filter((k) => !forcados.has(k)) : [];
+    const saida = (r.structured ?? {}) as Record<string, unknown>;
+    const rota = typeof saida.rota === 'string' ? saida.rota : r.text ? 'respondeu' : null;
+    const resposta =
+      typeof saida.mensagem_de_resposta === 'string' && saida.mensagem_de_resposta.trim()
+        ? saida.mensagem_de_resposta.trim()
+        : r.structured
+          ? null
+          : r.text.trim() || null;
+
+    const uso = lerUsage(r.usage as UsageBruto);
+    const marcados = new Set<string>();
+    const turno: TurnoSimulado = {
+      lead,
+      resposta,
+      rota,
+      intencao: typeof saida.intencao === 'string' ? saida.intencao : null,
+      motivo_transferencia:
+        rota === 'humano'
+          ? typeof saida.motivo_transferencia === 'string' && saida.motivo_transferencia
+            ? saida.motivo_transferencia
+            : (r.motivoInternoDeTransferencia ?? r.motivoTransferencia ?? null)
+          : null,
+      motivo_encerramento:
+        rota === 'encerrou' && typeof saida.motivo_encerramento === 'string' && saida.motivo_encerramento
+          ? saida.motivo_encerramento
+          : null,
+      resumo: typeof saida.resumo === 'string' ? saida.resumo : null,
+      toolCalls: r.execucoesDeFerramentas.map((e) => {
+        const injetado = usados.includes(e.nome) && !marcados.has(e.nome);
+        if (injetado) marcados.add(e.nome);
+        return {
+          nome: e.nome,
+          argumentos: e.argumentos,
+          resultadoResumo: resumirResultado(e.resultado),
+          ...(injetado ? { injetado: true as const } : {}),
+        };
+      }),
+      efeitos: r.efeitos,
+      tokens: uso.tokens,
+      custoUsd: uso.custoUsd,
+      checagemDeSaida: r.checagemDeSaida ?? null,
+      checagemDaDecisao: r.checagemDaDecisao ?? null,
+      verificador: r.verificador ?? [],
+      estado: r.estado ?? null,
+      ...(r.motivoTransferencia ? { motivoTransferencia: r.motivoTransferencia, erroDoModelo: r.erroDoModelo } : {}),
+    };
+    return { turno, rota, agendou: Boolean(r.efeitos.agendou), resposta, usados };
+  }
+
+  /** E6.3 — carrega `estadoInicial` no calendário em memória da conversa (lança com mensagem acionável). */
+  async semearConversa(accountId: string, agentId: string, chave: string, estado: EstadoInicial): Promise<void> {
+    const agente = await prisma.aiAgent.findUnique({ where: { id: agentId }, select: { agenda: true } });
+    await semearEstadoInicial({ accountId, agenteAgenda: agente?.agenda ?? null, chave, estado });
+  }
+
   private async simularConversa(
     accountId: string,
     agentId: string,
@@ -701,89 +832,49 @@ class ProvisionarService {
     // O calendário em memória DESTA conversa: a reserva fingida de um turno
     // existe no seguinte, e duas conversas no mesmo horário não se bloqueiam.
     const chaveDeSombra = `sim:${randomUUID()}`;
+    // E6.5: entradas de injetarErro ainda não usadas (turno é 1-based).
+    const pendentes = (conversa.injetarErro ?? []).map((i) => ({ ...i }));
 
     try {
-      for (const lead of conversa.mensagens.slice(0, maxTurnos)) {
+      if (conversa.estadoInicial) {
         try {
-          const r = await comTimeout(
-            aiAgentService.run({
-              accountId,
-              agentId,
-              userMessage: lead,
-              preloadedHistory: historia.slice(-MAX_HISTORICO_SIMULADO),
-              // Sombra: ferramentas de agenda consultam de verdade mas reservam
-              // e marcam só em memória; `lembrar` sem contato não grava. Nada
-              // toca Conversation/Message/CalendarEvent.
-              shadow: true,
-              chaveDeSombra,
-              // E1.5: modelo sumido/parâmetro recusado vira transferência (`motivoTransferencia`), como em produção.
-              tratarErroDeModelo: true,
-              contactId: null,
-              // O nome do lead é o que o TESTE declara em `contato.nome` — nunca
-              // o título da conversa. "Real: desiste com o valor" chegava como
-              // nome ("Entendo, Real.") e ainda contava ao modelo o que o teste
-              // esperava. Sem `contato.nome`, o contato não tem nome.
-              contato: { nome: conversa.contato?.nome?.trim() || null, conversasAnteriores: 0 },
-              memory: {},
-              session: {},
-            }),
-            TIMEOUT_POR_TURNO_MS
-          );
-          const saida = (r.structured ?? {}) as Record<string, unknown>;
-          const rota = typeof saida.rota === 'string' ? saida.rota : r.text ? 'respondeu' : null;
-          const resposta =
-            typeof saida.mensagem_de_resposta === 'string' && saida.mensagem_de_resposta.trim()
-              ? saida.mensagem_de_resposta.trim()
-              : r.structured
-                ? null
-                : r.text.trim() || null;
-
-          const uso = lerUsage(r.usage as UsageBruto);
-          turnos.push({
+          await this.semearConversa(accountId, agentId, chaveDeSombra, conversa.estadoInicial);
+        } catch (err) {
+          if (!ehEstadoInicialInvalido(err)) throw err;
+          erro = err.message;
+        }
+      }
+      let indice = 0;
+      for (const lead of erro ? [] : conversa.mensagens.slice(0, maxTurnos)) {
+        indice++;
+        try {
+          const forcados = new Map<string, string>();
+          for (const i of pendentes) if (i.turno === indice && !i.usada && !forcados.has(i.ferramenta)) forcados.set(i.ferramenta, i.resultado);
+          const t = await this.rodarTurno(
+            { accountId, agentId, chave: chaveDeSombra, contato: conversa.contato, historia },
             lead,
-            resposta,
-            rota,
-            intencao: typeof saida.intencao === 'string' ? saida.intencao : null,
-            motivo_transferencia:
-              rota === 'humano'
-                ? typeof saida.motivo_transferencia === 'string' && saida.motivo_transferencia
-                  ? saida.motivo_transferencia
-                  : (r.motivoInternoDeTransferencia ?? r.motivoTransferencia ?? null)
-                : null,
-            motivo_encerramento:
-              rota === 'encerrou' && typeof saida.motivo_encerramento === 'string' && saida.motivo_encerramento
-                ? saida.motivo_encerramento
-                : null,
-            resumo: typeof saida.resumo === 'string' ? saida.resumo : null,
-            toolCalls: r.execucoesDeFerramentas.map((e) => ({
-              nome: e.nome,
-              argumentos: e.argumentos,
-              resultadoResumo: resumirResultado(e.resultado),
-            })),
-            efeitos: r.efeitos,
-            tokens: uso.tokens,
-            custoUsd: uso.custoUsd,
-            checagemDeSaida: r.checagemDeSaida ?? null,
-            checagemDaDecisao: r.checagemDaDecisao ?? null,
-            verificador: r.verificador ?? [],
-            estado: r.estado ?? null,
-            ...(r.motivoTransferencia ? { motivoTransferencia: r.motivoTransferencia, erroDoModelo: r.erroDoModelo } : {}),
-          });
-          if (r.efeitos.agendou) agendou = true;
+            forcados.size > 0 ? forcados : undefined
+          );
+          for (const nome of t.usados) {
+            const alvo = pendentes.find((i) => i.turno === indice && i.ferramenta === nome && !i.usada);
+            if (alvo) alvo.usada = true;
+          }
+          turnos.push(t.turno);
+          if (t.agendou) agendou = true;
 
           historia.push({ role: 'user', content: lead });
-          if (resposta) historia.push({ role: 'assistant', content: resposta });
+          if (t.resposta) historia.push({ role: 'assistant', content: t.resposta });
 
           // Transferiu: em produção a próxima mensagem seria de um humano, não
           // do agente — não faz sentido continuar o roteiro.
-          if (rota === 'humano') {
+          if (t.rota === 'humano') {
             transferiu = true;
             break;
           }
           // Encerrou: em produção a conversa é resolvida (e, com `pediu_parar`,
           // o telefone sai das mensagens automáticas) — o roteiro acaba aqui,
           // como na transferência. O opt-out NÃO é gravado na simulação (sombra).
-          if (rota === 'encerrou') {
+          if (t.rota === 'encerrou') {
             encerrou = true;
             break;
           }
@@ -797,6 +888,7 @@ class ProvisionarService {
       calendarioSombra.limpar(chaveDeSombra);
     }
 
+    const naoUsadas = pendentes.filter((i) => !i.usada).map((i) => ({ turno: i.turno, ferramenta: i.ferramenta }));
     return {
       nome: conversa.nome,
       turnos,
@@ -806,6 +898,7 @@ class ProvisionarService {
       erro,
       tokens: somarTokens(turnos.map((t) => t.tokens)),
       custoUsd: somarCustos(turnos.map((t) => t.custoUsd)),
+      ...(naoUsadas.length > 0 ? { injecoesNaoUsadas: naoUsadas } : {}),
     };
   }
 
@@ -899,6 +992,9 @@ class ProvisionarService {
       }
     }
 
+    // E5.2: texto/FAQ do cliente com valor fora da política não é filtrado (é dele), mas avisa.
+    this.avisarValorForaDaPolitica(spec, avisos);
+
     // Documentos desejados, na ordem em que entram no índice.
     const desejados: { title: string; content: string }[] = [{ title: TITULO_SOBRE, content: this.documentoSobre(spec) }];
     for (const t of spec.conhecimento.textos) desejados.push({ title: t.titulo.trim(), content: t.conteudo.trim() });
@@ -943,6 +1039,21 @@ class ProvisionarService {
     return baseId;
   }
 
+  /** E5.2 — `conhecimento.*` com "R$" que a `politicas.preco` não autoriza. */
+  private avisarValorForaDaPolitica(spec: SpecV1, avisos: string[]): void {
+    if (politicaDePreco(spec).modo === 'informar') return;
+    const permitidos = new Set(valoresPermitidosPelaPolitica(spec));
+    const fora = (t: string) => valoresCitados(t).some((v) => !permitidos.has(v));
+    for (const t of spec.conhecimento.textos) {
+      if (fora(`${t.titulo}\n${t.conteudo}`)) {
+        avisos.push(`O texto "${t.titulo.trim()}" de conhecimento.textos traz valor em reais que a política de preço (politicas.preco) não autoriza; o agente pode dizê-lo ao buscar na base.`);
+      }
+    }
+    if (spec.conhecimento.faq.some((f) => fora(`${f.pergunta}\n${f.resposta}`))) {
+      avisos.push('O FAQ (conhecimento.faq) traz valor em reais que a política de preço (politicas.preco) não autoriza; o agente pode dizê-lo ao buscar na base.');
+    }
+  }
+
   private contextoDoNegocio(spec: SpecV1): string {
     const n = spec.negocio;
     const partes = [n.sobre.trim()];
@@ -958,8 +1069,15 @@ class ProvisionarService {
     if (n.contato?.trim()) partes.push(`Contato: ${n.contato.trim()}`);
     if (n.diferenciais.length > 0) partes.push('', 'Diferenciais:', ...n.diferenciais.map((d) => `- ${d.trim()}`));
     if (spec.servicos.length > 0) {
-      partes.push('', 'Catálogo (valor com a unidade informada; "valor sob consulta" = a equipe passa o valor):');
-      for (const s of spec.servicos) partes.push(`- ${linhaDoCatalogo(s)}`);
+      partes.push('', 'Catálogo (valor com a unidade informada; item sem valor: a equipe passa o valor):');
+      for (const s of spec.servicos) partes.push(`- ${linhaDoCatalogoDoSpec(spec, s)}`);
+      // E5.2: a política de preço também vale para quem consulta a base.
+      const { modo, frasePivo } = politicaDePreco(spec);
+      if (modo !== 'informar') {
+        partes.push('', `Valores: ${frasePivo ?? 'a equipe passa o valor do tratamento na avaliação.'}`);
+      } else if (frasePivo) {
+        partes.push('', `Sobre preço: ${frasePivo}`);
+      }
     }
     if (spec.regras.linksUteis.length > 0) {
       partes.push('', 'Links úteis:', ...spec.regras.linksUteis.map((l) => `- ${l.rotulo.trim()}: ${l.url}`));
@@ -1092,7 +1210,7 @@ class ProvisionarService {
     }
 
     const profissionalIds: string[] = [];
-    for (const { email } of spec.agenda.profissionais) {
+    for (const { email, nomeExibicao } of spec.agenda.profissionais) {
       const usuario = await prisma.user.findFirst({
         where: { accountId, status: 'active', email: { equals: email.trim(), mode: 'insensitive' } },
         select: { id: true },
@@ -1102,7 +1220,12 @@ class ProvisionarService {
         avisos.push(`Profissional ${email} não tem usuário ativo nesta conta — crie o usuário e provisione de novo para ele entrar na agenda.`);
         continue;
       }
-      await agendaService.salvarProfissional(accountId, usuario.id, { ativo: true, horarios });
+      await agendaService.salvarProfissional(accountId, usuario.id, {
+        ativo: true,
+        horarios,
+        // E7.3 — só mexe quando o spec informa; ausente mantém o que a tela gravou.
+        ...(nomeExibicao !== undefined ? { nomeExibicao: nomeExibicao ?? null } : {}),
+      });
       profissionais[email] = usuario.id;
       profissionalIds.push(usuario.id);
     }
@@ -1220,3 +1343,7 @@ async function comTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
 export const provisionarService = new ProvisionarService();
 
 registrarExecutor((p) => provisionarService.executarBateria(p.accountId, p.agentId, p.conversas, p.maxTurnos, p.onProgresso));
+registrarMotorDeSessao({
+  rodarTurno: (c, lead, forcados) => provisionarService.rodarTurno(c, lead, forcados),
+  semear: (accountId, agentId, chave, estado) => provisionarService.semearConversa(accountId, agentId, chave, estado),
+});

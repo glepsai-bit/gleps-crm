@@ -375,7 +375,7 @@ class AgendaService {
   async salvarProfissional(
     accountId: string,
     userId: string,
-    input: { ativo?: boolean; horarios?: unknown; intervaloMinutos?: number }
+    input: { ativo?: boolean; horarios?: unknown; intervaloMinutos?: number; nomeExibicao?: string | null }
   ): Promise<ProfissionalDaAgenda> {
     const usuario = await prisma.user.findFirst({
       where: { id: userId, accountId, status: 'active' },
@@ -384,7 +384,9 @@ class AgendaService {
     if (!usuario) throw new AppError('Usuário não encontrado nesta conta', 404, 'NOT_FOUND');
 
     const atual = await prisma.agendaProfissional.findUnique({ where: { userId } });
-    const dados: { ativo?: boolean; horarios?: object; intervaloMinutos?: number } = {};
+    const dados: { ativo?: boolean; horarios?: object; intervaloMinutos?: number; nomeExibicao?: string | null } = {};
+    // E7.3 — como o lead lê o nome ("Dra. Natiele"); vazio/null volta ao nome do usuário.
+    if (input.nomeExibicao !== undefined) dados.nomeExibicao = input.nomeExibicao?.trim().slice(0, 120) || null;
 
     if (input.ativo !== undefined) dados.ativo = Boolean(input.ativo);
     if (input.horarios !== undefined) {
@@ -408,6 +410,7 @@ class AgendaService {
         ativo: dados.ativo ?? true,
         horarios: (dados.horarios ?? atual?.horarios ?? {}) as object,
         intervaloMinutos: dados.intervaloMinutos ?? 0,
+        nomeExibicao: dados.nomeExibicao ?? null,
       },
       update: dados,
     });
