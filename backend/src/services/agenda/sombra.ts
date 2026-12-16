@@ -117,6 +117,19 @@ class CalendarioSombra {
     this.estado(chave).oferta = oferta;
   }
 
+  /**
+   * Item 5 (spec 16/12): troca a oferta SÓ se a guardada ainda é a da consulta `esperado` (`null` =
+   * nenhuma) — a mesma troca condicional do banco. `nova: null` apaga.
+   */
+  trocarOfertaSe(chave: string, esperado: Date | null, nova: OfertaDaConversa | null): boolean {
+    const atual = this.porChave.get(chave)?.oferta ?? null;
+    const atualEm = atual ? atual.consultadoEm.getTime() : null;
+    if (atualEm !== (esperado ? esperado.getTime() : null)) return false;
+    if (!atual && !nova) return false;
+    this.estado(chave).oferta = nova;
+    return true;
+  }
+
   oferta(chave: string): OfertaDaConversa | null {
     return this.porChave.get(chave)?.oferta ?? null;
   }

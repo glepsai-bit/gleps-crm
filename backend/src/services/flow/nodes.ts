@@ -12,6 +12,8 @@
  */
 
 import { prisma } from '../../config/database';
+import { montarTurnoSeguro } from '../provisionar/turno';
+import { lerOfertaDoTurno, serializarOfertaDoTurno, type OfertaDoTurno } from '../agenda/oferta-do-turno';
 import { logger } from '../../utils/logger';
 import { safeFetch } from '../../utils/ssrf-guard';
 import { conversationService } from '../conversation.service';
@@ -195,13 +197,13 @@ const guardConditions: NodeDefinition = {
     // TETO DE TOQUES.
     // O quarto toque não converte — só marca o número como incômodo. O
     // contador vem do run (quantas vezes já acordou), não do grafo: o mesmo
-    // desenho serve pra três ou pra cinco toques. `__toque` já conta ESTE
-    // despertar (o run incrementa ao acordar: 1 no primeiro toque), então com
-    // teto N saem os toques 1..N e só o N+1 é barrado — com `>=` o último toque
-    // nunca saía, e com um toque só nenhum.
+    // desenho serve pra três ou pra cinco toques. O número já conta ESTE
+    // toque (1 no primeiro), então com teto N saem os toques 1..N e só o N+1 é
+    // barrado — com `>=` o último toque nunca saía, e com um toque só nenhum.
+    // Os despertares do envio adiado não contam (`numeroDoToque`).
     const maxToques = num(c.maxToques, 0);
     if (maxToques > 0) {
-      const toque = num(ctx.vars.__toque, 0);
+      const toque = numeroDoToque(ctx.vars);
       if (toque > maxToques) motivos.push(`teto_de_toques:${toque}`);
     }
 
@@ -356,11 +358,18 @@ const aiAgentNode: NodeDefinition = {
     if (!texto.trim()) return { stop: true, stopReason: 'mensagem_vazia' };
 
     const saidaEm = str(c.salvarEm, 'agente');
+    // Item 4 (spec 16/12): num toque de follow-up o run ACORDOU sem fala nova do lead — `mensagens` ainda
+    // guarda a que abriu o run (fala nova cancela o run que dorme). O turno do relatório sai com `lead`
+    // vazio e o número do toque.
+    const toque = numeroDoToque(ctx.vars);
+    const lead = toque > 0 ? '' : texto;
 
     const r = await aiAgentService.run({
       accountId: ctx.accountId,
       agentId,
       tratarErroDeModelo: true,
+      // Item 5: este bloco só escreve; quem envia (o "Responder no WhatsApp") fecha a oferta do turno.
+      adiarOferta: true,
       userMessage: texto,
       conversationId: ctx.conversationId,
       // As duas memórias entram no contexto do agente — e dos especialistas
@@ -391,13 +400,29 @@ const aiAgentNode: NodeDefinition = {
     // E1.5 — o modelo do agente falhou (descontinuado / parâmetro recusado): não
     // há texto a repassar. O passo para com o motivo à vista (o admin já foi
     // avisado pelo ai-agent.service) em vez de seguir adiante com saída vazia.
+    // Ninguém transfere aqui (o bloco só escreve): o turno sai sem rota, parado por `falha_do_modelo`.
     if (r.motivoTransferencia) {
       return {
         stop: true,
         stopReason: r.motivoTransferencia,
-        output: { agente: agentId, modelo: r.model, motivo: r.motivoTransferencia, erro: r.erroDoModelo },
+        output: {
+          agente: agentId,
+          modelo: r.model,
+          motivo: r.motivoTransferencia,
+          erro: r.erroDoModelo,
+          saiuPor: null,
+          parouPor: 'falha_do_modelo',
+          ...(toque > 0 ? { toque } : {}),
+          turno: montarTurnoSeguro(lead, r, { resposta: null, rota: null }),
+        },
       };
     }
+
+    // Item 5 (spec 16/12): a consulta deste turno gravou a lista inteira, mas o texto deste bloco só chega
+    // ao lead pelo "Responder no WhatsApp" seguinte — que pode ser barrado, adiado ou nem rodar (o lead
+    // respondeu e o run foi cancelado). Até o envio vale a oferta de antes do turno; a descrição do turno
+    // fica nas variáveis do run para quem enviar fechar com o texto que saiu.
+    if (r.ofertaDoTurno) await voltarOfertaDeAntes(ctx, r.ofertaDoTurno);
 
     // E7.1 — o lead respondeu ao toque pedindo para parar (ou sem interesse): o
     // agente devolveu a rota `encerrou`. Tratar como o bloco "Atender": cancela
@@ -412,6 +437,7 @@ const aiAgentNode: NodeDefinition = {
       return {
         stop: true,
         stopReason: 'conversa_encerrada_pelo_agente',
+        // O texto desta rodada não sai (o fluxo para aqui): a oferta fica a de antes, que já voltou acima.
         vars: { [saidaEm]: r.structured, [`${saidaEm}_texto`]: '' },
         output: {
           agente: agentId,
@@ -420,6 +446,9 @@ const aiAgentNode: NodeDefinition = {
           motivoEncerramento: motivoDoEncerramento,
           encerramento,
           simulado: ctx.shadow || undefined,
+          saiuPor: 'encerrou',
+          ...(toque > 0 ? { toque } : {}),
+          turno: montarTurnoSeguro(lead, r, { resposta: null }),
         },
       };
     }
@@ -428,8 +457,16 @@ const aiAgentNode: NodeDefinition = {
     // leem {{agente.etapa}}, {{agente.mensagem_de_resposta}} etc.
     const valor = r.structured ?? { texto: r.text };
 
+    // Item 5: só quem consultou deixa a descrição — um segundo "Agente de IA" no mesmo toque (um
+    // classificador) não apaga a do primeiro. Ela leva a fala deste bloco: só o envio que ENTREGA esta fala
+    // fecha a oferta (não o aviso fixo, nem o texto de um toque seguinte).
+    const fala = typeof r.structured?.mensagem_de_resposta === 'string' ? r.structured.mensagem_de_resposta : r.text;
     return {
-      vars: { [saidaEm]: valor, [`${saidaEm}_texto`]: r.text },
+      vars: {
+        [saidaEm]: valor,
+        [`${saidaEm}_texto`]: r.text,
+        ...(r.ofertaDoTurno ? { __ofertaDoToque: { ...serializarOfertaDoTurno(r.ofertaDoTurno), fala } } : {}),
+      },
       output: {
         agente: agentId,
         modelo: r.model,
@@ -443,6 +480,10 @@ const aiAgentNode: NodeDefinition = {
         estruturado: r.structured,
         ...(r.verificador?.length ? { verificador: r.verificador } : {}),
         ...(r.tentativas?.length ? { tentativasDoVerificador: r.tentativas } : {}),
+        // O bloco não tem portas: a saída é o texto, que o envio seguinte entrega (ou não).
+        saiuPor: null,
+        ...(toque > 0 ? { toque } : {}),
+        turno: montarTurnoSeguro(lead, r),
       },
     };
   },
@@ -492,6 +533,8 @@ const aiAtender: NodeDefinition = {
       accountId: ctx.accountId,
       agentId,
       tratarErroDeModelo: true,
+      // Item 5: este bloco envia; a oferta do turno fecha aqui, depois do envio (ver o `finally` abaixo).
+      adiarOferta: true,
       userMessage: texto,
       conversationId: ctx.conversationId,
       memory: (ctx.vars.memoria ?? {}) as Record<string, unknown>,
@@ -511,185 +554,212 @@ const aiAtender: NodeDefinition = {
       },
     });
 
-    // ---- MODELO FORA DO AR (E1.5) ----
-    //
-    // Descontinuado (404) ou parâmetro recusado (400): nunca silêncio. O lead
-    // recebe a mensagem de transferência do spec e sai pela porta `humano`
-    // (o bloco seguinte do fluxo atribui a conversa). O motivo interno fica em
-    // `output.motivo` e em `vars.transferencia.motivo` — o campo formal de
-    // motivo na conversa é da E3.1. O admin já foi avisado pelo ai-agent.service.
-    if (r.motivoTransferencia) {
-      const aviso = interpolate(str(c.mensagemAoTransferir), ctx.vars).trim();
-      if (aviso) await enviar(ctx, aviso);
+    // Item 5 (spec 16/12): a consulta deste turno gravou a lista inteira de horários. Em QUALQUER saída
+    // deste bloco — inclusive exceção — o turno fecha com o que de fato chegou ao lead (`entrega.texto`;
+    // vazio = nada chegou, e volta a oferta de antes).
+    const entrega = { texto: '' };
+    try {
+      // ---- MODELO FORA DO AR (E1.5) ----
+      //
+      // Descontinuado (404) ou parâmetro recusado (400): nunca silêncio. O lead
+      // recebe a mensagem de transferência do spec e sai pela porta `humano`
+      // (o bloco seguinte do fluxo atribui a conversa). O motivo interno fica em
+      // `output.motivo` e em `vars.transferencia.motivo` — o campo formal de
+      // motivo na conversa é da E3.1. O admin já foi avisado pelo ai-agent.service.
+      if (r.motivoTransferencia) {
+        const aviso = interpolate(str(c.mensagemAoTransferir), ctx.vars).trim();
+        const envioDoAviso = aviso ? await enviar(ctx, aviso) : null;
+        if (aviso && !envioDoAviso?.pararPor) entrega.texto = aviso;
+        return {
+          branch: 'humano',
+          vars: {
+            [saidaEm]: r.structured,
+            [`${saidaEm}_texto`]: '',
+            transferencia: { textoDoAgenteEnviado: false, motivo: r.motivoTransferencia },
+          },
+          output: {
+            rota: 'humano',
+            motivo: r.motivoTransferencia,
+            erro: r.erroDoModelo,
+            modelo: r.model,
+            texto: aviso || null,
+            textoDoAgenteEnviado: false,
+            simulado: ctx.shadow || undefined,
+            custoUsd: 0,
+            saiuPor: 'humano',
+            // O aviso não chegou ao lead (humano já tinha assumido, envio falhou): o porquê.
+            ...(envioDoAviso?.pararPor ? { parouPor: envioDoAviso.pararPor } : {}),
+            // Item 4 (spec 16/12): o turno no formato do relatório do simulador; `resposta` = o que o lead recebeu.
+            turno: montarTurnoSeguro(texto, r, { resposta: entrega.texto || null, rota: 'humano' }),
+          },
+        };
+      }
+
+      const saida = (r.structured ?? { mensagem_de_resposta: r.text }) as Record<string, unknown>;
+      const vars = { [saidaEm]: saida, [`${saidaEm}_texto`]: r.text };
+
+      const rota = typeof saida.rota === 'string' ? saida.rota : null;
+      const resposta = str(saida.mensagem_de_resposta, r.text).trim();
+      // E3.1 — campos novos do schema provisionado. Agente antigo não os traz: null.
+      const intencao = typeof saida.intencao === 'string' ? saida.intencao : null;
+      const motivoDaTransferencia =
+        r.motivoInternoDeTransferencia ??
+        (typeof saida.motivo_transferencia === 'string' && saida.motivo_transferencia ? saida.motivo_transferencia : null);
+      const motivoDoEncerramento =
+        typeof saida.motivo_encerramento === 'string' && saida.motivo_encerramento ? saida.motivo_encerramento : null;
+
+      // ---- TRAVA DE ASSUNTO SEMPRE-HUMANO ----
+      //
+      // Vem ANTES de qualquer envio. Cobrança, jurídico, cancelamento: assuntos
+      // em que mesmo uma resposta correta é a decisão errada. O prompt não serve
+      // aqui — a IA pode julgar que dá conta. Isto é código conferindo a
+      // classificação dela, e o texto que ela escreveu é DESCARTADO: ele foi
+      // escrito para atender, não para transferir.
+      const sempreHumano = Array.isArray(c.rotasSempreHumano)
+        ? (c.rotasSempreHumano as string[]).map((x) => String(x).toLowerCase())
+        : [];
+      if (rota && sempreHumano.includes(rota.toLowerCase())) {
+        // Interpolada como o "Responder no WhatsApp" fazia ({{memoria.nome}} etc.): a frase
+        // fixa do spec é texto do operador e pode levar variável.
+        const aviso = interpolate(str(c.mensagemAoTransferir), ctx.vars).trim();
+        // ETAPA G — `enviarTextoAoTransferir`: o texto que o agente escreveu
+        // vai ANTES da transferência ("isso é urgência, procure o pronto
+        // atendimento; estou te passando pra equipe"). Desligado (padrão),
+        // vale a regra de sempre: o texto é descartado e só o aviso fixo sai.
+        // Ligado, o aviso fixo só sai quando o agente não escreveu nada — o
+        // lead não recebe duas despedidas.
+        const textoDoAgenteEnviado = bool(c.enviarTextoAoTransferir, false) && resposta.length > 0;
+        const textoEnviado = textoDoAgenteEnviado ? resposta : aviso;
+        const envioAoTransferir = textoEnviado ? await enviar(ctx, textoEnviado) : null;
+        if (textoEnviado && !envioAoTransferir?.pararPor) entrega.texto = textoEnviado;
+        return {
+          branch: 'humano',
+          // Quem vem depois (o bloco "Avisar o lead" do template) lê daqui se
+          // o lead já foi avisado pelo próprio agente.
+          vars: {
+            ...vars,
+            transferencia: { textoDoAgenteEnviado, ...(motivoDaTransferencia ? { motivo: motivoDaTransferencia } : {}) },
+          },
+          output: {
+            rota,
+            motivo: 'assunto_sempre_humano',
+            // E3.1 — por que (a chave do schema, ou o motivo interno `verificador`) e com que intenção.
+            intencao,
+            motivoTransferencia: motivoDaTransferencia,
+            ...alertaDeTransferenciaIndevida(intencao, motivoDaTransferencia, ctx),
+            // `texto` é o que o lead REALMENTE recebeu — o texto do agente (se
+            // ligado) ou o aviso de transferência. É por esta chave que o
+            // simulador descobre o que foi dito; sem ela o lead recebia o aviso
+            // e a tela de teste não mostrava nada.
+            texto: textoEnviado || null,
+            textoDoAgenteEnviado,
+            ...(textoDoAgenteEnviado ? {} : { respostaDescartada: resposta.slice(0, 200) }),
+            ...(r.verificador?.length ? { verificador: r.verificador } : {}),
+            ...(r.tentativas?.length ? { tentativasDoVerificador: r.tentativas } : {}),
+            custoUsd: Number(r.usage.usdEstimate.toFixed(6)),
+            saiuPor: 'humano',
+            ...(envioAoTransferir?.pararPor ? { parouPor: envioAoTransferir.pararPor } : {}),
+            turno: montarTurnoSeguro(texto, r, { resposta: entrega.texto || null }),
+          },
+        };
+      }
+
+      // ---- ETAPA NO FUNIL ----
+      const etapaConfig = str(c.etapa);
+      const etapa = interpolate(
+        etapaConfig || (typeof saida.etapa === 'string' ? saida.etapa : ''),
+        ctx.vars
+      ).trim();
+      const etapaResultado = etapa ? await aplicarEtapaDoFunil(ctx, etapa) : null;
+
+      // ---- RESPOSTA ----
+      const envio = resposta ? await enviar(ctx, resposta) : null;
+      if (envio?.pararPor) {
+        return {
+          branch: 'respondeu',
+          vars,
+          stop: true,
+          stopReason: envio.pararPor,
+          output: {
+            texto: resposta,
+            ...etapaResultado,
+            // Parou sem entregar: nenhuma porta foi tomada.
+            saiuPor: null,
+            parouPor: envio.pararPor,
+            turno: montarTurnoSeguro(texto, r, { resposta: null }),
+          },
+        };
+      }
+      if (envio) entrega.texto = resposta;
+
+      // ---- MARCOU REUNIÃO? ----
+      //
+      // A ferramenta `agendar` gravou o efeito; o bloco vira isso em saída e em
+      // variável. A etapa "ao agendar" vem das REGRAS DA CONTA e é aplicada por
+      // código — não depende de o modelo lembrar de devolver `etapa`. Só entra
+      // se o modelo não aplicou outra nesta rodada.
+      const reuniao = (r.efeitos?.agendou ?? null) as ReuniaoMarcada | null;
+      let etapaDaAgenda: Awaited<ReturnType<typeof aplicarEtapaDoFunil>> | null = null;
+      if (reuniao?.etapa && !etapaResultado?.etapa) {
+        etapaDaAgenda = await aplicarEtapaDoFunil(ctx, reuniao.etapa);
+      }
+
+      // ---- PARA ONDE IR ----
+      //
+      // Reunião marcada vence tudo: o lembrete precisa nascer, e isso só acontece
+      // pela porta `agendou`. Depois a rota PRÓPRIA do agente (financeiro,
+      // agendamento...): é a decisão mais específica. Depois os dois sinais
+      // clássicos. Uma rota com o nome de porta fixa ("respondeu") NÃO vence os
+      // sinais: o modelo devolvia `rota: "respondeu"` junto de
+      // `transferir_para_humano: true`, a rota ganhava e o lead que pediu humano
+      // ficava com a IA.
+      const pediuHumano = saida.transferir_para_humano === true;
+      const encerrou = saida.resolver_conversa === true;
+      const fixa = ['respondeu', 'humano', 'encerrou', 'agendou'];
+      const rotaPropria = rota && !fixa.includes(rota) ? rota : null;
+      const branch = reuniao
+        ? 'agendou'
+        : (rotaPropria ?? (pediuHumano ? 'humano' : encerrou ? 'encerrou' : (rota ?? 'respondeu')));
+
+      // ---- ENCERROU (E3.1 / E7.1) ----
+      //
+      // A resposta de despedida já saiu acima (o opt-out vem DEPOIS dela: depois
+      // do opt-out o envio recusa). Aqui o código cancela o que ainda estava
+      // agendado e, com `pediu_parar`, tira o telefone das mensagens automáticas.
+      const encerramento =
+        branch === 'encerrou' ? await tratarEncerramento(ctx, motivoDoEncerramento) : null;
+
       return {
-        branch: 'humano',
-        vars: {
-          [saidaEm]: r.structured,
-          [`${saidaEm}_texto`]: '',
-          transferencia: { textoDoAgenteEnviado: false, motivo: r.motivoTransferencia },
-        },
+        branch,
+        vars: reuniao ? { ...vars, agenda: reuniao } : vars,
         output: {
-          rota: 'humano',
-          motivo: r.motivoTransferencia,
-          erro: r.erroDoModelo,
-          modelo: r.model,
-          texto: aviso || null,
-          textoDoAgenteEnviado: false,
-          simulado: ctx.shadow || undefined,
-          custoUsd: 0,
-        },
-      };
-    }
-
-    const saida = (r.structured ?? { mensagem_de_resposta: r.text }) as Record<string, unknown>;
-    const vars = { [saidaEm]: saida, [`${saidaEm}_texto`]: r.text };
-
-    const rota = typeof saida.rota === 'string' ? saida.rota : null;
-    const resposta = str(saida.mensagem_de_resposta, r.text).trim();
-    // E3.1 — campos novos do schema provisionado. Agente antigo não os traz: null.
-    const intencao = typeof saida.intencao === 'string' ? saida.intencao : null;
-    const motivoDaTransferencia =
-      r.motivoInternoDeTransferencia ??
-      (typeof saida.motivo_transferencia === 'string' && saida.motivo_transferencia ? saida.motivo_transferencia : null);
-    const motivoDoEncerramento =
-      typeof saida.motivo_encerramento === 'string' && saida.motivo_encerramento ? saida.motivo_encerramento : null;
-
-    // ---- TRAVA DE ASSUNTO SEMPRE-HUMANO ----
-    //
-    // Vem ANTES de qualquer envio. Cobrança, jurídico, cancelamento: assuntos
-    // em que mesmo uma resposta correta é a decisão errada. O prompt não serve
-    // aqui — a IA pode julgar que dá conta. Isto é código conferindo a
-    // classificação dela, e o texto que ela escreveu é DESCARTADO: ele foi
-    // escrito para atender, não para transferir.
-    const sempreHumano = Array.isArray(c.rotasSempreHumano)
-      ? (c.rotasSempreHumano as string[]).map((x) => String(x).toLowerCase())
-      : [];
-    if (rota && sempreHumano.includes(rota.toLowerCase())) {
-      // Interpolada como o "Responder no WhatsApp" fazia ({{memoria.nome}} etc.): a frase
-      // fixa do spec é texto do operador e pode levar variável.
-      const aviso = interpolate(str(c.mensagemAoTransferir), ctx.vars).trim();
-      // ETAPA G — `enviarTextoAoTransferir`: o texto que o agente escreveu
-      // vai ANTES da transferência ("isso é urgência, procure o pronto
-      // atendimento; estou te passando pra equipe"). Desligado (padrão),
-      // vale a regra de sempre: o texto é descartado e só o aviso fixo sai.
-      // Ligado, o aviso fixo só sai quando o agente não escreveu nada — o
-      // lead não recebe duas despedidas.
-      const textoDoAgenteEnviado = bool(c.enviarTextoAoTransferir, false) && resposta.length > 0;
-      const textoEnviado = textoDoAgenteEnviado ? resposta : aviso;
-      if (textoEnviado) await enviar(ctx, textoEnviado);
-      return {
-        branch: 'humano',
-        // Quem vem depois (o bloco "Avisar o lead" do template) lê daqui se
-        // o lead já foi avisado pelo próprio agente.
-        vars: {
-          ...vars,
-          transferencia: { textoDoAgenteEnviado, ...(motivoDaTransferencia ? { motivo: motivoDaTransferencia } : {}) },
-        },
-        output: {
-          rota,
-          motivo: 'assunto_sempre_humano',
-          // E3.1 — por que (a chave do schema, ou o motivo interno `verificador`) e com que intenção.
+          texto: resposta.slice(0, 1000),
           intencao,
-          motivoTransferencia: motivoDaTransferencia,
-          ...alertaDeTransferenciaIndevida(intencao, motivoDaTransferencia, ctx),
-          // `texto` é o que o lead REALMENTE recebeu — o texto do agente (se
-          // ligado) ou o aviso de transferência. É por esta chave que o
-          // simulador descobre o que foi dito; sem ela o lead recebia o aviso
-          // e a tela de teste não mostrava nada.
-          texto: textoEnviado || null,
-          textoDoAgenteEnviado,
-          ...(textoDoAgenteEnviado ? {} : { respostaDescartada: resposta.slice(0, 200) }),
+          motivoTransferencia: branch === 'humano' ? motivoDaTransferencia : undefined,
+          motivoEncerramento: branch === 'encerrou' ? motivoDoEncerramento : undefined,
+          ...(branch === 'humano' ? alertaDeTransferenciaIndevida(intencao, motivoDaTransferencia, ctx) : {}),
+          ...(encerramento ? { encerramento } : {}),
+          ...etapaResultado,
+          ...(etapaDaAgenda ? { etapaDaAgenda } : {}),
+          rota,
           ...(r.verificador?.length ? { verificador: r.verificador } : {}),
-        ...(r.tentativas?.length ? { tentativasDoVerificador: r.tentativas } : {}),
+          ...(r.tentativas?.length ? { tentativasDoVerificador: r.tentativas } : {}),
+          saiuPor: branch,
+          simulado: ctx.shadow || undefined,
+          ferramentas: r.toolCalls.length > 0 ? r.toolCalls.map((t) => t.name) : undefined,
+          agendou: reuniao
+            ? { quando: reuniao.rotulo, profissional: reuniao.profissional, servico: reuniao.servico, simulado: reuniao.simulado }
+            : undefined,
+          consultasAEspecialistas: r.toolCalls.filter((t) => t.name === 'consultar_especialista')
+            .length,
           custoUsd: Number(r.usage.usdEstimate.toFixed(6)),
+          tokens: r.usage.inputTokens + r.usage.outputTokens,
+          turno: montarTurnoSeguro(texto, r, { resposta: resposta || null }),
         },
       };
+    } finally {
+      if (r.ofertaDoTurno) await fecharOfertaDoTurno(ctx, r.ofertaDoTurno, entrega.texto, 'consultada');
     }
-
-    // ---- ETAPA NO FUNIL ----
-    const etapaConfig = str(c.etapa);
-    const etapa = interpolate(
-      etapaConfig || (typeof saida.etapa === 'string' ? saida.etapa : ''),
-      ctx.vars
-    ).trim();
-    const etapaResultado = etapa ? await aplicarEtapaDoFunil(ctx, etapa) : null;
-
-    // ---- RESPOSTA ----
-    const envio = resposta ? await enviar(ctx, resposta) : null;
-    if (envio?.pararPor) {
-      return {
-        branch: 'respondeu',
-        vars,
-        stop: true,
-        stopReason: envio.pararPor,
-        output: { texto: resposta, ...etapaResultado },
-      };
-    }
-
-    // ---- MARCOU REUNIÃO? ----
-    //
-    // A ferramenta `agendar` gravou o efeito; o bloco vira isso em saída e em
-    // variável. A etapa "ao agendar" vem das REGRAS DA CONTA e é aplicada por
-    // código — não depende de o modelo lembrar de devolver `etapa`. Só entra
-    // se o modelo não aplicou outra nesta rodada.
-    const reuniao = (r.efeitos?.agendou ?? null) as ReuniaoMarcada | null;
-    let etapaDaAgenda: Awaited<ReturnType<typeof aplicarEtapaDoFunil>> | null = null;
-    if (reuniao?.etapa && !etapaResultado?.etapa) {
-      etapaDaAgenda = await aplicarEtapaDoFunil(ctx, reuniao.etapa);
-    }
-
-    // ---- PARA ONDE IR ----
-    //
-    // Reunião marcada vence tudo: o lembrete precisa nascer, e isso só acontece
-    // pela porta `agendou`. Depois a rota PRÓPRIA do agente (financeiro,
-    // agendamento...): é a decisão mais específica. Depois os dois sinais
-    // clássicos. Uma rota com o nome de porta fixa ("respondeu") NÃO vence os
-    // sinais: o modelo devolvia `rota: "respondeu"` junto de
-    // `transferir_para_humano: true`, a rota ganhava e o lead que pediu humano
-    // ficava com a IA.
-    const pediuHumano = saida.transferir_para_humano === true;
-    const encerrou = saida.resolver_conversa === true;
-    const fixa = ['respondeu', 'humano', 'encerrou', 'agendou'];
-    const rotaPropria = rota && !fixa.includes(rota) ? rota : null;
-    const branch = reuniao
-      ? 'agendou'
-      : (rotaPropria ?? (pediuHumano ? 'humano' : encerrou ? 'encerrou' : (rota ?? 'respondeu')));
-
-    // ---- ENCERROU (E3.1 / E7.1) ----
-    //
-    // A resposta de despedida já saiu acima (o opt-out vem DEPOIS dela: depois
-    // do opt-out o envio recusa). Aqui o código cancela o que ainda estava
-    // agendado e, com `pediu_parar`, tira o telefone das mensagens automáticas.
-    const encerramento =
-      branch === 'encerrou' ? await tratarEncerramento(ctx, motivoDoEncerramento) : null;
-
-    return {
-      branch,
-      vars: reuniao ? { ...vars, agenda: reuniao } : vars,
-      output: {
-        texto: resposta.slice(0, 1000),
-        intencao,
-        motivoTransferencia: branch === 'humano' ? motivoDaTransferencia : undefined,
-        motivoEncerramento: branch === 'encerrou' ? motivoDoEncerramento : undefined,
-        ...(branch === 'humano' ? alertaDeTransferenciaIndevida(intencao, motivoDaTransferencia, ctx) : {}),
-        ...(encerramento ? { encerramento } : {}),
-        ...etapaResultado,
-        ...(etapaDaAgenda ? { etapaDaAgenda } : {}),
-        rota,
-        ...(r.verificador?.length ? { verificador: r.verificador } : {}),
-        ...(r.tentativas?.length ? { tentativasDoVerificador: r.tentativas } : {}),
-        saiuPor: branch,
-        simulado: ctx.shadow || undefined,
-        ferramentas: r.toolCalls.length > 0 ? r.toolCalls.map((t) => t.name) : undefined,
-        agendou: reuniao
-          ? { quando: reuniao.rotulo, profissional: reuniao.profissional, servico: reuniao.servico, simulado: reuniao.simulado }
-          : undefined,
-        consultasAEspecialistas: r.toolCalls.filter((t) => t.name === 'consultar_especialista')
-          .length,
-        custoUsd: Number(r.usage.usdEstimate.toFixed(6)),
-        tokens: r.usage.inputTokens + r.usage.outputTokens,
-      },
-    };
   },
 };
 
@@ -851,6 +921,84 @@ async function aplicarEtapaDoFunil(
  * criar um bloco que envia precisa entrar nesta lista.
  */
 export const TIPOS_QUE_ENVIAM: readonly string[] = ['chat.reply', 'ai.atender'];
+
+/**
+ * Item 5 (spec 16/12) — fecha o turno que consultou horários com o texto que o lead RECEBEU (vazio = nada
+ * chegou a ele). Nunca derruba o atendimento: falhou, a oferta fica como estava gravada.
+ */
+async function fecharOfertaDoTurno(
+  ctx: NodeContext,
+  t: OfertaDoTurno,
+  entregue: string,
+  gravada: 'consultada' | 'antes'
+): Promise<'sem_horario' | 'incerto' | 'vistos' | null> {
+  try {
+    const r = await agendaService.fecharOfertaDoTurno(t, entregue, gravada);
+    return r.leitura.tipo;
+  } catch (err) {
+    logger.warn('[flow] não foi possível ajustar a oferta de horários ao que o lead viu', {
+      conversationId: ctx.conversationId,
+      runId: ctx.runId,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return null;
+  }
+}
+
+/** Item 5 — o texto do "Agente de IA" ainda não saiu: até o envio vale a oferta de antes do turno. */
+async function voltarOfertaDeAntes(ctx: NodeContext, t: OfertaDoTurno): Promise<void> {
+  try {
+    await agendaService.trocarOfertaSe({ lugar: t.lugar, esperado: t.consultada.consultadoEm, nova: t.antes });
+  } catch (err) {
+    logger.warn('[flow] não foi possível voltar a oferta de antes até o envio do toque', {
+      conversationId: ctx.conversationId,
+      runId: ctx.runId,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+/** Para comparar a fala do agente com o texto enviado (a interpolação só junta texto em volta). */
+const semEspacosExtras = (t: string): string => t.replace(/\s+/g, ' ').trim();
+
+/**
+ * Item 5 — o "Responder no WhatsApp" entregou `texto`: se é a fala de um "Agente de IA" deste run que
+ * consultou horários, fica a oferta que o texto mostra (fala sem horário da oferta: fica a de antes, que
+ * já está gravada). Devolve `true` quando a descrição deve ser limpa (a fala saiu e o turno fechou, ou a
+ * descrição não é desta conversa); um envio que não leva a fala (um aviso fixo antes da resposta) a deixa
+ * para o envio seguinte, e uma falha ao gravar também (o próximo envio da mesma fala tenta de novo).
+ */
+async function fecharOfertaDoToque(ctx: NodeContext, texto: string): Promise<boolean> {
+  const bruta = ctx.vars.__ofertaDoToque as { fala?: unknown } | null | undefined;
+  const lida = lerOfertaDoTurno(bruta);
+  if (!lida) return false;
+  // O LUGAR nunca vem das variáveis: um bloco do fluxo pode gravar qualquer coisa nelas (o "Chamar API"
+  // aceita qualquer `salvarEm`). A oferta trocada é sempre a desta conversa, desta conta, neste modo.
+  if (lida.lugar.accountId !== ctx.accountId || lida.lugar.conversationId !== ctx.conversationId || lida.lugar.shadow !== ctx.shadow) {
+    logger.warn('[flow] descrição da oferta do toque não é desta conversa; ignorada', {
+      conversationId: ctx.conversationId,
+      runId: ctx.runId,
+    });
+    return true;
+  }
+  const fala = typeof bruta?.fala === 'string' ? semEspacosExtras(bruta.fala) : '';
+  if (!fala || !semEspacosExtras(texto).includes(fala)) return false;
+  const t: OfertaDoTurno = {
+    ...lida,
+    lugar: { accountId: ctx.accountId, conversationId: ctx.conversationId, chaveDeSombra: null, shadow: ctx.shadow },
+  };
+  return (await fecharOfertaDoTurno(ctx, t, texto, 'antes')) !== null;
+}
+
+/**
+ * Qual toque da cadência é este (1 no primeiro). `__toque` é quantas vezes o run acordou (`wakeCount`);
+ * o envio de um toque adiado pela política (E7.4: janela de horário, teto) também acorda o run — no
+ * mesmo bloco — e `__fuAdiado` conta esses despertares (só cresce). Sem descontar, depois de um adiamento
+ * a guarda `maxToques` barrava o último toque e o relatório numerava errado os seguintes.
+ */
+export function numeroDoToque(vars: Record<string, unknown>): number {
+  return Math.max(0, num(vars.__toque, 0) - num(vars.__fuAdiado, 0));
+}
 
 async function enviar(
   ctx: NodeContext,
@@ -1054,7 +1202,10 @@ const chatReply: NodeDefinition = {
     const texto = interpolate(str(c.texto, '{{agente.mensagem_de_resposta}}'), ctx.vars).trim();
     if (!texto) return { output: { pulado: 'resposta_vazia' } };
 
-    if (ctx.shadow) return { output: { simulado: true, texto } };
+    if (ctx.shadow) {
+      const fechou = await fecharOfertaDoToque(ctx, texto);
+      return { ...(fechou ? { vars: { __ofertaDoToque: null } } : {}), output: { simulado: true, texto } };
+    }
 
     // REVALIDAÇÃO: a janela de agrupamento dura segundos e a conversa pode ter
     // mudado nesse meio-tempo — um atendente pode ter assumido depois que o
@@ -1084,9 +1235,12 @@ const chatReply: NodeDefinition = {
       metadata: { flowId: ctx.flowId, runId: ctx.runId, ...(ehFollowup ? { followup: true } : {}) },
     });
 
+    // Item 5: o texto saiu — se foi o de um "Agente de IA" que consultou horários, fica a oferta que ele mostra.
+    const fechou = r.status !== 'failed' && (await fecharOfertaDoToque(ctx, texto));
     return {
       stop: r.status === 'failed',
       stopReason: r.status === 'failed' ? `envio_falhou:${r.error?.code ?? 'erro'}` : undefined,
+      ...(fechou ? { vars: { __ofertaDoToque: null } } : {}),
       output: { texto, messageId: r.messageId, status: r.status, erro: r.error ?? null },
     };
   },

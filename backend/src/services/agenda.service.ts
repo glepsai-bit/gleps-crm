@@ -44,6 +44,8 @@ import { calendarioSombra } from './agenda/sombra';
 import { codificarHorario, decodificarHorario, type HorarioDecodificado, type VinculoDoHorario } from './agenda/horario-id';
 import { mencionaValor } from './agenda/valor';
 import { ofertaContem, validadeDaOferta, type HorarioDaOferta, type OfertaDaConversa } from './agenda/oferta';
+import { lerHorariosDaMensagem, type LeituraDaMensagem } from './agenda/oferta-vista';
+import { mesmaOferta, ofertaQueFica, type LugarDaOferta, type OfertaDoTurno } from './agenda/oferta-do-turno';
 import { formatInTimeZone } from 'date-fns-tz';
 import { ptBR } from 'date-fns/locale';
 
@@ -870,6 +872,74 @@ class AgendaService {
       update: dados,
     });
     return true;
+  }
+
+  /**
+   * Item 5 (spec 16/12): troca a oferta da conversa SÓ se a gravada ainda é a `esperado` — pelo instante
+   * da consulta, que é único por gravação; `null` = nenhuma gravada. Se outro turno consultou no
+   * meio-tempo, a oferta dele vence: nada muda e devolve `false`. `nova: null` apaga. Diferente de
+   * `gravarOferta`, grava a oferta como veio (não recalcula consulta nem validade).
+   */
+  async trocarOfertaSe(params: {
+    lugar: LugarDaOferta;
+    esperado: Date | null;
+    nova: OfertaDaConversa | null;
+  }): Promise<boolean> {
+    const { lugar, esperado } = params;
+    const nova = params.nova && params.nova.horarios.length > 0 ? params.nova : null;
+    if (lugar.shadow) {
+      const chave = lugar.chaveDeSombra ?? lugar.conversationId;
+      return chave ? calendarioSombra.trocarOfertaSe(chave, esperado, nova) : false;
+    }
+    if (!lugar.conversationId) return false;
+    const onde = { conversationId: lugar.conversationId, accountId: lugar.accountId };
+    if (esperado) {
+      if (!nova) {
+        const r = await prisma.ofertaAgenda.deleteMany({ where: { ...onde, consultadoEm: esperado } });
+        return r.count > 0;
+      }
+      const r = await prisma.ofertaAgenda.updateMany({
+        where: { ...onde, consultadoEm: esperado },
+        data: { horarios: nova.horarios as unknown as object, consultadoEm: nova.consultadoEm, validaAte: nova.validaAte },
+      });
+      return r.count > 0;
+    }
+    // Esperava nenhuma: só cria. Se apareceu uma no meio-tempo (outro turno consultou), a dele fica.
+    if (!nova) return false;
+    try {
+      await prisma.ofertaAgenda.create({
+        data: { ...onde, horarios: nova.horarios as unknown as object, consultadoEm: nova.consultadoEm, validaAte: nova.validaAte },
+      });
+      return true;
+    } catch (err) {
+      if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2002') return false;
+      throw err;
+    }
+  }
+
+  /**
+   * Item 5 (spec 16/12): fecha o turno que consultou horários com o texto que o lead RECEBEU (vazio =
+   * nada chegou a ele). Fica a oferta que a mensagem mostra (`ofertaQueFica`). `gravada` diz o que está
+   * gravado agora: a lista da consulta (o bloco que envia no próprio passo, o simulador) ou a de antes
+   * (o toque de follow-up, que volta à de antes até o envio). A troca é condicional (`trocarOfertaSe`).
+   */
+  async fecharOfertaDoTurno(
+    t: OfertaDoTurno,
+    textoEntregue: string,
+    gravada: 'consultada' | 'antes'
+  ): Promise<{ leitura: LeituraDaMensagem; trocou: boolean }> {
+    const leitura = lerHorariosDaMensagem(t.consultada.horarios, textoEntregue ?? '', t.tz);
+    const fica = ofertaQueFica(t, leitura);
+    const atual = gravada === 'consultada' ? t.consultada : t.antes;
+    if (leitura.tipo === 'incerto') {
+      logger.info('[agenda] a mensagem cita horário, mas não dá para saber qual; fica a lista inteira da consulta', {
+        conversationId: t.lugar.conversationId,
+        motivo: leitura.motivo,
+      });
+    }
+    if (mesmaOferta(fica, atual)) return { leitura, trocou: false };
+    const trocou = await this.trocarOfertaSe({ lugar: t.lugar, esperado: atual?.consultadoEm ?? null, nova: fica });
+    return { leitura, trocou };
   }
 
   /** A última oferta gravada desta conversa (vencida ou não — quem lê decide com `lerOferta`). */

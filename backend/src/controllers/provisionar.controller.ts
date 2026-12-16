@@ -12,6 +12,12 @@ import { specSchema, parseEmPortugues, SEGMENTOS, type Segmento } from '../servi
 import { simulacoesService } from '../services/provisionar/simulacoes';
 import { sessoesService } from '../services/provisionar/sessoes';
 import { conversasTeste } from '../services/provisionar/conversas-teste';
+import {
+  conversasReaisDoAgente,
+  lerDataDaConsulta,
+  LIMITE_MAXIMO_DE_CONVERSAS,
+  PAGINA_MAXIMA,
+} from '../services/provisionar/conversas-reais';
 
 /**
  * PROVISIONAMENTO DE AGENTE — só super admin (ver provisionar.routes.ts).
@@ -184,7 +190,56 @@ const simularSchema = z.object({
   assincrono: z.boolean({ invalid_type_error: 'assincrono precisa ser true ou false' }).optional(),
 });
 
+// Item 4 (spec 16/12) — leitura das conversas reais do agente. `de`/`ate`: `AAAA-MM-DD` (o dia inteiro, no
+// fuso da CONTA — quem resolve é o serviço, que acha a conta pelo agente) ou data e hora com fuso explícito.
+// Data e hora sem fuso cairia no fuso do servidor: 400, em vez de uma janela que ninguém pediu.
+const dataDaQuery = (campo: string) =>
+  z
+    .string({ invalid_type_error: `${campo} inválido: informe uma data só` })
+    .transform((v, ctx) => {
+      const data = lerDataDaConsulta(v);
+      if (data) return data;
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        // O "+" do fuso escrito cru na URL chega como espaço (`…T09:00:00 03:00`): a dica certa poupa a caça.
+        message: /T[\d:.]+ \d{2}:?\d{2}$/.test(v.trim())
+          ? `${campo} inválido: o "+" do fuso chegou como espaço — na URL, escreva %2B (ex.: 2026-12-16T09:00:00%2B09:00)`
+          : `${campo} inválido: use AAAA-MM-DD (o dia inteiro, no fuso da conta) ou data e hora com fuso (ex.: 2026-12-16T09:00:00-03:00 ou 2026-12-16T12:00:00Z)`,
+      });
+      return z.NEVER;
+    })
+    .optional();
+// Sem `de` antes de `ate` aqui: o `ate` dia solto é o FIM do dia no fuso da conta — só o serviço compara
+// (400 "de precisa ser antes de ate").
+const conversasReaisSchema = z.object({
+  de: dataDaQuery('de'),
+  ate: dataDaQuery('ate'),
+  limite: z.coerce
+    .number({ invalid_type_error: 'limite precisa ser número' })
+    .int('limite precisa ser inteiro')
+    .min(1, `limite vai de 1 a ${LIMITE_MAXIMO_DE_CONVERSAS}`)
+    .max(LIMITE_MAXIMO_DE_CONVERSAS, `limite vai de 1 a ${LIMITE_MAXIMO_DE_CONVERSAS}`)
+    .optional(),
+  pagina: z.coerce
+    .number({ invalid_type_error: 'pagina precisa ser número' })
+    .int('pagina precisa ser inteiro')
+    .min(1, `pagina vai de 1 a ${PAGINA_MAXIMA}`)
+    .max(PAGINA_MAXIMA, `pagina vai de 1 a ${PAGINA_MAXIMA}`)
+    .optional(),
+});
+
 export class ProvisionarController {
+  /** GET /admin/provisionar/agente/:agentId/conversas — as conversas reais, no formato do relatório do simulador. */
+  async conversasReais(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const agentId = parseEmPortugues(uuid('agentId'), req.params.agentId);
+      const q = parseEmPortugues(conversasReaisSchema, req.query ?? {});
+      res.json({ data: await conversasReaisDoAgente(agentId, q) });
+    } catch (error) {
+      next(error);
+    }
+  }
+
   /** POST /admin/provisionar/agente — 201 criado | 200 atualizado. */
   async criar(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
     try {

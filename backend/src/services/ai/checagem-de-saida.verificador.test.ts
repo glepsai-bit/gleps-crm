@@ -65,6 +65,114 @@ describe('E3.2 — efeito anunciado sem ferramenta com sucesso', () => {
     expect(nomes('Verifiquei e não há consulta agendada para quinta.')).toEqual([]);
     expect(nomes('Você não tem nenhuma consulta marcada.')).toEqual([]);
     expect(nomes('Procurei e não localizei sua consulta de quinta marcada no sistema.')).toEqual([]);
+    // a grafia do aceite do item 1 (spec 16/12): infinitivo no lugar do pretérito
+    expect(nomes('Consultei aqui e não encontrar uma consulta marcada para remarcar.')).toEqual([]);
+    expect(nomes('Olhei e não aparece uma consulta marcada por aqui.')).toEqual([]);
+    expect(nomes('Tentei e não consegui achar, mas não achar consulta agendada é normal.')).toEqual([]);
+  });
+
+  it('item 1 (spec 16/12): auxiliar entre a negação e o verbo — o relato de "não achei" não é anúncio', () => {
+    // As frases que a revisão confirmou disparando.
+    for (const fala of [
+      'Não consegui encontrar uma consulta marcada no seu número.',
+      'Não consegui localizar uma consulta marcada.',
+      'Não foi possível encontrar uma consulta agendada.',
+      'Não estou encontrando uma consulta marcada.',
+      'Não identifico consulta agendada no seu nome.',
+    ]) {
+      expect(nomes(fala), fala).toEqual([]);
+    }
+    // Um por auxiliar e por forma nova do verbo, com a oração longa: a janela de 24 caracteres não salva,
+    // quem nega é a construção.
+    for (const fala of [
+      'Não conseguimos localizar a sua consulta agendada.',
+      'Não consigo ver uma consulta marcada no seu nome.',
+      'O sistema não conseguiu achar uma consulta agendada para você.',
+      'Na recepção não conseguiram localizar consulta marcada no seu nome.',
+      'Não pude encontrar uma consulta marcada no seu nome.',
+      'Não pudemos localizar uma consulta agendada.',
+      'Não é possível ver uma consulta marcada no seu número.',
+      'Não estamos achando uma consulta agendada no seu nome.',
+      'Não estava localizando uma consulta marcada no seu número.',
+      'Não estamos identificando uma consulta agendada no seu nome.',
+      'Não estou vendo uma consulta marcada no seu nome.',
+      'Não consegui identificar uma consulta agendada no seu nome.',
+      'Não identifico no sistema uma consulta agendada no seu nome.',
+      'Não me foi possível localizar uma consulta marcada.',
+    ]) {
+      expect(nomes(fala), fala).toEqual([]);
+    }
+    // as irmãs usam o mesmo detector
+    expect(nomes('Não consegui encontrar uma consulta cancelada no seu nome.')).toEqual([]);
+    expect(nomes('Não estou encontrando um horário reservado no seu nome.')).toEqual([]);
+    expect(nomes('Não foi possível localizar uma consulta remarcada no seu nome.')).toEqual([]);
+  });
+
+  it('item 1 (2ª revisão de 16/12): as paráfrases do mesmo relato também não são anúncio', () => {
+    // A 2ª tentativa do modelo repete a verdade com outras palavras; se ela dispara, o lead é transferido.
+    for (const fala of [
+      // estar + conseguir antes do verbo; conseguir em outras pessoas e no infinitivo; "deu pra"
+      'Não estou conseguindo encontrar uma consulta marcada no seu número.',
+      'Não estamos conseguindo localizar uma consulta marcada no seu nome.',
+      'O sistema não consegue localizar uma consulta marcada no seu nome.',
+      'Desculpe por não conseguir localizar uma consulta marcada.',
+      'Não deu pra achar uma consulta marcada no seu nome.',
+      // "está aparecendo/constando", a passiva, o pretérito de quem procurou, "nos" e "tô"
+      'Não está aparecendo uma consulta marcada no seu nome.',
+      'Aqui não está constando consulta agendada no seu número.',
+      'Não foi encontrada uma consulta marcada no seu nome.',
+      'O sistema não encontrou uma consulta marcada no seu nome.',
+      'Na recepção não localizaram uma consulta agendada no seu nome.',
+      'Não nos foi possível localizar uma consulta marcada.',
+      'Não tô encontrando uma consulta marcada no seu nome.',
+      // o artigo e o possessivo no meio do objeto não contam nas 4 palavras
+      'Não achei aqui no sistema uma consulta agendada.',
+      'Não estou encontrando no seu número uma consulta agendada.',
+    ]) {
+      expect(nomes(fala), fala).toEqual([]);
+    }
+    // a mensagem inteira do cenário da revisão ("Remarcar" sem consulta)
+    expect(
+      nomes('Verifiquei aqui e não estou conseguindo localizar uma consulta marcada no seu número. Quer que eu veja horários para marcar?')
+    ).toEqual([]);
+    // as irmãs usam o mesmo detector
+    expect(nomes('Não foi encontrado um horário reservado no seu nome.')).toEqual([]);
+    expect(nomes('Não estão aparecendo consultas remarcadas no seu nome.')).toEqual([]);
+  });
+
+  it('item 1 (spec 16/12): com o auxiliar, a oração continua delimitando — o anúncio dispara', () => {
+    for (const fala of [
+      'Não consegui outro horário, mas sua consulta está marcada para quinta.',
+      'Não consegui encontrar outro horário: sua consulta está marcada para quinta.',
+      'Não se preocupe, já está agendado.',
+      'Não tem problema, sua consulta está marcada para quinta.',
+      'Não precisa ver nada, sua consulta está marcada.',
+      // o auxiliar só nega seguido de verbo da lista
+      'Não consegui outro horário e sua consulta está marcada para quinta.',
+      'Não foi possível outro dia; sua consulta está marcada para quinta.',
+    ]) {
+      expect(nomes(fala), fala).toEqual(['marcado_sem_agendar']);
+    }
+    expect(nomes('Não consegui outro horário, mas sua consulta foi cancelada.')).toEqual(['cancelado_sem_cancelar']);
+  });
+
+  it('item 1 (2ª revisão de 16/12): o objeto não atravessa conjunção — o anúncio depois de "mas", "e", "pois" dispara', () => {
+    for (const fala of [
+      'Oi, Ana! Não consegui ver o comprovante mas sua consulta está marcada para quinta às 14h. Até lá!',
+      'Recebi sua mensagem! Não consegui ver a imagem mas já está agendado para quinta às 14h.',
+      'Não foi possível ver o áudio mas sua consulta está marcada para quinta às 14h.',
+      'Não consegui achar o link e a consulta está marcada.',
+      'Não consegui ver o horário e já deixei marcado.',
+      'Não consegui ver o horário pois já está marcado.',
+      // sem auxiliar também: o verbo direto já deixava passar
+      'Não vi o comprovante mas sua consulta está marcada para quinta.',
+      'Não vi o comprovante porém sua consulta está marcada.',
+      'Não encontrei o link e a consulta está marcada.',
+    ]) {
+      expect(nomes(fala), fala).toEqual(['marcado_sem_agendar']);
+    }
+    expect(nomes('Não consegui ver o pix mas o horário está reservado para você.')).toEqual(['reservei_sem_reserva']);
+    expect(nomes('Não consegui ver o pix e sua consulta foi cancelada.')).toEqual(['cancelado_sem_cancelar']);
   });
 
   it('PLT-01: a negação vale para a construção, não para a frase inteira', () => {

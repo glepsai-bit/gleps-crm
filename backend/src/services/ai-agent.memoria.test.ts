@@ -334,6 +334,171 @@ describe('ferramenta lembrar — o agente decide o que guardar', () => {
     );
     expect(prismaMock.contact.update).not.toHaveBeenCalled();
   });
+
+  // Item 7 (spec 16/12): valor que não diz nada não vira memória — gravado, enche o campo do CRM e a
+  // ficha para de mostrar o buraco, e a pergunta deixa de ser feita.
+  const recusaSemGravar = async (
+    valores: string[],
+    c: Parameters<typeof AVAILABLE_TOOLS.lembrar.execute>[1] = ctx
+  ) => {
+    prismaMock.contact.findFirst.mockResolvedValue({ customAttributes: {} });
+    for (const valor of valores) {
+      expect(await AVAILABLE_TOOLS.lembrar.execute({ campo: 'origem', valor }, c), valor).toBe(
+        'Não guardado: valor vazio'
+      );
+    }
+    expect(prismaMock.contact.update).not.toHaveBeenCalled();
+    expect(prismaMock.conversation.update).not.toHaveBeenCalled();
+  };
+
+  it('item 7 (spec 16/12): os valores do aceite e só pontuação não viram memória', async () => {
+    await recusaSemGravar(['não informado', 'Ainda não informada', '?', '-', 'desconhecido']);
+    await recusaSemGravar(['  ', '...', '—', '/', '(ainda não sei)', 'N/A', '"não sei"', '`não informado`', 'não-informado', 'a definir.']);
+  });
+
+  it('item 7: as formas que escapavam (revisão de 16/12) também não viram memória', async () => {
+    await recusaSemGravar([
+      'Não informado pelo lead',
+      'Lead não informou',
+      'Não mencionado',
+      'N/I',
+      'A confirmar',
+      'Sem informações',
+    ]);
+  });
+
+  it('item 7: a mesma classe na lista, com qualificador no fim e sujeito na frente', async () => {
+    // A lista fixa: palavras da mesma classe de "não informado".
+    await recusaSemGravar([
+      'não mencionada',
+      'não mencionou',
+      'Não especificado',
+      'não especificada',
+      'não especificou',
+      'Não respondeu',
+      'sem resposta',
+      'sem info',
+      'N/D',
+      'não sei ainda',
+      'Ainda não sabe',
+      'não sabe ainda',
+      'não identificado',
+      'não identificada',
+      'não perguntado',
+      'não perguntada',
+      'não disse',
+      'não informou ainda',
+      'ainda não informou',
+      'Desconheço',
+    ]);
+    // Qualificador de tempo ou de autor no fim, quantos houver.
+    await recusaSemGravar([
+      'Não informado até o momento',
+      'não sabe no momento',
+      'A definir por enquanto',
+      'não informado até agora',
+      'Não informada pela paciente',
+      'não informado pelo cliente ainda',
+      'Não informado (pelo lead).',
+    ]);
+    // Sujeito na frente, quando o que vem depois é "não", "ainda" ou "sem".
+    await recusaSemGravar([
+      'O lead ainda não informou',
+      'A paciente não mencionou',
+      'Cliente sem informação',
+      'Contato não respondeu',
+      'Usuário não especificou',
+      'Lead não informou até o momento.',
+    ]);
+  });
+
+  it('item 7 (2ª revisão de 16/12): "ainda" na frente, o "foi" da passiva e as formas que ainda escapavam', async () => {
+    // "ainda" na frente: o mesmo marcador que, com o "ainda" no fim, já era recusado.
+    await recusaSemGravar([
+      'Ainda não definido',
+      'Ainda não respondeu',
+      'O lead ainda não respondeu',
+      'Ainda sem informação',
+      'Lead ainda sem informação',
+      'Ainda desconhecido',
+      'Ainda a definir',
+      // uma camada por volta: "Lead ainda não" passa por "ainda não" (vazio) antes de virar "não"
+      'Lead ainda não',
+    ]);
+    // O "foi" da passiva.
+    await recusaSemGravar([
+      'Não foi informado',
+      'Não foi informada',
+      'Ainda não foi informado',
+      'Não foi mencionado',
+      'Não foi informado pelo lead',
+      'O paciente ainda não foi perguntado',
+    ]);
+    // A mesma classe na lista, e sujeito pronome ou no feminino.
+    await recusaSemGravar([
+      'Não soube informar',
+      'Paciente não soube informar',
+      'Não sabe informar',
+      'Não sabe dizer',
+      'Não fornecido',
+      'Não declarada',
+      'Nenhuma informação',
+      'Sem dados',
+      'Ela não informou',
+      'Ele ainda não sabe',
+      'A usuária não informou',
+      'Não informado pelo(a) paciente',
+      'Não informado até então',
+      'não sei por ora',
+    ]);
+  });
+
+  it('item 7: vale também para campo declarado de sessão (nada vai à conversa)', async () => {
+    await recusaSemGravar(['não informado', 'Lead não informou'], {
+      ...ctx,
+      conversationId: 'conv-1',
+      camposDeMemoria: [{ chave: 'origem', descricao: 'De onde o lead veio.', escopo: 'sessao' }],
+    });
+  });
+
+  it('item 7: resposta de verdade, mesmo curta ou negativa, é gravada como veio', async () => {
+    prismaMock.contact.findFirst.mockResolvedValue({ customAttributes: {} });
+    const respostas = [
+      'nenhum',
+      'nenhuma',
+      'não',
+      'Não',
+      'não tem convênio',
+      'Instagram',
+      'cliente novo',
+      'pendentes',
+      'exames pendentes',
+      'não é paciente',
+      'sim',
+      // sem o sujeito (ou o "ainda"), o resto ainda precisa estar na lista — "sem convênio" não está
+      'paciente sem convênio',
+      'Ainda não tem convênio',
+      'Ele não tem convênio',
+      'Ainda não fez o procedimento',
+      // "pendente" é o estado de alguma coisa (o sinal, o exame), como "pendentes"
+      'pendente',
+      'Pendente',
+      'Ainda pendente',
+      // o "foi" só sai com particípio da lista depois
+      'Não foi',
+      'não foi ao dentista',
+      // "ainda" sozinho e a negação com qualificador são resposta
+      'ainda',
+      'não, por enquanto',
+    ];
+    for (const valor of respostas) {
+      expect(await AVAILABLE_TOOLS.lembrar.execute({ campo: 'origem', valor }, ctx), valor).toBe(
+        `Guardado: origem = ${valor}`
+      );
+    }
+    const gravados = prismaMock.contact.update.mock.calls.map((c) => c[0].data.customAttributes.origem.v);
+    expect(gravados).toEqual(respostas);
+  });
 });
 
 /*

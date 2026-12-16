@@ -366,3 +366,158 @@ export function chavesDeclaradas(
 ): Set<string> {
   return new Set(campos.filter((c) => c.escopo === escopo).map((c) => c.chave));
 }
+
+/**
+ * Item 7 (spec da plataforma, 16/12/2026) — os marcadores de "não sei", comparados sem acento, em
+ * minúscula e sem pontuação nas pontas (ver `valorDeMemoriaVazio`). Lista fixa e comparação EXATA: só
+ * entra o que, sozinho, não diz nada sobre a pessoa. O enfeite em volta do marcador (qualificador no fim,
+ * sujeito ou "ainda" na frente, o "foi" da passiva) não entra aqui: sai nas `CAMADAS`.
+ *
+ * O que NÃO entra, de propósito: "nenhum"/"nenhuma" (convênio, alergia: é resposta), "não" (é resposta a
+ * uma pergunta de sim ou não) e "pendente"/"pendentes" (é o estado de alguma coisa: campo
+ * `pagamento_sinal`, valor "pendente"; campo `exames`, valor "pendentes"). O campo que o modelo ainda não
+ * apurou já cai em "a definir", "a confirmar" ou "não informado".
+ */
+const VALORES_VAZIOS = new Set([
+  // o lead não disse
+  'nao informado',
+  'nao informada',
+  'nao informou',
+  'nao mencionado',
+  'nao mencionada',
+  'nao mencionou',
+  'nao especificado',
+  'nao especificada',
+  'nao especificou',
+  'nao fornecido',
+  'nao fornecida',
+  'nao declarado',
+  'nao declarada',
+  'nao respondeu',
+  'nao disse',
+  'nao perguntado',
+  'nao perguntada',
+  'nao identificado',
+  'nao identificada',
+  'sem resposta',
+  // o lead (ou o modelo) não sabe. "ainda não" é conferido antes de qualquer camada: a do "ainda" na
+  // frente deixaria "não", que é resposta.
+  'ainda nao',
+  'nao sei',
+  'nao sabe',
+  'nao soube',
+  'nao sei dizer',
+  'nao sabe dizer',
+  'nao soube dizer',
+  'nao sei informar',
+  'nao sabe informar',
+  'nao soube informar',
+  'nao sabe responder',
+  'nao soube responder',
+  'desconheco',
+  'desconhecido',
+  'desconhecida',
+  // fica para depois
+  'nao definido',
+  'nao definida',
+  'a definir',
+  'a confirmar',
+  'indefinido',
+  'indefinida',
+  // campo sem conteúdo
+  'sem informacao',
+  'sem informacoes',
+  'sem info',
+  'nenhuma informacao',
+  'sem dados',
+  'vazio',
+  'n/a',
+  'n/i',
+  'n/d',
+  'na',
+  'nd',
+  // vazamento de código do modelo
+  'null',
+  'undefined',
+  'none',
+]);
+
+/** Pontuação e espaço nas pontas: o enfeite que o modelo põe em volta do valor ("**Não informado**", "-"). */
+const PONTAS = /^[\s.,;:!?…*_\-–—]+|[\s.,;:!?…*_\-–—]+$/g;
+/** Quem não disse: o lead, nas palavras que o modelo usa para ele. */
+const QUEM = String.raw`(?:lead|cliente|paciente|contato|usuari[oa])`;
+/**
+ * Qualificador no fim — de tempo ("ainda", "até o momento", "até agora", "até então", "no momento", "por
+ * enquanto", "por ora") ou de quem não disse ("pelo lead", "pela paciente", "pelo(a) paciente"). Não muda
+ * o que o valor diz: "não informado pelo lead" é "não informado". Exige separador antes, então "ainda"
+ * sozinho não vira vazio.
+ */
+const QUALIFICADOR_NO_FIM = new RegExp(
+  String.raw`[\s.,;:!?…*_\-–—]+(?:ainda|ate o momento|ate agora|ate entao|no momento|por enquanto|por ora|pel[oa](?: [oa])? ${QUEM})$`
+);
+/**
+ * Sujeito na frente — "Lead não informou", "O paciente ainda não sabe", "Ela não informou". Só sai quando
+ * o que vem depois começa por "não", "ainda" ou "sem": "cliente novo" e "paciente antiga" são resposta e
+ * ficam como estão.
+ */
+const SUJEITO_NO_COMECO = new RegExp(String.raw`^(?:(?:(?:o|a) )?${QUEM}|ele|ela)[\s.,;:\-–—]+(?=(?:nao|ainda|sem)\b)`);
+/**
+ * "ainda" na frente — "Ainda não definido", "Ainda sem informação", "O lead ainda não respondeu": o mesmo
+ * marcador que, com o "ainda" no fim, já era recusado. Só sai com algo depois ("ainda" sozinho fica), e
+ * "Ainda não tem convênio" vira "não tem convênio", que não está na lista.
+ */
+const AINDA_NA_FRENTE = /^ainda[\s.,;:\-–—]+(?=\S)/;
+/**
+ * O "foi" da passiva — "Não foi informado" é "não informado". Só com algo depois: "Não foi" (resposta a
+ * "já foi à clínica?") fica, e "não foi ao dentista" vira "não ao dentista", que não está na lista.
+ */
+const FOI_DA_PASSIVA = /^nao foi (?=\S)/;
+/**
+ * As camadas, na ordem em que são tentadas. Uma por volta, e a lista é conferida depois de cada uma: duas
+ * na mesma volta pulariam a conferência do meio ("Lead ainda não" → "ainda não", que é vazio → "não", que
+ * é resposta). Cada camada encurta o texto, então o laço termina.
+ */
+const CAMADAS: readonly (readonly [RegExp, string])[] = [
+  [QUALIFICADOR_NO_FIM, ''],
+  [SUJEITO_NO_COMECO, ''],
+  [AINDA_NA_FRENTE, ''],
+  [FOI_DA_PASSIVA, 'nao '],
+];
+
+/**
+ * Item 7 (spec da plataforma, 16/12/2026) — valor que não diz nada.
+ *
+ * Com qualquer modelo, `lembrar` gravava "não informado", "ainda não", "?" e parecidos: o campo do CRM
+ * ficava preenchido com lixo e, como a ficha passa a mostrar o campo cheio, a pergunta deixava de ser
+ * feita (39 gravações assim em 165 conversas da Bia v23).
+ *
+ * Como compara: sem acento, minúscula; parênteses, colchetes, aspas e crase viram espaço, e o hífen entre
+ * palavras também ("não-informado"); sem pontuação nas pontas. Sem letra nem número ("?", "-", "...", "/")
+ * é vazio. Depois, a comparação com `VALORES_VAZIOS` é EXATA, e acontece de novo a cada camada que sai
+ * (`CAMADAS`). Por que camadas, e não mais frases inteiras na lista: as revisões de 16/12 confirmaram que
+ * escapavam formas comuns na escrita dos modelos — o mesmo marcador com enfeite ("Não informado pelo
+ * lead", "Lead não informou", "Ainda não definido", "Não foi informado") ou outra palavra da mesma classe
+ * ("Não mencionado", "N/I", "A confirmar", "Sem informações", "Não soube informar"); a lista cobre a
+ * classe, as camadas, o enfeite.
+ *
+ * Exata, e nunca "contém": "não tem convênio" contém "não" e é resposta; "não é paciente" termina em
+ * "paciente" e é resposta. Recusar resposta de verdade custa o fato e, com a ficha mostrando o buraco, faz
+ * o agente perguntar de novo o que o lead já disse.
+ */
+export function valorDeMemoriaVazio(valor: string): boolean {
+  let limpo = valor
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/[()[\]{}"'`“”‘’«»]/g, ' ')
+    .replace(/(?<=[a-z])-(?=[a-z])/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(PONTAS, '');
+  for (;;) {
+    if (!/[\p{L}\p{N}]/u.test(limpo) || VALORES_VAZIOS.has(limpo)) return true;
+    const camada = CAMADAS.find(([re]) => re.test(limpo));
+    if (!camada) return false;
+    limpo = limpo.replace(camada[0], camada[1]).replace(PONTAS, '');
+  }
+}

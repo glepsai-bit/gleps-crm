@@ -43,6 +43,7 @@ import { alertasDaConta } from './modelos-alerta.service';
 import { registrarExecutor } from './provisionar/simulacoes';
 import { registrarMotorDeSessao } from './provisionar/sessoes';
 import { semearEstadoInicial, ehEstadoInicialInvalido, type EstadoInicial } from './provisionar/estado-inicial';
+import { montarTurno, type ChamadaDoTurno, type TurnoDoRelatorio, type ResultadoDoMotor } from './provisionar/turno';
 import {
   lerUsage,
   somarTokens,
@@ -87,7 +88,6 @@ const TIMEOUT_POR_TURNO_MS = 60_000;
 /** Mensagens de histórico que a simulação repassa ao agente por turno. */
 const MAX_HISTORICO_SIMULADO = 40;
 /** Até onde vai o resultado de cada ferramenta no relatório. */
-const MAX_RESULTADO_NO_RELATORIO = 400;
 
 export type MotivoDoProvisionamento = 'provisionado' | 'atualizado' | 'revertido';
 
@@ -125,64 +125,11 @@ export interface InjecaoDeErro {
   usada?: boolean;
 }
 
-/** Uma ferramenta chamada num turno: o que o modelo pediu e o que recebeu. */
-export interface ChamadaSimulada {
-  nome: string;
-  argumentos: Record<string, unknown>;
-  /** O começo do que a ferramenta devolveu ao modelo (uma linha). */
-  resultadoResumo: string | null;
-  /** E6.5 — `true` quando o resultado veio de `injetarErro`, não da ferramenta. */
-  injetado?: true;
-}
+/** Uma ferramenta chamada num turno: o que o modelo pediu e o que recebeu (formato em provisionar/turno.ts). */
+export type ChamadaSimulada = ChamadaDoTurno;
 
-export interface TurnoSimulado {
-  lead: string;
-  resposta: string | null;
-  rota: string | null;
-  /** E3.1 — o que o lead quis neste turno (enum do schema); `null` em agente sem o campo. */
-  intencao?: string | null;
-  /** E3.1 — com rota `humano`: a chave do motivo (ou o interno `verificador` / de falha de modelo); senão `null`. */
-  motivo_transferencia?: string | null;
-  /** E3.1 — com rota `encerrou`: `pediu_parar` | `sem_interesse` | `concluido`; senão `null`. */
-  motivo_encerramento?: string | null;
-  resumo: string | null;
-  toolCalls: ChamadaSimulada[];
-  efeitos: Record<string, unknown>;
-  /**
-   * E2.1/E6.5 — o bloco <estado> que o código injetou depois do histórico neste turno
-   * (o texto exato que o modelo leu); `null` em agente sem agenda.
-   */
-  estado?: string | null;
-  /** Só quando o motor transferiu por falha do modelo (`modelo_indisponivel` | `erro_modelo`). */
-  motivoTransferencia?: string;
-  /** O começo do erro do provedor, junto com `motivoTransferencia`. */
-  erroDoModelo?: string;
-  /** Tokens do turno (soma das chamadas ao modelo, inclusive o laço de ferramentas). */
-  tokens: TokensDoRelatorio;
-  /** `null` quando algum modelo do turno não tem preço — nunca 0 de mentira. */
-  custoUsd: CustoDoRelatorio | null;
-  /**
-   * Checagem de saída (spec: `regras.nuncaDizer`): `null` quando a resposta não
-   * foi devolvida ao modelo. Preenchido, `resposta` já é o texto reescrito e
-   * `respostaOriginal` guarda o que o modelo tinha escrito antes.
-   */
-  checagemDeSaida: ChecagemDeSaida | null;
-  /** E3.1 — regra `humano_sem_motivo`: preenchido só quando a rota `humano` veio sem motivo e foi devolvida ao modelo. */
-  checagemDaDecisao?: ChecagemDaDecisao | null;
-  /**
-   * E3.2–E3.4 / E6.5 — o que o verificador de saída fez no turno: uma entrada
-   * por regra quebrada, `{regra, trecho, acao}`; `[]` quando nada foi quebrado.
-   * `resposta` já é a fala que iria ao lead (refeita, sem a frase, ou a mensagem
-   * fixa da transferência).
-   */
-  verificador: RegistroDoVerificador[];
-  /**
-   * PLT-03 — só quando `verificador` não está vazio: as respostas do turno em ordem
-   * (`[{ texto, toolCalls, regras }]`; a 1ª é a original do modelo, a última a que saiu, salvo `transferiu`).
-   */
-  tentativas?: TentativaDoVerificador[];
-  erro?: string;
-}
+/** O turno do relatório — o mesmo do atendimento real (`GET …/agente/:id/conversas`); ver provisionar/turno.ts. */
+export type TurnoSimulado = TurnoDoRelatorio;
 
 export interface ConversaDoRelatorio {
   nome: string;
@@ -770,53 +717,16 @@ class ProvisionarService {
       TIMEOUT_POR_TURNO_MS
     );
     const usados = forcados ? antes.filter((k) => !forcados.has(k)) : [];
-    const saida = (r.structured ?? {}) as Record<string, unknown>;
-    const rota = typeof saida.rota === 'string' ? saida.rota : r.text ? 'respondeu' : null;
-    const resposta =
-      typeof saida.mensagem_de_resposta === 'string' && saida.mensagem_de_resposta.trim()
-        ? saida.mensagem_de_resposta.trim()
-        : r.structured
-          ? null
-          : r.text.trim() || null;
-
-    const uso = lerUsage(r.usage as UsageBruto);
+    // O mesmo turno do atendimento real (provisionar/turno.ts); só o `injetado` é do simulador.
+    const turno: TurnoSimulado = montarTurno(lead, r as ResultadoDoMotor);
     const marcados = new Set<string>();
-    const turno: TurnoSimulado = {
-      lead,
-      resposta,
-      rota,
-      intencao: typeof saida.intencao === 'string' ? saida.intencao : null,
-      motivo_transferencia:
-        rota === 'humano'
-          ? typeof saida.motivo_transferencia === 'string' && saida.motivo_transferencia
-            ? saida.motivo_transferencia
-            : (r.motivoInternoDeTransferencia ?? r.motivoTransferencia ?? null)
-          : null,
-      motivo_encerramento:
-        rota === 'encerrou' && typeof saida.motivo_encerramento === 'string' && saida.motivo_encerramento
-          ? saida.motivo_encerramento
-          : null,
-      resumo: typeof saida.resumo === 'string' ? saida.resumo : null,
-      toolCalls: r.execucoesDeFerramentas.map((e) => {
-        const injetado = usados.includes(e.nome) && !marcados.has(e.nome);
-        if (injetado) marcados.add(e.nome);
-        return {
-          nome: e.nome,
-          argumentos: e.argumentos,
-          resultadoResumo: resumirResultado(e.resultado),
-          ...(injetado ? { injetado: true as const } : {}),
-        };
-      }),
-      efeitos: r.efeitos,
-      tokens: uso.tokens,
-      custoUsd: uso.custoUsd,
-      checagemDeSaida: r.checagemDeSaida ?? null,
-      checagemDaDecisao: r.checagemDaDecisao ?? null,
-      verificador: r.verificador ?? [],
-      ...(r.verificador?.length && r.tentativas?.length ? { tentativas: r.tentativas } : {}),
-      estado: r.estado ?? null,
-      ...(r.motivoTransferencia ? { motivoTransferencia: r.motivoTransferencia, erroDoModelo: r.erroDoModelo } : {}),
-    };
+    turno.toolCalls = turno.toolCalls.map((t) => {
+      const injetado = usados.includes(t.nome) && !marcados.has(t.nome);
+      if (injetado) marcados.add(t.nome);
+      return injetado ? { ...t, injetado: true as const } : t;
+    });
+    const rota = turno.rota;
+    const resposta = turno.resposta;
     return { turno, rota, agendou: Boolean(r.efeitos.agendou), resposta, usados };
   }
 
@@ -1326,11 +1236,6 @@ class ProvisionarService {
 }
 
 /** O resultado da ferramenta numa linha, do tamanho que cabe num relatório. */
-function resumirResultado(texto: string): string | null {
-  const limpo = String(texto ?? '').replace(/\s+/g, ' ').trim();
-  if (!limpo) return null;
-  return limpo.length > MAX_RESULTADO_NO_RELATORIO ? `${limpo.slice(0, MAX_RESULTADO_NO_RELATORIO)}…` : limpo;
-}
 
 function fusoValido(tz: string): boolean {
   try {

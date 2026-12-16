@@ -89,6 +89,7 @@ import {
   escopoDaChave,
   chavesDeclaradas,
   ehChaveReservada,
+  valorDeMemoriaVazio,
   type CampoDeMemoria,
 } from './ai/memoria-declarada';
 import {
@@ -102,7 +103,8 @@ import {
 } from './agenda/ferramentas';
 import { agoraPorExtenso, partesDoHorario } from './agenda/horarios';
 import { calendarioSombra } from './agenda/sombra';
-import { formatarEstado, lerOferta, faseDoEstado } from './agenda/oferta';
+import { formatarEstado, lerOferta, faseDoEstado, type OfertaDaConversa } from './agenda/oferta';
+import type { LugarDaOferta, OfertaDoTurno } from './agenda/oferta-do-turno';
 import { promptPorEtapaAtivo, textoDaFaseAtiva, lembreteDasRegras, type FaseDaConversa } from './provisionar/prompt';
 import { validarSpec } from './provisionar/spec';
 import { contextoDoDisparoParaAgente } from './disparo/contexto';
@@ -286,6 +288,25 @@ export interface RunAgentInput {
    * do fluxo pedem; o playground e os especialistas seguem recebendo a exceção.
    */
   tratarErroDeModelo?: boolean;
+  /**
+   * Item 5 (spec 16/12) — quem chama ENTREGA o texto (o bloco do fluxo): a oferta que a consulta do
+   * turno gravou fica como a ferramenta gravou, e o resultado traz `ofertaDoTurno` para quem envia
+   * fechar o turno com o texto que saiu (`agendaService.fecharOfertaDoTurno`). Sem isto (simulador,
+   * playground) o turno fecha aqui, com a fala final.
+   */
+  adiarOferta?: boolean;
+}
+
+/** Item 5 — a oferta da conversa como estava ANTES do turno: é o que fecha ou desfaz o turno. */
+interface OfertaAntesDoTurno {
+  lugar: LugarDaOferta;
+  tz: string;
+  oferta: OfertaDaConversa | null;
+}
+
+/** Item 5 — o que `run` precisa saber de `rodar` para desfazer a consulta de um turno que não chegou ao fim. */
+interface ControleDoTurno {
+  ofertaAntes: OfertaAntesDoTurno | null;
 }
 
 /** Uma ferramenta que rodou: o que o modelo pediu e o que recebeu de volta. */
@@ -348,6 +369,11 @@ export interface RunAgentResult {
   motivoTransferencia?: MotivoDeErroDeModelo;
   /** Mensagem do provedor (cortada), para o passo do fluxo e o relatório. */
   erroDoModelo?: string;
+  /**
+   * Item 5 — só com `adiarOferta`: a consulta deste turno (do agente ou de um especialista) mudou a
+   * oferta da conversa. Quem envia fecha o turno com o texto entregue; até lá fica a lista inteira.
+   */
+  ofertaDoTurno?: OfertaDoTurno;
 }
 
 class AiAgentService {
@@ -646,10 +672,14 @@ class AiAgentService {
   // ============================================
 
   async run(input: RunAgentInput): Promise<RunAgentResult> {
-    if (!input.tratarErroDeModelo) return this.rodar(input);
+    const controle: ControleDoTurno = { ofertaAntes: null };
     try {
-      return await this.rodar(input);
+      return await this.rodar(input, controle);
     } catch (err) {
+      // Item 5: o turno caiu depois de consultar horários — nenhum texto saiu, então a lista consultada
+      // não é a que o lead viu. Volta a de antes (também quando o erro vira transferência, logo abaixo).
+      await this.desfazerOfertaDoTurno(controle);
+      if (!input.tratarErroDeModelo) throw err;
       const motivo = classificarErroDeModelo(err);
       if (!motivo) throw err;
       return this.resultadoDeFalhaDeModelo(input, motivo, err);
@@ -717,7 +747,7 @@ class AiAgentService {
     };
   }
 
-  private async rodar(input: RunAgentInput): Promise<RunAgentResult> {
+  private async rodar(input: RunAgentInput, controle: ControleDoTurno): Promise<RunAgentResult> {
     const prazoEm = input.prazoEm ?? Date.now() + PRAZO_DO_TURNO_MS;
     const prazoEstourou = () => Date.now() > prazoEm;
 
@@ -830,6 +860,9 @@ class AiAgentService {
     let haAgendamentoMarcado = false;
     // E4.4 — a fase que o código calculou (alimenta o <fase_ativa> quando a opção está ligada).
     let faseDaConversa: FaseDaConversa | null = null;
+    // Item 5 (spec 16/12): a oferta de ANTES do turno. Só fica definida quando a leitura deu certo — sem
+    // ela não há como devolver a anterior, e aí o fim do turno não mexe na oferta.
+    let ofertaAntesDoTurno: OfertaAntesDoTurno | null = null;
     if (agenda) {
       try {
         const def = await definicoesDasFerramentasDeAgenda(input.accountId, agenda);
@@ -843,7 +876,7 @@ class AiAgentService {
       }
       if (ferramentasDeAgenda.length > 0) {
         const tzDaAgenda = catalogoDeAgenda?.timezone ?? timezone;
-        const lugar = {
+        const lugar: LugarDaOferta = {
           accountId: input.accountId,
           conversationId: input.conversationId ?? null,
           chaveDeSombra: input.chaveDeSombra ?? null,
@@ -871,6 +904,7 @@ class AiAgentService {
           }
           try {
             ofertaGuardada = await agendaService.ofertaDaConversa(lugar);
+            ofertaAntesDoTurno = { lugar, tz: tzDaAgenda, oferta: ofertaGuardada };
           } catch (err) {
             avisar('a oferta de horários', err);
           }
@@ -998,6 +1032,26 @@ class AiAgentService {
         });
       }
     }
+
+    // Item 5: sem agenda própria, o coordenador ainda muda a oferta da conversa pela consulta de um
+    // especialista (que roda com a mesma conversa). Quem fecha o turno é sempre quem fala com o lead.
+    if (depth === 0 && !ofertaAntesDoTurno && especialistas.length > 0 && (input.conversationId || input.chaveDeSombra)) {
+      const lugar: LugarDaOferta = {
+        accountId: input.accountId,
+        conversationId: input.conversationId ?? null,
+        chaveDeSombra: input.chaveDeSombra ?? null,
+        shadow: input.shadow === true,
+      };
+      try {
+        ofertaAntesDoTurno = { lugar, tz: timezone, oferta: await agendaService.ofertaDaConversa(lugar) };
+      } catch (err) {
+        logger.warn('[ai-agent] não foi possível ler a oferta de horários da conversa; o turno não mexe nela', {
+          conversationId: input.conversationId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    if (depth === 0) controle.ofertaAntes = ofertaAntesDoTurno;
 
     // FERRAMENTAS HTTP DO PRÓPRIO AGENTE.
     //
@@ -1570,6 +1624,24 @@ class AiAgentService {
 
     anotarFalaEmSombra(falaAtual && falaAtual.trim() ? falaAtual : textoFinal);
 
+    // Item 5 (spec 16/12): a oferta que fica é a que o lead VIU. A consulta deste turno (do agente ou de
+    // um especialista) gravou a lista inteira, para `reservar(opcao=N)` valer no mesmo turno. Quem entrega
+    // o texto fecha o turno: o bloco do fluxo, depois do envio (`adiarOferta`), ou aqui (simulador,
+    // playground), com a fala final — a que o simulador mostra como resposta.
+    let ofertaDoTurno: OfertaDoTurno | undefined;
+    if (depth === 0 && ofertaAntesDoTurno) {
+      try {
+        const t = await this.ofertaGravadaNoTurno(ofertaAntesDoTurno);
+        if (t && input.adiarOferta) ofertaDoTurno = t;
+        else if (t) await agendaService.fecharOfertaDoTurno(t, falaAtual ?? (schema ? '' : textoFinal), 'consultada');
+      } catch (err) {
+        logger.warn('[ai-agent] não foi possível ajustar a oferta ao que o lead viu; fica a da consulta', {
+          conversationId: input.conversationId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+
     return {
       text: schema ? textoFinal : (falaAtual ?? ''),
       efeitos,
@@ -1587,7 +1659,35 @@ class AiAgentService {
       motivoInternoDeTransferencia,
       verificador,
       ...(tentativas ? { tentativas } : {}),
+      ...(ofertaDoTurno ? { ofertaDoTurno } : {}),
     };
+  }
+
+  /**
+   * Item 5 — a oferta que este turno gravou (consulta do agente ou de um especialista), ou `null` quando
+   * a gravada é a mesma de antes (nenhuma consulta com resultado). Cada gravação tem o seu instante de
+   * consulta: é por ele que se sabe se mudou.
+   */
+  private async ofertaGravadaNoTurno(antes: OfertaAntesDoTurno): Promise<OfertaDoTurno | null> {
+    const agora = await agendaService.ofertaDaConversa(antes.lugar);
+    if (!agora || agora.horarios.length === 0) return null;
+    if (antes.oferta && agora.consultadoEm.getTime() === antes.oferta.consultadoEm.getTime()) return null;
+    return { lugar: antes.lugar, tz: antes.tz, antes: antes.oferta, consultada: agora };
+  }
+
+  /** Item 5 — o turno caiu depois de consultar: volta a oferta de antes (troca condicional, best-effort). */
+  private async desfazerOfertaDoTurno(controle: ControleDoTurno): Promise<void> {
+    const antes = controle.ofertaAntes;
+    if (!antes) return;
+    try {
+      const t = await this.ofertaGravadaNoTurno(antes);
+      if (t) await agendaService.trocarOfertaSe({ lugar: t.lugar, esperado: t.consultada.consultadoEm, nova: t.antes });
+    } catch (err) {
+      logger.warn('[ai-agent] turno interrompido: não foi possível voltar a oferta de antes', {
+        conversationId: antes.lugar.conversationId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
 
   /**
@@ -2275,7 +2375,10 @@ export const AVAILABLE_TOOLS: Record<string, AgentTool> = {
     async execute(args, ctx) {
       const campo = typeof args.campo === 'string' ? args.campo.trim() : '';
       const valor = typeof args.valor === 'string' ? args.valor.trim() : '';
-      if (!campo || !valor) return 'Informe o campo e o valor a lembrar.';
+      if (!campo) return 'Informe o campo e o valor a lembrar.';
+      // Item 7 (spec 16/12): "não informado", "ainda não", "?"... não é fato — gravado, enche o campo do
+      // CRM e a ficha para de mostrar o buraco, e a pergunta deixa de ser feita.
+      if (valorDeMemoriaVazio(valor)) return 'Não guardado: valor vazio';
       // `_` é reservado pra controle interno (resumo, marcadores); não pode ser
       // sobrescrito por um campo que o modelo inventou.
       if (campo.startsWith('_')) return 'Nome de campo inválido.';

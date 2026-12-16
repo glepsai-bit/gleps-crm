@@ -286,3 +286,79 @@ describe('E2.6 — troca de horário com reserva pendente', () => {
     expect(await prismaTest.calendarEvent.count()).toBe(0);
   });
 });
+
+describe('Item 5 (spec 16/12) — o fim do turno: fica a oferta que o lead viu, com troca condicional', () => {
+  const espera = () => new Promise((r) => setTimeout(r, 5));
+
+  it('banco: sem horário na mensagem volta a de antes; o toque (modo "antes") fica só com o horário citado; outro turno no meio-tempo vence', async () => {
+    const c = await cenario();
+    const conv = await c.conversa();
+    const t = await turno(c, conv);
+    const lugar = { accountId: c.account.id, conversationId: conv.id, chaveDeSombra: null, shadow: false };
+    await t.chamar('consultar_horarios', { servico: 'Consulta', dia: diaDaquiA(3) });
+    const antes = await agendaService.ofertaDaConversa(lugar);
+    await espera();
+    const segunda = linhas(await t.chamar('consultar_horarios', { servico: 'Consulta', dia: diaDaquiA(5) }));
+    const consultada = (await agendaService.ofertaDaConversa(lugar))!;
+    expect(consultada.consultadoEm.getTime()).not.toBe(antes!.consultadoEm.getTime());
+    const doTurno = { lugar, tz: TZ, antes, consultada };
+
+    const semHorario = await agendaService.fecharOfertaDoTurno(doTurno, 'O que você gostaria de melhorar no seu sorriso?', 'consultada');
+    expect(semHorario).toMatchObject({ leitura: { tipo: 'sem_horario' }, trocou: true });
+    // A de antes volta como era: mesma consulta, mesmos números, mesma validade.
+    expect(await agendaService.ofertaDaConversa(lugar)).toEqual(antes);
+
+    const toque = await agendaService.fecharOfertaDoTurno(doTurno, `Tenho ${segunda[1].rotulo}. Pode ser?`, 'antes');
+    expect(toque).toMatchObject({ leitura: { tipo: 'vistos' }, trocou: true });
+    const vista = await agendaService.ofertaDaConversa(lugar);
+    expect(vista?.horarios.map((h) => [h.n, h.id])).toEqual([[1, segunda[1].id]]);
+    expect(vista?.consultadoEm).toEqual(consultada.consultadoEm);
+    expect(vista?.validaAte).toEqual(consultada.validaAte);
+
+    // Quem esperava a de antes perde para a que está gravada agora — nada muda.
+    expect(await agendaService.trocarOfertaSe({ lugar, esperado: antes!.consultadoEm, nova: null })).toBe(false);
+    expect((await agendaService.ofertaDaConversa(lugar))?.horarios.map((h) => h.id)).toEqual([segunda[1].id]);
+    expect(await prismaTest.ofertaAgenda.count({ where: { conversationId: conv.id } })).toBe(1);
+  });
+
+  it('banco: a primeira consulta da conversa sem horário na mensagem apaga a oferta; criar onde já existe não troca', async () => {
+    const c = await cenario();
+    const conv = await c.conversa();
+    const t = await turno(c, conv);
+    const lugar = { accountId: c.account.id, conversationId: conv.id, chaveDeSombra: null, shadow: false };
+    await t.chamar('consultar_horarios', { servico: 'Consulta', dia: diaDaquiA(3) });
+    const consultada = (await agendaService.ofertaDaConversa(lugar))!;
+
+    const r = await agendaService.fecharOfertaDoTurno({ lugar, tz: TZ, antes: null, consultada }, 'Posso ajudar em algo mais?', 'consultada');
+    expect(r.trocou).toBe(true);
+    expect(await agendaService.ofertaDaConversa(lugar)).toBeNull();
+
+    expect(await agendaService.trocarOfertaSe({ lugar, esperado: null, nova: consultada })).toBe(true);
+    expect(await agendaService.trocarOfertaSe({ lugar, esperado: null, nova: consultada })).toBe(false);
+    // A oferta de uma conta nunca é trocada por outra conta.
+    expect(await agendaService.trocarOfertaSe({ lugar: { ...lugar, accountId: randomUUID() }, esperado: consultada.consultadoEm, nova: null })).toBe(false);
+    expect(await agendaService.ofertaDaConversa(lugar)).toEqual(consultada);
+  });
+
+  it('sombra: a mesma troca condicional no calendário da simulação, e nada vai ao banco', async () => {
+    const c = await cenario();
+    const chave = `sim:${randomUUID()}`;
+    const t = await turno(c, null, { shadow: true, chaveDeSombra: chave });
+    const lugar = { accountId: c.account.id, conversationId: null, chaveDeSombra: chave, shadow: true };
+    const ofertados = linhas(await t.chamar('consultar_horarios', { servico: 'Consulta', dia: diaDaquiA(3) }));
+    const consultada = (await agendaService.ofertaDaConversa(lugar))!;
+
+    const r = await agendaService.fecharOfertaDoTurno(
+      { lugar, tz: TZ, antes: null, consultada },
+      `Posso ${ofertados[2].rotulo} ou ${ofertados[0].rotulo}?`,
+      'consultada'
+    );
+    expect(r.leitura.tipo).toBe('vistos');
+    expect((await agendaService.ofertaDaConversa(lugar))?.horarios.map((h) => [h.n, h.id])).toEqual([
+      [1, ofertados[2].id],
+      [2, ofertados[0].id],
+    ]);
+    expect(await agendaService.trocarOfertaSe({ lugar, esperado: new Date(0), nova: null })).toBe(false);
+    expect(await prismaTest.ofertaAgenda.count()).toBe(0);
+  });
+});

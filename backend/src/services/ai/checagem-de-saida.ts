@@ -372,20 +372,59 @@ const DIZ_CANCELADO = /\b(?:cancelad[oa]s?|cancelei|cancelamos)\b/;
 const NEGACAO_DO_EFEITO = /\b(?:nao|ainda nao|nunca|sem|nem|nenhum|nenhuma|nao encontrei|nao achei|nao ha|nao tem)\b/;
 const NEGACAO_HIPOTESE = /\b(?:para ser|para ficar|caso|se )\b/;
 /**
+ * Item 1 (spec 16/12/2026) — as partes de `OBJETO_NEGADO`. O auxiliar entre a negação e o verbo: "não ESTOU
+ * encontrando", "não CONSEGUI localizar", "não ESTOU CONSEGUINDO achar", "não FOI POSSÍVEL ver", "não DEU PRA
+ * achar", "não TÁ aparecendo". Até dois (estar + conseguir/poder): é assim que a paráfrase da 2ª tentativa
+ * costuma vir.
+ */
+const AUXILIAR_DA_PROCURA =
+  String.raw`(?:(?:estou|esta|estamos|estao|estava|estavamos|to|ta)\s+)?` +
+  String.raw`(?:(?:consigo|consegue|conseguimos|conseguem|consegui|conseguiu|conseguiram|conseguia|conseguir|conseguindo|` +
+  String.raw`posso|pode|podemos|pude|pudemos|puderam|podia|(?:foi|e|era)\s+possivel|deu\s+pra|deu\s+para)\s+)?`;
+/**
+ * O verbo do relato — procurar e não achar, ou não existir —, nas pessoas em que o modelo conta (eu, nós,
+ * "o sistema", "a recepção") e nos tempos do relato: presente, pretérito, imperfeito, infinitivo ("Desculpe
+ * por não conseguir localizar"), gerúndio e a passiva ("Não foi encontrada uma consulta marcada").
+ */
+const VERBO_DA_PROCURA =
+  String.raw`(?:(?:encontr|ach|localiz)(?:o|a|am|amos|ei|ou|aram|ava|ar|ando)|` +
+  String.raw`identific(?:o|a|am|amos|ou|aram|ava|ar|ando)|identifiquei|` +
+  String.raw`vejo|ve|vemos|veem|vi|viu|vimos|viram|ver|vendo|` +
+  String.raw`aparec(?:e|em|eu|eram|ia|endo)|const(?:a|am|ou|ava|ando)|` +
+  String.raw`ha|havia|houve|tem|tinha|tenho|temos|exist(?:e|em|ia)|` +
+  String.raw`(?:foi|foram)\s+(?:encontrad|localizad|achad|identificad)[oa]s?)`;
+const DETERMINANTE = String.raw`(?:nenhum|nenhuma|um|uma|uns|umas|qualquer|o|a|os|as|sua|seu|suas|seus)`;
+/**
+ * Uma palavra do objeto, nunca a conjunção que abre outra oração: sem isso, em "Não consegui ver o
+ * comprovante mas sua consulta está marcada", "comprovante mas sua consulta" virava objeto do verbo negado
+ * e o anúncio falso passava. "que" não entra: no objeto ele é relativo ("a consulta que você tinha marcada").
+ */
+const PALAVRA_DO_OBJETO = String.raw`(?!(?:mas|porem|contudo|todavia|entretanto|pois|porque|entao|so\s+que|e)\s)[a-z0-9/]+\s+`;
+/**
  * PLT-01 (spec 15/12 rev. 2). O efeito é OBJETO de um verbo negado na mesma oração: "não encontrei uma
  * consulta marcada", "não aparece consulta agendada", "aqui não consta consulta agendada", "não há
  * consulta agendada", "você não tem nenhuma consulta marcada". Testado sobre o texto da oração ATÉ o termo
  * de efeito (a oração começa depois da última vírgula, ponto e vírgula ou dois-pontos), então a negação
  * vale para essa construção e NÃO para a frase inteira: "Não tem problema, sua consulta está marcada" e
  * "Não se preocupe, já está agendado" continuam sendo anúncio.
+ *
+ * Item 1 (spec 16/12/2026): o relato verdadeiro de "não achei" vem em muitas formas, e cada uma que
+ * escapava era lida como anúncio — o verificador refazia e, com o modelo repetindo a verdade com outras
+ * palavras, a 2ª falha transferia o lead. Daí a construção por partes: negação, pronome (o, a, me, lhe,
+ * nos, se), `AUXILIAR_DA_PROCURA`, `VERBO_DA_PROCURA` e o objeto, com até 4 palavras — o artigo ou
+ * possessivo antes de cada uma não conta, porque "não achei aqui no sistema UMA consulta" e "não estou
+ * encontrando no SEU número UMA consulta" são o mesmo relato que "não achei uma consulta". O que segura o
+ * anúncio falso: o auxiliar só conta seguido de um verbo da lista ("Não consegui outro horário" não nega
+ * nada); o objeto não atravessa conjunção (`PALAVRA_DO_OBJETO`); e a oração acaba em vírgula, ponto e
+ * vírgula ou dois-pontos ("Não consegui encontrar outro horário: sua consulta está marcada" é anúncio).
  */
 const OBJETO_NEGADO = new RegExp(
-  String.raw`\b(?:nao|nunca)\s+(?:(?:o|a|me|lhe)\s+)?` +
-    String.raw`(?:encontr(?:ei|amos|o)|ach(?:ei|amos|o)|localiz(?:ei|amos|o)|identifiquei|identificamos|vejo|vi|vemos|estou vendo|` +
-    String.raw`aparecem?|apareceu|constam?|consta|ha|havia|tem|tinha|tenho|temos|existem?|existe)` +
+  String.raw`\b(?:nao|nunca)\s+(?:(?:o|a|me|lhe|nos|se)\s+)?` +
+    AUXILIAR_DA_PROCURA +
+    VERBO_DA_PROCURA +
     String.raw`(?!\s+(?:problema|perigo|erro|jeito|como|preocupacao)\b)\s+` +
-    String.raw`(?:(?:nenhum|nenhuma|um|uma|uns|umas|qualquer|o|a|os|as|sua|seu|suas|seus)\s+)?` +
-    String.raw`(?:[a-z0-9/]+\s+){0,4}(?:(?:esta|estao|que esteja|que estejam|como|ja)\s+)?$`
+    String.raw`(?:(?:${DETERMINANTE}\s+)?${PALAVRA_DO_OBJETO}){0,4}` +
+    String.raw`(?:(?:esta|estao|que esteja|que estejam|como|ja)\s+)?$`
 );
 const FIM_DE_ORACAO = /[,;:]/g;
 

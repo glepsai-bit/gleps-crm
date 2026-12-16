@@ -32,6 +32,8 @@ router.put('/agente/:agentId', (req, res, next) => provisionarController.atualiz
 router.post('/agente/:agentId/reverter', (req, res, next) => provisionarController.reverter(req, res, next));
 router.post('/agente/:agentId/publicar', (req, res, next) => provisionarController.publicar(req, res, next));
 router.post('/agente/:agentId/simular', (req, res, next) => provisionarController.simular(req, res, next));
+// Item 4 (spec 16/12) — as conversas reais do agente, no formato do relatório do simulador.
+router.get('/agente/:agentId/conversas', (req, res, next) => provisionarController.conversasReais(req, res, next));
 
 // E6.1 — simulação assíncrona (POST /simular com { assincrono: true } faz o mesmo).
 router.post('/agente/:agentId/simulacoes', (req, res, next) => provisionarController.simulacoesCriar(req, res, next));

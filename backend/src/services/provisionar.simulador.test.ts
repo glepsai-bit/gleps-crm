@@ -363,7 +363,7 @@ describe('E6.3 estadoInicial', () => {
     ]);
     const t = res.body.data.conversas[0].turnos[0];
     expect(t.estado).toContain('fase: oferta');
-    expect(t.estado).toMatch(/1\. .+10:00, Dr\. Carlos\n  2\. .+14:00, Dr\. Carlos/);
+    expect(t.estado).toMatch(/1\. .+10:00, Dr\. Carlos\n {2}2\. .+14:00, Dr\. Carlos/);
     expect(t.toolCalls[0].resultadoResumo).toMatch(/^Reservado por \d+ min: .+14:00 com Dr\. Carlos \(Consulta clínica\)/);
   });
 
@@ -457,7 +457,8 @@ describe('E6.6 sessão de simulação', () => {
     chatMock.mockImplementation(async (req: Req) => {
       const r = ultimoResultado(req);
       const lead = ultimaDoLead(req);
-      if (r.startsWith('Horários livres')) return respostaChat(fala('Tenho estes horários. Qual prefere?'));
+      // Item 5 (spec 16/12): a oferta que fica é a que a mensagem cita — a resposta mostra o horário.
+      if (r.startsWith('Horários livres')) return respostaChat(fala(`Tenho ${primeiroHorarioDaConsulta(r).rotulo}. Qual prefere?`));
       if (r.startsWith('Reservado')) return respostaChat(fala('Reservei. A consulta é R$ 250,00. Posso marcar?'));
       if (r.startsWith('Marcado')) return respostaChat(fala('Marcado!'));
       if (lead === 'quero marcar') return respostaChat('', [{ id: 'a', name: 'consultar_horarios', arguments: { servico: 'Consulta clínica' } }]);
@@ -474,7 +475,7 @@ describe('E6.6 sessão de simulação', () => {
     const t1 = await msg('quero marcar');
     expect(t1.status, JSON.stringify(t1.body)).toBe(200);
     expect(t1.body.data.numero).toBe(1);
-    expect(t1.body.data.turno.resposta).toBe('Tenho estes horários. Qual prefere?');
+    expect(t1.body.data.turno.resposta).toMatch(/^Tenho .+\d\d:\d\d.*\. Qual prefere\?$/);
     // O kit lê a resposta e decide a fala seguinte.
     const t2 = await msg('o primeiro');
     expect(t2.body.data.turno.estado).toContain('fase: oferta');
@@ -498,6 +499,48 @@ describe('E6.6 sessão de simulação', () => {
     expect(fim.status).toBe(200);
     expect((await msg('oi')).status).toBe(404);
     expect(await prismaTest.calendarEvent.count()).toBe(0);
+  });
+
+  it('item 5 (spec 16/12): consulta sem horário no texto → <estado> seguinte sem oferta nova; com um citado, só ele', async () => {
+    const { token, agentId } = await agenteComTrava();
+    let citar: 'nada' | 'segundo' = 'nada';
+    let segundo = '';
+    chatMock.mockImplementation(async (req: Req) => {
+      const r = ultimoResultado(req);
+      const lead = ultimaDoLead(req);
+      if (r.startsWith('Horários livres')) {
+        const m = r.match(/^2\. ([^|]+) \|/m);
+        segundo = m ? m[1].trim() : '';
+        return respostaChat(fala(citar === 'nada' ? 'O que você gostaria de melhorar no seu sorriso?' : `Tenho ${segundo}. Serve?`));
+      }
+      if (lead === 'quero marcar') return respostaChat('', [{ id: 'a', name: 'consultar_horarios', arguments: { servico: 'Consulta clínica' } }]);
+      return respostaChat(fala('ok'));
+    });
+    const abrir = async () => {
+      const aberta = await request(app).post(base(agentId)).set(authHeader(token)).send({ nome: 'Oferta vista' });
+      expect(aberta.status, JSON.stringify(aberta.body)).toBe(201);
+      const id = aberta.body.data.sessaoId as string;
+      return (m: string) => request(app).post(`${base(agentId)}/${id}/mensagem`).set(authHeader(token)).send({ mensagem: m });
+    };
+
+    const semHorario = await abrir();
+    const a1 = await semHorario('quero marcar');
+    expect(a1.status, JSON.stringify(a1.body)).toBe(200);
+    expect(a1.body.data.turno.toolCalls[0].nome).toBe('consultar_horarios');
+    const a2 = await semHorario('quero clarear');
+    expect(a2.body.data.turno.estado).not.toContain('fase: oferta');
+    expect(a2.body.data.turno.estado).not.toMatch(/\n\s+1\. /);
+
+    citar = 'segundo';
+    const comUm = await abrir();
+    await comUm('quero marcar');
+    expect(segundo).toMatch(/\d\d:\d\d/);
+    const b2 = await comUm('esse serve');
+    expect(b2.body.data.turno.estado).toContain('fase: oferta');
+    // Só o horário que o lead viu, renumerado como 1.
+    const horaDoSegundo = segundo.match(/\d\d:\d\d/)![0];
+    expect(b2.body.data.turno.estado).toMatch(new RegExp(`\\n\\s+1\\. .+${horaDoSegundo}`));
+    expect(b2.body.data.turno.estado).not.toMatch(/\n\s+2\. /);
   });
 
   it('estadoInicial e injetarErro valem na sessão; estadoInicial inválido é 400 e não abre sessão', async () => {
