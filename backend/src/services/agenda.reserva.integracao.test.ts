@@ -212,7 +212,10 @@ describe('venda com agendamento em 3 turnos', () => {
     );
     const tomado = await agendaService.agendar({ accountId: c.account.id, agenda: c.agenda, ref: null, contactId: c.contato.id, conversationId: convB.id, shadow: false });
     expect(tomado.ok).toBe(false);
-    if (!tomado.ok) expect(tomado.motivo).toMatch(new RegExp(`^a reserva de ${horarios[1].rotulo} venceu às \\d\\d:\\d\\d e o horário já não está livre`));
+    if (!tomado.ok) {
+      expect(tomado.codigo).toBe('reserva_vencida_ocupada');
+      expect(tomado.motivo).toBe(`o horário de ${horarios[1].rotulo} não está mais livre`);
+    }
   });
 
   it('reservar de novo na mesma conversa substitui a anterior (que fica cancelada)', async () => {

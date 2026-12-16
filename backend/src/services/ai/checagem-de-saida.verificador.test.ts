@@ -58,6 +58,26 @@ describe('E3.2 — efeito anunciado sem ferramenta com sucesso', () => {
     expect(nomes('Não achei agendamento em seu nome; a consulta de quinta não aparece como marcada.')).toEqual([]);
   });
 
+  it('PLT-01: efeito como objeto de verbo negado no meio da frase não é anúncio', () => {
+    expect(nomes('Consultei aqui e não encontrei uma consulta marcada para remarcar.')).toEqual([]);
+    expect(nomes('Olhei e não aparece uma consulta marcada para remarcar por aqui.')).toEqual([]);
+    expect(nomes('Aqui não consta consulta agendada no seu número.')).toEqual([]);
+    expect(nomes('Verifiquei e não há consulta agendada para quinta.')).toEqual([]);
+    expect(nomes('Você não tem nenhuma consulta marcada.')).toEqual([]);
+    expect(nomes('Procurei e não localizei sua consulta de quinta marcada no sistema.')).toEqual([]);
+  });
+
+  it('PLT-01: a negação vale para a construção, não para a frase inteira', () => {
+    expect(nomes('Não tem problema, sua consulta está marcada para quinta.')).toEqual(['marcado_sem_agendar']);
+    expect(nomes('Não se preocupe, já está agendado.')).toEqual(['marcado_sem_agendar']);
+    expect(nomes('Sua consulta está marcada para quinta às 14h.')).toEqual(['marcado_sem_agendar']);
+    expect(nomes('Marcado: quinta, 17/12 às 13h.')).toEqual(['marcado_sem_agendar']);
+    expect(nomes('Não tem problema sua consulta está marcada para quinta.')).toEqual(['marcado_sem_agendar']);
+    // as irmãs usam o mesmo detector
+    expect(nomes('Verifiquei e não há consulta cancelada no seu nome.')).toEqual([]);
+    expect(nomes('Não se preocupe, já está cancelada.')).toEqual(['cancelado_sem_cancelar']);
+  });
+
   it('"não" que não nega o efeito continua sendo anúncio', () => {
     expect(nomes('Não se preocupe, sua consulta está marcada para quinta.')).toEqual(['marcado_sem_agendar']);
     expect(nomes('Não, está tudo certo: consulta marcada para quinta às 10h.')).toEqual(['marcado_sem_agendar']);
@@ -288,6 +308,25 @@ describe('E3.5 — data que não veio da agenda', () => {
     expect(nomes('Combinado, dia 21.', comDatas(['quero dia 21']))).toEqual([]);
     expect(nomes('Combinado, 21/12.', comDatas(['quero dia 21']))).toEqual([]);
     expect(nomes('Combinado, 21/01.', comDatas(['quero 21/12']))).toContain('data_inventada');
+  });
+
+  it('PLT-05: o dia da semana dito pelo lead vale como a data que `quando` resolve (AGORA = terça 15/12/2026)', async () => {
+    const { datasDitasPeloLead } = await import('./checagem-de-saida');
+    const { interpretarQuando } = await import('../agenda/quando');
+    const AGORA = new Date('2026-12-15T15:00:00Z');
+    const TZ = 'America/Sao_Paulo';
+    const soLead = (msgs: string[]) => ctx({ textosComDatas: ['terça-feira, 15/12/2026', ...msgs, ...datasDitasPeloLead(msgs, AGORA, TZ)] });
+
+    expect(datasDitasPeloLead(['preciso remarcar minha consulta de quinta'], AGORA, TZ)).toEqual(['2026-12-17']);
+    expect(nomes('Não encontrei consulta para quinta-feira, 17/12.', soLead(['preciso remarcar minha consulta de quinta']))).toEqual([]);
+    expect(nomes('Tenho quinta-feira, 24/12 às 14h.', soLead(['preciso remarcar minha consulta de quinta']))).toContain('data_inventada');
+    // "quinta que vem": exatamente a data que `quando` devolve para a mesma frase.
+    const qv = interpretarQuando('quinta que vem', AGORA, TZ)!.dia!;
+    expect(datasDitasPeloLead(['quinta que vem'], AGORA, TZ)).toEqual([qv]);
+    const [, mes, dia] = qv.split('-');
+    expect(nomes(`Pode ser quinta, ${dia}/${mes}?`, soLead(['quinta que vem']))).toEqual([]);
+    // no histórico também (mensagens anteriores do lead)
+    expect(nomes('Quinta, 17/12, às 14h está livre.', soLead(['oi', 'pode ser quinta', 'de tarde']))).toEqual([]);
   });
 
   it('desligada sem agenda ou sem fontes; "24/7", hora e dinheiro não são data', () => {

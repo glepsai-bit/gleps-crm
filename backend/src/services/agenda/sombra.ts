@@ -44,6 +44,8 @@ export interface ReservaDaSombra extends HorarioDaSombra {
   expiraEm: Date;
   /** Quando a reserva fingida foi feita. */
   criadaEm: Date;
+  /** PLT-02, simulador: outra pessoa pegou o horário (`agendar` o encontra ocupado). */
+  ocupadoNaSombra?: boolean;
 }
 
 interface EstadoDaConversa {

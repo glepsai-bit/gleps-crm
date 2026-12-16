@@ -26,7 +26,7 @@ import { logger } from '../utils/logger';
 import { AppError, ErrorCodes, NotFoundError, ValidationError } from '../utils/errors';
 import { aiAgentService } from './ai-agent.service';
 import type { ChatMessage } from './ai/chat';
-import type { ChecagemDeSaida, ChecagemDaDecisao, RegistroDoVerificador } from './ai/checagem-de-saida';
+import type { ChecagemDeSaida, ChecagemDaDecisao, RegistroDoVerificador, TentativaDoVerificador } from './ai/checagem-de-saida';
 import type { AiProviderName } from './ai/client-factory';
 import { hasProvider } from './ai/client-factory';
 import { knowledgeService } from './knowledge.service';
@@ -176,6 +176,11 @@ export interface TurnoSimulado {
    * fixa da transferência).
    */
   verificador: RegistroDoVerificador[];
+  /**
+   * PLT-03 — só quando `verificador` não está vazio: as respostas do turno em ordem
+   * (`[{ texto, toolCalls, regras }]`; a 1ª é a original do modelo, a última a que saiu, salvo `transferiu`).
+   */
+  tentativas?: TentativaDoVerificador[];
   erro?: string;
 }
 
@@ -808,6 +813,7 @@ class ProvisionarService {
       checagemDeSaida: r.checagemDeSaida ?? null,
       checagemDaDecisao: r.checagemDaDecisao ?? null,
       verificador: r.verificador ?? [],
+      ...(r.verificador?.length && r.tentativas?.length ? { tentativas: r.tentativas } : {}),
       estado: r.estado ?? null,
       ...(r.motivoTransferencia ? { motivoTransferencia: r.motivoTransferencia, erroDoModelo: r.erroDoModelo } : {}),
     };

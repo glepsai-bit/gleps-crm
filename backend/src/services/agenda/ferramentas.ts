@@ -37,7 +37,7 @@
 import type { ChatToolDef } from '../ai/chat';
 import { agendaService } from '../agenda.service';
 import { formatInTimeZone, fromZonedTime } from 'date-fns-tz';
-import { resolverDia, minutosDoDia, nomeDoPeriodo, instanteNoFuso, type Periodo, type HorariosSemanais } from './horarios';
+import { resolverDia, minutosDoDia, nomeDoPeriodo, instanteNoFuso, periodoDoDia, type Periodo, type HorariosSemanais } from './horarios';
 import { interpretarQuando } from './quando';
 import { calendarioSombra } from './sombra';
 import { formatarValor } from './valor';
@@ -544,6 +544,9 @@ export async function executarFerramentaDeAgenda(
         if (r.codigo === 'sem_reserva') {
           return 'NÃO marquei: reserve o horário e informe o valor antes de marcar.';
         }
+        if (r.codigo === 'reserva_vencida_ocupada' && r.horarioDaReserva) {
+          return textoDeReservaVencidaOcupada(r.rotuloDaReserva ?? 'a reserva', r.horarioDaReserva, ctx, agenda, catalogo, chaveDeSombra);
+        }
         if (r.codigo === 'reserva_antiga') {
           return (
             `NÃO marquei: a reserva pendente (${r.rotuloDaReserva ?? 'a reserva anterior'}) é anterior à última consulta. ` +
@@ -630,6 +633,69 @@ export async function executarFerramentaDeAgenda(
 
     default:
       return `Ferramenta "${nome}" não está disponível.`;
+  }
+}
+
+/**
+ * PLT-02: a reserva venceu e outra pessoa pegou o horário. Devolve a recusa e os 2 horários livres mais
+ * próximos do mesmo período (gravados como a oferta da conversa: `opcao` 1 e 2 resolvem). Dado, sem
+ * instrução de conversa.
+ */
+async function textoDeReservaVencidaOcupada(
+  rotulo: string,
+  h: { inicio: Date; profissionalId: string; produtoId: string },
+  ctx: ContextoDeAgenda,
+  agenda: AgendaDoAgente,
+  catalogo: CatalogoDoAgente,
+  chaveDeSombra: string | null
+): Promise<string> {
+  const tz = catalogo.timezone;
+  const cabeca = `NÃO MARCADO: o horário de ${rotulo} não está mais livre.`;
+  const servico = catalogo.servicos.find((s) => s.id === h.produtoId);
+  if (!servico) return `${cabeca} Consulte os horários de novo.`;
+  const periodo = periodoDoDia(h.inicio, tz);
+  try {
+    const { horarios } = await agendaService.consultarHorarios({
+      accountId: ctx.accountId,
+      agenda,
+      agora: ctx.agora ?? new Date(),
+      produtoId: h.produtoId,
+      profissionalId: null,
+      periodo: periodo === 'meio_dia' ? null : periodo,
+      dia: formatInTimeZone(h.inicio, tz, 'yyyy-MM-dd'),
+      horarioDesejado: formatInTimeZone(h.inicio, tz, 'HH:mm'),
+      conversationId: ctx.conversationId,
+      chaveDeSombra,
+      shadow: ctx.shadow,
+    });
+    const proximos = horarios
+      .filter((x) => !(x.profissionalId === h.profissionalId && x.inicio.getTime() === h.inicio.getTime()))
+      .slice(0, 2);
+    if (proximos.length === 0) return `${cabeca} Nenhum horário livre perto desse no mesmo período. Consulte os horários de novo.`;
+    const oferta: HorarioDaOferta[] = proximos.map((x, i) => ({
+      n: i + 1,
+      id: x.id,
+      profissionalId: x.profissionalId,
+      profissional: x.profissional,
+      produtoId: servico.id,
+      servico: servico.nome,
+      inicio: x.inicio.toISOString(),
+    }));
+    await agendaService
+      .gravarOferta({ accountId: ctx.accountId, conversationId: ctx.conversationId, chaveDeSombra, shadow: ctx.shadow, horarios: oferta, timezone: tz })
+      .catch((err: unknown) =>
+        logger.warn('[agenda] oferta da reserva vencida não gravada', { error: err instanceof Error ? err.message : String(err) })
+      );
+    return [
+      cabeca,
+      `Mais próximos no mesmo período${periodo === 'meio_dia' ? '' : ` (${nomeDoPeriodo(periodo)})`} para ${servico.nome}:`,
+      ...proximos.map((x, i) => `${i + 1}. ${x.rotulo} | com ${x.profissional} | id ${x.id}`),
+    ].join('\n');
+  } catch (err) {
+    logger.warn('[agenda] não foi possível buscar os horários próximos da reserva vencida', {
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return `${cabeca} Consulte os horários de novo.`;
   }
 }
 

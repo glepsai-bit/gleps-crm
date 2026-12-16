@@ -172,9 +172,12 @@ export function formatarEstado(e: EntradaDoEstado): string {
 
   if (e.pendente) {
     const ate = formatInTimeZone(e.pendente.expiraEm, tz, 'HH:mm');
-    const prazo = e.pendente.vencida ? `venceu às ${ate}` : `segura até às ${ate}`;
+    const oQue = `${quandoCurto(e.pendente.inicio, tz)}, ${e.pendente.profissional}, ${e.pendente.servico}`;
+    // PLT-02: vencida aparece COMO vencida (não "nenhuma"): agendar ainda marca se o horário estiver livre.
     linhas.push(
-      `reserva_pendente: ${quandoCurto(e.pendente.inicio, tz)}, ${e.pendente.profissional}, ${e.pendente.servico} (${prazo})`
+      e.pendente.vencida
+        ? `reserva_pendente: vencida (${oQue}; venceu às ${ate})`
+        : `reserva_pendente: ${oQue} (segura até às ${ate})`
     );
   } else {
     linhas.push('reserva_pendente: nenhuma');

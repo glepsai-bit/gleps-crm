@@ -476,7 +476,10 @@ describe('reserva pendente da conversa', () => {
     const tomado = await agendaService.agendar({ accountId: 'acc-1', agenda: AGENDA, ref: null, contactId: 'c-1', conversationId: 'conv-1', shadow: false, agora: AGORA });
     expect(tomado).toEqual({
       ok: false,
-      motivo: 'a reserva de quinta-feira, 01/10 às 10:00 venceu às 09:42 e o horário já não está livre — consulte os horários de novo',
+      codigo: 'reserva_vencida_ocupada',
+      motivo: 'o horário de quinta-feira, 01/10 às 10:00 não está mais livre',
+      rotuloDaReserva: 'quinta-feira, 01/10 às 10:00',
+      horarioDaReserva: { inicio: sp('2026-10-01T10:00:00'), profissionalId: expect.any(String), produtoId: expect.any(String) },
     });
   });
 });

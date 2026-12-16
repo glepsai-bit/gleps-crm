@@ -26,9 +26,16 @@ export interface HorarioInicial {
   profissional: string;
 }
 
+export interface ReservaInicial extends HorarioInicial {
+  /** PLT-02: a reserva venceu há N minutos (1 a 1440). Ausente = viva, vence em 30 min. */
+  vencidaHaMinutos?: number | null;
+  /** PLT-02: outra pessoa pegou o horário — `agendar` o encontra ocupado. */
+  horarioOcupado?: boolean | null;
+}
+
 export interface EstadoInicial {
   agendamento?: HorarioInicial | null;
-  reservaPendente?: HorarioInicial | null;
+  reservaPendente?: ReservaInicial | null;
   /** `servico` por item é opcional: sem ele vale o da reserva/agendamento, ou o único serviço do catálogo. */
   oferta?: { inicio: string; profissional: string; servico?: string }[] | null;
   /** Só com `reservaPendente` de serviço com preço: o agente já disse o valor ao lead? Padrão false. */
@@ -114,7 +121,15 @@ export async function semearEstadoInicial(p: {
   if (estado.reservaPendente) {
     const { base, valor } = montar(estado.reservaPendente, 'reservaPendente');
     const agora = new Date();
-    pendente = { ...base, criadaEm: agora, expiraEm: new Date(agora.getTime() + VALIDADE_DA_RESERVA_MS) };
+    const vencidaHa = estado.reservaPendente.vencidaHaMinutos;
+    if (vencidaHa !== null && vencidaHa !== undefined) {
+      // Feita há (prazo + N) min e vencida há N: é o lead que respondeu o "Posso marcar?" tarde.
+      const expiraEm = new Date(agora.getTime() - vencidaHa * MS_MINUTO);
+      pendente = { ...base, criadaEm: new Date(expiraEm.getTime() - VALIDADE_DA_RESERVA_MS), expiraEm };
+    } else {
+      pendente = { ...base, criadaEm: agora, expiraEm: new Date(agora.getTime() + VALIDADE_DA_RESERVA_MS) };
+    }
+    if (estado.reservaPendente.horarioOcupado === true) pendente.ocupadoNaSombra = true;
     // A trava do valor lê as falas do agente desde a reserva (agenda.exigirReserva).
     if (estado.valorJaInformado === true && valor > 0) falas = [`O valor de ${base.servico} é ${formatarValor(valor)}.`];
   }

@@ -442,6 +442,7 @@ const aiAgentNode: NodeDefinition = {
         resposta: r.text.slice(0, 1000),
         estruturado: r.structured,
         ...(r.verificador?.length ? { verificador: r.verificador } : {}),
+        ...(r.tentativas?.length ? { tentativasDoVerificador: r.tentativas } : {}),
       },
     };
   },
@@ -599,6 +600,7 @@ const aiAtender: NodeDefinition = {
           textoDoAgenteEnviado,
           ...(textoDoAgenteEnviado ? {} : { respostaDescartada: resposta.slice(0, 200) }),
           ...(r.verificador?.length ? { verificador: r.verificador } : {}),
+        ...(r.tentativas?.length ? { tentativasDoVerificador: r.tentativas } : {}),
           custoUsd: Number(r.usage.usdEstimate.toFixed(6)),
         },
       };
@@ -675,6 +677,7 @@ const aiAtender: NodeDefinition = {
         ...(etapaDaAgenda ? { etapaDaAgenda } : {}),
         rota,
         ...(r.verificador?.length ? { verificador: r.verificador } : {}),
+        ...(r.tentativas?.length ? { tentativasDoVerificador: r.tentativas } : {}),
         saiuPor: branch,
         simulado: ctx.shadow || undefined,
         ferramentas: r.toolCalls.length > 0 ? r.toolCalls.map((t) => t.name) : undefined,

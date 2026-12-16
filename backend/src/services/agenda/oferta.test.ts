@@ -165,7 +165,10 @@ describe('formatarEstado', () => {
     const e = formatarEstado({ ...base, oferta: lerOferta(null, base.agora), pendente });
     expect(e).toContain('fase: oferta');
     expect(e).toContain('reserva_pendente: terça, 22/12, 08:30, Dra. Natiele, Clareamento (segura até às 14:10)');
-    expect(formatarEstado({ ...base, pendente: { ...pendente, vencida: true } })).toContain('(venceu às 14:10)');
+    // PLT-02: vencida aparece como vencida, não "nenhuma".
+    expect(formatarEstado({ ...base, pendente: { ...pendente, vencida: true } })).toContain(
+      'reserva_pendente: vencida (terça, 22/12, 08:30, Dra. Natiele, Clareamento; venceu às 14:10)'
+    );
   });
 
   it('agendamento: fase agendado vence a oferta, com "(marcado)"', () => {

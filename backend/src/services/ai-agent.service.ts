@@ -58,6 +58,7 @@ import {
   REGRAS_COM_FERRAMENTA,
   fraseCitaFerramenta,
   verificarFala,
+  datasDitasPeloLead,
   efeitosDoTurno,
   valoresPermitidosDoAgente,
   valoresForaDaLista,
@@ -71,7 +72,9 @@ import {
   type Achado,
   type ContextoDaFala,
   type RegistroDoVerificador,
+  type TentativaDoVerificador,
 } from './ai/checagem-de-saida';
+import { ultimaFalaPediuConfirmacao, leadPedeOutroHorario } from './ai/gatilho-agendar';
 import {
   lerHttpTools,
   definicaoDaHttpTool,
@@ -327,6 +330,12 @@ export interface RunAgentResult {
    * regra quebrada, `{regra, trecho, acao}`. `[]` quando nada foi quebrado.
    */
   verificador?: RegistroDoVerificador[];
+  /**
+   * PLT-03 — com `verificador` não vazio: cada resposta do turno, em ordem. A 1ª é a original do modelo;
+   * depois a refeita (se houve); por último, a que o código montou (`porCodigo`), quando ele cortou frase
+   * ou trocou pela mensagem fixa. Com `acao: "transferiu"` a última tentativa não saiu.
+   */
+  tentativas?: TentativaDoVerificador[];
   /** E3.1 — `verificador`: a segunda resposta também veio sem motivo; o nó transfere com este motivo e registra. */
   motivoInternoDeTransferencia?: typeof MOTIVO_INTERNO_VERIFICADOR;
   /**
@@ -817,6 +826,7 @@ class AiAgentService {
     // E3.2 — o que a conversa já tinha ANTES do turno: o verificador de efeito
     // deixa passar a frase que só repete reserva/agendamento que existe.
     let haReservaPendente = false;
+    let reservaPendenteInicio: Date | null = null;
     let haAgendamentoMarcado = false;
     // E4.4 — a fase que o código calculou (alimenta o <fase_ativa> quando a opção está ligada).
     let faseDaConversa: FaseDaConversa | null = null;
@@ -866,6 +876,7 @@ class AiAgentService {
           }
         }
         haReservaPendente = !!pendente;
+        reservaPendenteInicio = pendente?.inicio ?? null;
         haAgendamentoMarcado = marcadas.length > 0;
         // O valor do serviço reservado já foi dito? Só tem o que conferir com reserva de serviço com preço.
         let valorJaInformado: 'sim' | 'não' | 'não se aplica' = 'não se aplica';
@@ -1230,6 +1241,12 @@ class AiAgentService {
               estadoDaAgenda ?? '',
               ...historico.messages.map((m) => (typeof m.content === 'string' ? m.content : '')),
               ...execucoes.map((x) => x.resultado),
+              // PLT-05: "quinta" dito pelo lead (no turno ou antes) vale como a data que `quando` resolve.
+              ...datasDitasPeloLead(
+                [userMessage, ...historico.messages.filter((m) => m.role === 'user').map((m) => (typeof m.content === 'string' ? m.content : ''))],
+                new Date(),
+                catalogoDeAgenda?.timezone ?? timezone
+              ),
             ]
           : null,
     });
@@ -1263,12 +1280,20 @@ class AiAgentService {
       // "Marcado" sem chamar `agendar`, e o refazer só reescrevia "Posso marcar?" — laço. Com reserva
       // pendente de turno anterior, intenção de agendar e nada de agenda tentado neste turno, o
       // refazer roda com `agendar` OBRIGATÓRIO (tool_choice), e a devolução pede a ferramenta.
+      // PLT-04: e só quando a ÚLTIMA fala do agente pediu a confirmação daquela reserva e o lead não pediu
+      // outro dia/hora/período ("sim" a "quer ver outro dia?" ou "prefiro à tarde" não marcam a reserva antiga).
+      const ultimaDoAgente = [...historico.messages]
+        .reverse()
+        .find((m) => m.role === 'assistant' && typeof m.content === 'string' && m.content.trim())?.content as string | undefined;
       const forcarAgendar =
         av.achados.some((a) => a.regra === 'marcado_sem_agendar') &&
         haReservaPendente &&
+        reservaPendenteInicio !== null &&
         toolsParaOModelo.some((t) => t.name === 'agendar') &&
         !allToolCalls.some((c) => c.name === 'agendar' || c.name === 'reservar') &&
-        (estruturadoAtual?.intencao === undefined || estruturadoAtual?.intencao === 'agendar');
+        (estruturadoAtual?.intencao === undefined || estruturadoAtual?.intencao === 'agendar') &&
+        ultimaFalaPediuConfirmacao(ultimaDoAgente) &&
+        !leadPedeOutroHorario(userMessage, reservaPendenteInicio, new Date(), catalogoDeAgenda?.timezone ?? timezone);
       const devolucao = devolucaoJunta([
         ...av.achados
           .filter((a) => !a.semRefazer)
@@ -1288,6 +1313,8 @@ class AiAgentService {
       try {
         let nova = await callModel({ semFerramentas: !comFerramentas, forcarFerramenta: forcarAgendar ? 'agendar' : undefined });
         if (comFerramentas) nova = await laco(nova);
+        // PLT-03: a resposta refeita entra nas tentativas mesmo se for descartada (fora do schema, vazia).
+        refeitaBruta = { texto: nova.text, ate: allToolCalls.length };
         if (!schema) {
           const t = nova.text.trim();
           return t ? { res: nova, estruturado: null, fala: nova.text } : null;
@@ -1311,6 +1338,10 @@ class AiAgentService {
         return null;
       }
     };
+
+    // PLT-03: onde terminam as chamadas da 1ª resposta e o que a refeita devolveu.
+    let chamadasDaPrimeira = 0;
+    let refeitaBruta: { texto: string; ate: number } | null = null;
 
     // O que o motor guarda do turno enquanto o verificador trabalha.
     let estruturadoAtual: Record<string, unknown> | null = null;
@@ -1369,8 +1400,11 @@ class AiAgentService {
       motivo_transferencia:
         typeof estruturadoAtual?.motivo_transferencia === 'string' ? estruturadoAtual.motivo_transferencia : null,
     };
+    chamadasDaPrimeira = allToolCalls.length;
     const primeira = avaliar(falaAtual, estruturadoAtual);
     let avaliacao = primeira;
+    let refeitaAproveitada = false;
+    let falaDaRefeita: string | null = null;
 
     if (pedeRefazer(primeira)) {
       if (prazoEstourou()) {
@@ -1383,12 +1417,14 @@ class AiAgentService {
       } else {
         const nova = await regenerar(primeira, schema ? textoFinal : (falaAtual ?? ''));
         if (nova) {
+          refeitaAproveitada = true;
           res = nova.res;
           if (schema && nova.estruturado) {
             estruturadoAtual = nova.estruturado;
             textoFinal = JSON.stringify(nova.estruturado);
           }
           falaAtual = nova.fala;
+          falaDaRefeita = nova.fala;
           avaliacao = avaliar(falaAtual, estruturadoAtual);
           // O que foi quebrado na primeira e corrigido na segunda fica registrado como `refez`.
           for (const a of primeira.achados) {
@@ -1504,11 +1540,31 @@ class AiAgentService {
         respostaOriginal: original,
       };
     }
+    // PLT-03: as respostas do turno, em ordem, para provar caso a caso o que o verificador viu.
+    let tentativas: TentativaDoVerificador[] | undefined;
     if (verificador.length > 0) {
+      const chamadas = (de: number, ate: number) =>
+        allToolCalls.slice(de, ate).map((c) => ({ nome: c.name, argumentos: c.arguments ?? {} }));
+      const regrasDe = (a: Avaliacao) => [...a.achados.map((x) => x.regra), ...(a.semMotivo ? ['humano_sem_motivo' as const] : [])];
+      tentativas = [{ texto: falaOriginal, toolCalls: chamadas(0, chamadasDaPrimeira), regras: regrasDe(primeira) }];
+      if (refeitaBruta) {
+        const r = refeitaBruta as { texto: string; ate: number };
+        tentativas.push({
+          texto: refeitaAproveitada ? falaDaRefeita : r.texto,
+          toolCalls: chamadas(chamadasDaPrimeira, r.ate),
+          regras: refeitaAproveitada ? regrasDe(avaliacao) : [],
+          ...(refeitaAproveitada ? {} : { descartada: true as const }),
+        });
+      }
+      const acaoFinal = verificador[verificador.length - 1]?.acao;
+      if (acaoFinal === 'frase_removida' || acaoFinal === 'mensagem_fixa') {
+        tentativas.push({ texto: falaAtual, toolCalls: [], regras: [], porCodigo: true });
+      }
       logger.info('[verificador] turno com regra quebrada', {
         agentId: agent.id,
         conversationId: input.conversationId,
         verificador,
+        tentativas,
       });
     }
 
@@ -1530,6 +1586,7 @@ class AiAgentService {
       checagemDaDecisao,
       motivoInternoDeTransferencia,
       verificador,
+      ...(tentativas ? { tentativas } : {}),
     };
   }
 

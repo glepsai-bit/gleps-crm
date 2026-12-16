@@ -337,7 +337,8 @@ describe('o bloco <estado> da agenda', () => {
   it('reserva vencida diz que venceu', async () => {
     agendaMock.reservaPendente.mockResolvedValue(pendente({ vencida: true }));
     await aiAgentService.run({ accountId: ACC, agentId: 'ag-1', userMessage: 'sim', conversationId: 'conv-1' });
-    expect(estadoEnviado()).toContain('(venceu às 10:42)');
+    // PLT-02: vencida aparece como vencida, não como "nenhuma".
+    expect(estadoEnviado()).toMatch(/reserva_pendente: vencida \(.+; venceu às 10:42\)/);
   });
 
   it('agendamento: o evento futuro da conversa com "(marcado)" — e a fase é agendado, sem a frase CONSULTA MARCADA', async () => {

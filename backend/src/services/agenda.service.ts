@@ -59,7 +59,9 @@ export const CONFIGURACAO_PADRAO: ConfiguracaoDaAgenda = {
   antecedenciaMinimaMinutos: 120,
   janelaMaximaDias: 30,
   passoMinutos: 30,
-  holdMinutos: 5,
+  // PLT-02 (spec 15/12 rev. 2): 30 min, o prazo do contrato. No WhatsApp o lead costuma responder o
+  // "Posso marcar?" depois de 5 min. Configurável por conta (1 a 60) na tela da agenda.
+  holdMinutos: 30,
   etapaAoAgendar: null,
 };
 
@@ -129,6 +131,8 @@ export interface ReservaPendente {
   vencida: boolean;
   /** Quando a reserva foi feita — a trava do valor conta as falas a partir daqui. */
   criadaEm: Date;
+  /** Só no simulador (`estadoInicial.reservaPendente.horarioOcupado`): outra pessoa pegou o horário. */
+  ocupadoNaSombra?: boolean;
 }
 
 /**
@@ -152,7 +156,14 @@ export interface ConsultaMarcada {
  * próprio para o modelo (ver agenda/ferramentas.ts). Sem código, vale o
  * `motivo` na frase genérica de sempre.
  */
-export type CodigoDeRecusa = 'id_desconhecido' | 'ja_marcado' | 'sem_reserva' | 'sem_valor' | 'outro_servico' | 'reserva_antiga';
+export type CodigoDeRecusa =
+  | 'id_desconhecido'
+  | 'ja_marcado'
+  | 'sem_reserva'
+  | 'sem_valor'
+  | 'outro_servico'
+  | 'reserva_antiga'
+  | 'reserva_vencida_ocupada';
 
 export interface RecusaDaAgenda {
   ok: false;
@@ -173,6 +184,8 @@ export interface RecusaDaAgenda {
   servicoMarcado?: string;
   /** `reserva_antiga`: o rótulo da reserva pendente, anterior à última consulta e fora da oferta. */
   rotuloDaReserva?: string;
+  /** `reserva_vencida_ocupada` (PLT-02): o horário da reserva vencida, para buscar os mais próximos. */
+  horarioDaReserva?: { inicio: Date; profissionalId: string; produtoId: string };
 }
 
 /** O que o agente pode marcar — o campo `agenda` dele, como o serviço enxerga. */
@@ -775,6 +788,7 @@ class AgendaService {
         expiraEm: r.expiraEm,
         vencida: r.expiraEm <= agora,
         criadaEm: r.criadaEm,
+        ...(r.ocupadoNaSombra ? { ocupadoNaSombra: true } : {}),
       };
     }
 
@@ -1426,11 +1440,22 @@ class AgendaService {
     if (exigirReserva && !ehAPendente) return recusaPorFaltaDeReserva();
 
     // ---- Ainda vale? (regras + local + Google, agora) ----
-    const v = await this.validarHorario(params.accountId, params.agenda, h, agora, reservaId ?? undefined);
+    let v = await this.validarHorario(params.accountId, params.agenda, h, agora, reservaId ?? undefined);
+    // Simulador: `estadoInicial.reservaPendente.horarioOcupado` finge que outra pessoa pegou o horário.
+    if (v.ok && params.shadow && ehAPendente && pendente?.ocupadoNaSombra) {
+      v = { ok: false, motivo: 'o horário não está mais livre' };
+    }
     if (!v.ok) {
-      if (viaPendente?.vencida) {
-        const venceu = formatInTimeZone(viaPendente.expiraEm, await this.timezoneDaConta(params.accountId), 'HH:mm');
-        return { ok: false, motivo: `a reserva de ${viaPendente.rotulo} venceu às ${venceu} e o horário já não está livre — consulte os horários de novo` };
+      // PLT-02: reserva VENCIDA cujo horário outra pessoa pegou. Com o horário livre, a reserva vencida
+      // serve (cai no caminho normal abaixo: reconferido, trava do valor, marca no mesmo chamado).
+      if (pendente?.vencida && ehAPendente) {
+        return {
+          ok: false,
+          codigo: 'reserva_vencida_ocupada',
+          motivo: `o horário de ${pendente.rotulo} não está mais livre`,
+          rotuloDaReserva: pendente.rotulo,
+          horarioDaReserva: { inicio: pendente.inicio, profissionalId: pendente.profissionalId, produtoId: pendente.produtoId },
+        };
       }
       return v;
     }

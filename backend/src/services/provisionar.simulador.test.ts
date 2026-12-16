@@ -185,9 +185,13 @@ function fala(texto: string, rota = 'respondeu') {
   return JSON.stringify({ mensagem_de_resposta: texto, intencao: 'outro', rota, resumo: 'x' });
 }
 
-/** Daqui a 5 dias, 10h de Brasília: sempre no futuro. */
+/**
+ * Daqui a N dias, na hora de Brasília pedida: sempre no futuro e sempre em dia ÚTIL (o Dr. Carlos não
+ * atende no fim de semana — "daqui a 3 dias" rodado numa quarta caía no sábado e o teste falhava).
+ */
 function daquiADias(dias: number, hora = '10:00'): string {
   const d = new Date(Date.now() + dias * 86_400_000);
+  while (d.getUTCDay() === 0 || d.getUTCDay() === 6) d.setUTCDate(d.getUTCDate() + 1);
   return `${d.toISOString().slice(0, 10)}T${hora}:00-03:00`;
 }
 
@@ -277,6 +281,66 @@ describe('E6.3 estadoInicial', () => {
     expect(naoDito.turnos[0].estado).toContain('valor_ja_informado: não');
     expect(naoDito.turnos[0].toolCalls[0].resultadoResumo).toContain('NÃO marquei: informe o valor');
     expect(naoDito.agendou).toBe(false);
+  });
+
+  it('PLT-02: reserva vencida há 10 min — livre marca no mesmo chamado; ocupada → NÃO MARCADO com 2 alternativas', async () => {
+    const { token, agentId } = await agenteComTrava();
+    const resultados: string[] = [];
+    chatMock.mockImplementation(async (req: Req) => {
+      const r = ultimoResultado(req);
+      if (r) resultados.push(r);
+      return r ? respostaChat(fala('ok')) : respostaChat('', [{ id: 'c1', name: 'agendar', arguments: {} }]);
+    });
+    const base = { servico: 'Consulta clínica', inicio: daquiADias(3, '14:00'), profissional: 'Dr. Carlos', vencidaHaMinutos: 10 };
+    const res = await simular(token, agentId, [
+      { nome: 'Vencida livre', mensagens: ['sim, pode marcar'], estadoInicial: { reservaPendente: base, valorJaInformado: true } },
+      {
+        nome: 'Vencida ocupada',
+        mensagens: ['sim, pode marcar'],
+        estadoInicial: { reservaPendente: { ...base, horarioOcupado: true }, valorJaInformado: true },
+      },
+    ]);
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    const [livre, ocupada] = res.body.data.conversas;
+    expect(livre.turnos[0].estado).toMatch(/reserva_pendente: vencida \(.+, Dr\. Carlos, Consulta clínica; venceu às \d\d:\d\d\)/);
+    expect(livre.turnos[0].toolCalls[0].resultadoResumo).toMatch(/^Marcado: /);
+    expect(livre.agendou).toBe(true);
+    expect(ocupada.turnos[0].toolCalls[0].resultadoResumo).toMatch(/^NÃO MARCADO: o horário de .+ às 14:00 não está mais livre\./);
+    const r = resultados.find((x) => x.startsWith('NÃO MARCADO'))!; // o resultado inteiro, como o modelo recebe
+    expect(r).toMatch(/^NÃO MARCADO: o horário de .+ às 14:00 não está mais livre\./);
+    expect(r).toContain('Mais próximos no mesmo período (tarde) para Consulta clínica:');
+    expect(r).toMatch(/\n1\. .+ \| com .+ \| id /);
+    expect(r).toMatch(/\n2\. .+ \| com .+ \| id /);
+    expect(r).not.toMatch(/às 14:00 \| com Dr\. Carlos/);
+    expect(ocupada.agendou).toBe(false);
+  });
+
+  it('PLT-03: turno com verificador traz tentativas — a original do modelo primeiro, a refeita depois', async () => {
+    const { token, agentId } = await agenteComTrava();
+    chatMock
+      .mockResolvedValueOnce(respostaChat(fala('Pronto, sua consulta está marcada para quinta.')))
+      .mockResolvedValueOnce(respostaChat(fala('Posso consultar os horários de quinta para você?')));
+    const res = await simular(token, agentId, [{ nome: 'Marcou sem agendar', mensagens: ['quero marcar quinta'] }]);
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    const t = res.body.data.conversas[0].turnos[0];
+    expect(t.verificador).toEqual([expect.objectContaining({ regra: 'marcado_sem_agendar', acao: 'refez' })]);
+    expect(t.tentativas).toHaveLength(2);
+    expect(t.tentativas[0]).toMatchObject({ texto: 'Pronto, sua consulta está marcada para quinta.', regras: ['marcado_sem_agendar'] });
+    expect(t.tentativas[0].texto).not.toBe(t.resposta);
+    expect(t.tentativas[1]).toMatchObject({ texto: t.resposta, regras: [] });
+  });
+
+  it('PLT-02: vencidaHaMinutos fora de 1..1440 é 400', async () => {
+    const { token, agentId } = await agenteComTrava();
+    const res = await simular(token, agentId, [
+      {
+        nome: 'x',
+        mensagens: ['oi'],
+        estadoInicial: { reservaPendente: { servico: 'Consulta clínica', inicio: daquiADias(3), profissional: 'Dr. Carlos', vencidaHaMinutos: 0 } },
+      },
+    ]);
+    expect(res.status).toBe(400);
+    expect(JSON.stringify(res.body)).toContain('vencidaHaMinutos vai de 1 a 1440');
   });
 
   it('oferta inicial: o <estado> lista os horários e reservar(opcao=2) reserva o segundo', async () => {

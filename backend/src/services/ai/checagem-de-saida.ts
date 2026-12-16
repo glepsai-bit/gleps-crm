@@ -33,6 +33,7 @@
  */
 
 import { valoresPermitidosPelaPolitica } from '../provisionar/politica-preco';
+import { interpretarQuando } from '../agenda/quando';
 
 /** O spec traz `politicas.preco`? (Sem ela, vale o catálogo inteiro, como na v1.1.) */
 function politicaDePrecoDoSpec(spec: unknown): boolean {
@@ -302,6 +303,19 @@ export interface RegistroDoVerificador {
   acao: 'refez' | 'frase_removida' | 'mensagem_fixa' | 'transferiu';
 }
 
+/**
+ * PLT-03 — uma resposta do turno em que o verificador agiu: a original do modelo, a refeita e, se o código
+ * cortou frase ou trocou pela mensagem fixa, a que ele montou (`porCodigo`). `descartada`: a refeita veio
+ * fora do schema ou vazia e não foi usada.
+ */
+export interface TentativaDoVerificador {
+  texto: string | null;
+  toolCalls: { nome: string; argumentos: Record<string, unknown> }[];
+  regras: (RegraDeSaida | 'humano_sem_motivo')[];
+  porCodigo?: true;
+  descartada?: true;
+}
+
 export type RegraDaFala = (fala: string, ctx: ContextoDaFala, regras: RegrasDeSaida) => Achado[];
 
 const TETO_DO_TRECHO = 160;
@@ -358,21 +372,38 @@ const DIZ_CANCELADO = /\b(?:cancelad[oa]s?|cancelei|cancelamos)\b/;
 const NEGACAO_DO_EFEITO = /\b(?:nao|ainda nao|nunca|sem|nem|nenhum|nenhuma|nao encontrei|nao achei|nao ha|nao tem)\b/;
 const NEGACAO_HIPOTESE = /\b(?:para ser|para ficar|caso|se )\b/;
 /**
- * Frase que COMEÇA negando ("Não encontrei nenhuma consulta marcada para você na quinta.") é negada
- * inteira, mesmo com a negação longe do "marcada" (retorno 15/12, conversa "Remarcar"). Fica de fora
- * o "não" que não nega o efeito: "Não, ...", "Não se preocupe", "Não precisa ..." — "Não se preocupe,
- * sua consulta está marcada" continua sendo anúncio.
+ * PLT-01 (spec 15/12 rev. 2). O efeito é OBJETO de um verbo negado na mesma oração: "não encontrei uma
+ * consulta marcada", "não aparece consulta agendada", "aqui não consta consulta agendada", "não há
+ * consulta agendada", "você não tem nenhuma consulta marcada". Testado sobre o texto da oração ATÉ o termo
+ * de efeito (a oração começa depois da última vírgula, ponto e vírgula ou dois-pontos), então a negação
+ * vale para essa construção e NÃO para a frase inteira: "Não tem problema, sua consulta está marcada" e
+ * "Não se preocupe, já está agendado" continuam sendo anúncio.
  */
-const FRASE_NEGADA = /^(?:nao|nunca|nenhum|nenhuma|ainda nao)\b(?!\s*,)(?!\s+(?:se preocupe|precisa|esquece|esqueca))/;
+const OBJETO_NEGADO = new RegExp(
+  String.raw`\b(?:nao|nunca)\s+(?:(?:o|a|me|lhe)\s+)?` +
+    String.raw`(?:encontr(?:ei|amos|o)|ach(?:ei|amos|o)|localiz(?:ei|amos|o)|identifiquei|identificamos|vejo|vi|vemos|estou vendo|` +
+    String.raw`aparecem?|apareceu|constam?|consta|ha|havia|tem|tinha|tenho|temos|existem?|existe)` +
+    String.raw`(?!\s+(?:problema|perigo|erro|jeito|como|preocupacao)\b)\s+` +
+    String.raw`(?:(?:nenhum|nenhuma|um|uma|uns|umas|qualquer|o|a|os|as|sua|seu|suas|seus)\s+)?` +
+    String.raw`(?:[a-z0-9/]+\s+){0,4}(?:(?:esta|estao|que esteja|que estejam|como|ja)\s+)?$`
+);
+const FIM_DE_ORACAO = /[,;:]/g;
 
-/** O trecho da fala (já normalizada) onde o padrão aparece sem negação logo antes; `null` = não diz. */
+/** A frase (já normalizada) diz o efeito sem negação? Negação = logo antes NA MESMA ORAÇÃO, ou o efeito como objeto de verbo negado. */
 function dizSemNegacao(fraseNormalizada: string, padrao: RegExp): boolean {
-  if (FRASE_NEGADA.test(fraseNormalizada.trimStart())) return false;
   const global = new RegExp(padrao.source, 'g');
   for (const m of fraseNormalizada.matchAll(global)) {
     const inicio = m.index ?? 0;
-    const antes = fraseNormalizada.slice(Math.max(0, inicio - JANELA_DA_NEGACAO), inicio);
-    if (!NEGACAO_DO_EFEITO.test(antes) && !NEGACAO_HIPOTESE.test(antes)) return true;
+    const ateOTermo = fraseNormalizada.slice(0, inicio);
+    let comecoDaOracao = 0;
+    for (const f of ateOTermo.matchAll(FIM_DE_ORACAO)) comecoDaOracao = (f.index ?? 0) + 1;
+    const oracao = ateOTermo.slice(comecoDaOracao);
+    if (OBJETO_NEGADO.test(oracao)) continue;
+    const janelaNaOracao = oracao.slice(-JANELA_DA_NEGACAO);
+    // Hipótese: na mesma oração ("para ficar marcada") ou a frase abre com condição ("Caso queira, deixo marcado").
+    const hipotese = NEGACAO_HIPOTESE.test(janelaNaOracao) || /^\s*(?:se|caso)\b/.test(fraseNormalizada);
+    // "Não, ... marcada", "Não se preocupe, ... agendado": o "não" (ou o "se") de outra oração não nega o efeito.
+    if (!NEGACAO_DO_EFEITO.test(janelaNaOracao) && !hipotese) return true;
   }
   return false;
 }
@@ -701,6 +732,22 @@ export function datasCitadas(texto: string): DataCitada[] {
     if (diaOk(dia(m[1]))) achadas.push({ dia: dia(m[1]), mes: null });
   }
   return achadas;
+}
+
+/**
+ * PLT-05 (spec 15/12 rev. 2). O dia que o LEAD disse em palavras ("quinta", "quinta que vem", "amanhã")
+ * vira a data concreta pela MESMA função que `consultar_horarios(quando)` usa (`interpretarQuando`, no fuso
+ * da conta) — uma interpretação só de "quinta que vem". Devolve AAAA-MM-DD, que `datasCitadas` lê; entra
+ * nas fontes de data permitidas da regra `data_inventada`.
+ */
+export function datasDitasPeloLead(mensagensDoLead: readonly string[], agora: Date, tz: string): string[] {
+  const datas = new Set<string>();
+  for (const m of mensagensDoLead) {
+    if (!m || !m.trim()) continue;
+    const q = interpretarQuando(m, agora, tz);
+    if (q?.dia) datas.add(q.dia);
+  }
+  return [...datas];
 }
 
 function indexarDatas(datas: readonly DataCitada[]): Map<number, Set<number | null>> {

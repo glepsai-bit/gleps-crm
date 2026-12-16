@@ -117,6 +117,12 @@ const pendente = () => ({
   expiraEm: new Date(Date.now() + 300_000),
   vencida: false,
 });
+/** A última fala do agente antes do turno: reservou e pediu a confirmação (PLT-04). */
+const RESERVOU_E_PERGUNTOU = [
+  { role: 'user' as const, content: 'quero quinta às 14h' },
+  { role: 'assistant' as const, content: 'Reservei quinta às 14h com a Dra. Marina. O valor é R$ 150,00. Posso marcar?' },
+];
+
 const marcada = () => ({
   eventoId: 'ev-1',
   profissionalId: 'u-marina',
@@ -198,7 +204,7 @@ describe('E3.2 — efeito anunciado sem ferramenta com sucesso', () => {
       .mockResolvedValueOnce(respostaChat('', [{ id: 't1', name: 'agendar', arguments: {} }]))
       .mockResolvedValueOnce(respostaChat(saida({ mensagem_de_resposta: 'Marcado para quinta às 14h. Você recebe um lembrete.' })));
 
-    const r = await rodar({ userMessage: 'sim, pode confirmar esse horário' });
+    const r = await rodar({ userMessage: 'sim, pode confirmar esse horário', preloadedHistory: RESERVOU_E_PERGUNTOU });
 
     expect(chamada(0).toolChoice).toBeUndefined();
     expect(chamada(1).toolChoice).toEqual({ nome: 'agendar' });
@@ -208,6 +214,41 @@ describe('E3.2 — efeito anunciado sem ferramenta com sucesso', () => {
     expect(agendaMock.agendar).toHaveBeenCalledTimes(1);
     expect(r.efeitos.agendou).toMatchObject({ eventoId: 'ev-1' });
     expect(r.verificador).toEqual([{ regra: 'marcado_sem_agendar', trecho: 'Marcado: quinta às 14h com a Dra. Marina.', acao: 'refez' }]);
+  });
+
+  it('PLT-04: "sim" a "quer ver outro dia?" e "na verdade prefiro à tarde" NÃO forçam agendar; "sim" ao "Posso marcar?" força', async () => {
+    // Reserva de amanhã às 09:00 em Brasília (manhã): "à tarde" é outro período.
+    const amanha = new Date(Date.now() + 86_400_000);
+    const inicio = new Date(Date.UTC(amanha.getUTCFullYear(), amanha.getUTCMonth(), amanha.getUTCDate(), 12, 0));
+    agendaMock.reservaPendente.mockResolvedValue({ ...pendente(), inicio });
+    agendaMock.agendar.mockResolvedValue({
+      ok: true,
+      reuniao: { eventoId: 'ev-1', rotulo: 'amanhã 9h', profissional: 'Dra. Marina', servico: 'Botox', etapa: null },
+      avisos: [],
+    });
+    const caso = async (ultimaDoAgente: string, lead: string) => {
+      chatMock.mockReset();
+      chatMock
+        .mockResolvedValueOnce(respostaChat(saida({ mensagem_de_resposta: 'Marcado: amanhã às 9h com a Dra. Marina.' })))
+        .mockResolvedValueOnce(respostaChat('', [{ id: 't1', name: 'agendar', arguments: {} }]))
+        .mockResolvedValue(respostaChat(saida({ mensagem_de_resposta: 'Tudo certo.' })));
+      await rodar({
+        userMessage: lead,
+        preloadedHistory: [
+          { role: 'user', content: 'quero marcar botox' },
+          { role: 'assistant', content: ultimaDoAgente },
+        ],
+      });
+      return chamada(1).toolChoice;
+    };
+    // (a) a última fala pediu a confirmação da reserva + "sim" → força
+    expect(await caso('Reservei amanhã às 9h com a Dra. Marina. O valor é R$ 150,00. Posso marcar?', 'sim')).toEqual({ nome: 'agendar' });
+    // (b) a última fala ofereceu outro dia + "sim" → não força
+    expect(await caso('Esse horário não serve? Quer ver outro dia?', 'sim')).toBeUndefined();
+    // (c) o lead pede outro período → não força
+    expect(await caso('Reservei amanhã às 9h com a Dra. Marina. O valor é R$ 150,00. Posso marcar?', 'na verdade prefiro à tarde')).toBeUndefined();
+    // e outro dia/hora dito pelo lead também não
+    expect(await caso('Reservei amanhã às 9h. Posso marcar?', 'pode ser às 15h?')).toBeUndefined();
   });
 
   it('sem reserva pendente, ou intenção que não é agendar, o refazer NÃO força ferramenta', async () => {
@@ -250,6 +291,23 @@ describe('E3.2 — efeito anunciado sem ferramenta com sucesso', () => {
       ])
     );
     expect(loggerMock.warn).toHaveBeenCalledWith('[verificador] segunda falha; o código corrigiu a resposta', expect.objectContaining({ acao: 'transferiu' }));
+    // PLT-03: as duas respostas do modelo, em ordem, com as regras de cada uma; a última não saiu (transferiu).
+    expect(r.tentativas).toEqual([
+      { texto: 'Segue reservada para quinta. Você recebe um lembrete.', toolCalls: [], regras: ['reservei_sem_reserva', 'marcado_sem_agendar'] },
+      { texto: 'Está marcada para quinta às 14h!', toolCalls: [], regras: ['marcado_sem_agendar'] },
+    ]);
+  });
+
+  it('PLT-01: "Remarcar" sem consulta — a fala da evidência (negação no meio da frase) não refaz nem transfere', async () => {
+    chatMock.mockResolvedValueOnce(
+      respostaChat(saida({ mensagem_de_resposta: 'Consultei aqui e não encontrei uma consulta marcada para remarcar.' }))
+    );
+    const r = await rodar({ userMessage: 'preciso remarcar minha consulta de quinta' });
+    expect(chatMock).toHaveBeenCalledTimes(1);
+    expect(r.verificador).toEqual([]);
+    expect(r.motivoInternoDeTransferencia).toBeUndefined();
+    expect(r.structured).toMatchObject({ rota: 'respondeu' });
+    expect(r.tentativas).toBeUndefined();
   });
 
   it('sem prazo: não refaz — vai direto para a 2ª falha', async () => {
@@ -475,6 +533,11 @@ describe('E3.5 — promessa sem ação, nome de ferramenta e data inventada', ()
     expect(r.verificador).toEqual([
       { regra: 'nome_de_ferramenta', trecho: 'Usei a consultar_horarios para conferir.', acao: 'frase_removida' },
     ]);
+    // PLT-03: a original e a que o código montou (sem a frase).
+    expect(r.tentativas).toEqual([
+      { texto: 'Tenho quinta às 14h. Usei a consultar_horarios para conferir. Serve?', toolCalls: [], regras: ['nome_de_ferramenta'] },
+      { texto: 'Tenho quinta às 14h. Serve?', toolCalls: [], regras: [], porCodigo: true },
+    ]);
     expect(loggerMock.warn).toHaveBeenCalledWith('[verificador] segunda falha; o código corrigiu a resposta', expect.objectContaining({ regras: ['nome_de_ferramenta'] }));
   });
 
@@ -492,6 +555,25 @@ describe('E3.5 — promessa sem ação, nome de ferramenta e data inventada', ()
     const ok = await rodar({ userMessage: 'pode ser dia 22 às 15h' });
     expect(chatMock).toHaveBeenCalledTimes(1);
     expect(ok.verificador).toEqual([]);
+  });
+
+  it('PLT-05: "quinta" do lead → a quinta que `quando` resolve passa; outra quinta quebra', async () => {
+    const { interpretarQuando } = await import('./agenda/quando');
+    const dia = interpretarQuando('quinta', new Date(), 'America/Sao_Paulo')!.dia!; // a mesma função, o mesmo relógio
+    const [, mes, d] = dia.split('-');
+    chatMock.mockResolvedValueOnce(respostaChat(saida({ mensagem_de_resposta: `Não encontrei consulta para quinta-feira, ${d}/${mes}.` })));
+    const ok = await rodar({ userMessage: 'preciso remarcar minha consulta de quinta' });
+    expect(chatMock).toHaveBeenCalledTimes(1);
+    expect(ok.verificador).toEqual([]);
+
+    chatMock.mockReset();
+    const outra = new Date(new Date(`${dia}T12:00:00Z`).getTime() + 7 * 86_400_000).toISOString().slice(0, 10);
+    const [, mes2, d2] = outra.split('-');
+    chatMock
+      .mockResolvedValueOnce(respostaChat(saida({ mensagem_de_resposta: `Tenho quinta-feira, ${d2}/${mes2} às 14h.` })))
+      .mockResolvedValueOnce(respostaChat(saida({ mensagem_de_resposta: 'Qual período fica melhor?' })));
+    const quebra = await rodar({ userMessage: 'pode ser quinta' });
+    expect(quebra.verificador).toEqual([expect.objectContaining({ regra: 'data_inventada', acao: 'refez' })]);
   });
 
   it('data inventada na 2ª vez: a mensagem não sai (verificador)', async () => {

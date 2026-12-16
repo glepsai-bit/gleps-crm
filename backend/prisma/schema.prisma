@@ -967,7 +967,7 @@ model AgendaConfiguracao {
   /// De quanto em quanto os horários são oferecidos (09:00, 09:30, …).
   passoMinutos              Int     @default(30) @map("passo_minutos")
   /// Quanto tempo a reserva segura o horário enquanto o lead confirma.
-  holdMinutos               Int     @default(5) @map("hold_minutos")
+  holdMinutos               Int     @default(30) @map("hold_minutos")
   /// Etapa do funil (slug) aplicada sozinha quando o agente marca. NULL = não mexe.
   etapaAoAgendar            String? @map("etapa_ao_agendar") @db.VarChar(120)
 

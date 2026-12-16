@@ -71,11 +71,27 @@ const horarioInicialSchema = z
   })
   .strict('só aceita servico, inicio e profissional');
 
+// PLT-02: a reserva do estado inicial pode começar vencida e/ou com o horário tomado por outra pessoa.
+const reservaInicialSchema = z
+  .object({
+    servico: z.string().trim().min(1, 'servico é obrigatório').max(120),
+    inicio: z.string().trim().min(1, 'inicio é obrigatório (ISO 8601)').max(40),
+    profissional: z.string().trim().min(1, 'profissional é obrigatório').max(120),
+    vencidaHaMinutos: z
+      .number({ invalid_type_error: 'vencidaHaMinutos precisa ser número' })
+      .int('vencidaHaMinutos precisa ser inteiro')
+      .min(1, 'vencidaHaMinutos vai de 1 a 1440')
+      .max(1440, 'vencidaHaMinutos vai de 1 a 1440')
+      .nullish(),
+    horarioOcupado: z.boolean({ invalid_type_error: 'horarioOcupado precisa ser true ou false' }).nullish(),
+  })
+  .strict('só aceita servico, inicio, profissional, vencidaHaMinutos e horarioOcupado');
+
 // E6.3 — o estado de partida da conversa simulada.
 const estadoInicialSchema = z
   .object({
     agendamento: horarioInicialSchema.nullish(),
-    reservaPendente: horarioInicialSchema.nullish(),
+    reservaPendente: reservaInicialSchema.nullish(),
     oferta: z
       .array(
         z
