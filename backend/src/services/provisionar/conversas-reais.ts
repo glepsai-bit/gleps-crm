@@ -223,10 +223,20 @@ const chaveDoToque = (runId: string, ordem: number) => `${runId}:${ordem}`;
 
 /**
  * O erro vai para fora como o motor o gravou — e a mensagem de erro do Prisma traz os argumentos da
- * consulta (o telefone do contato, por exemplo). Esta rota não devolve telefone em lugar nenhum: uma
- * sequência de 10 a 15 dígitos solta no texto sai mascarada.
+ * consulta (o telefone do contato, por exemplo). Esta rota não devolve telefone em lugar nenhum: sai
+ * mascarado o JID do WhatsApp e toda sequência de 8 a 15 dígitos, com ou sem espaço, traço, ponto ou
+ * parênteses no meio ("+55 (11) 98888-7777", "98888-7777", "tel_5511988887777"). UUID e data ISO ficam
+ * como estão: são id de registro e hora, não telefone.
  */
-const semTelefone = (s: string): string => s.replace(/(?<![\w-])\+?\d{10,15}(?![\w-])/g, '[número omitido]');
+const PROTEGIDO = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b|\b\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?\b/gi;
+export function semTelefone(s: string): string {
+  const guardados: string[] = [];
+  return s
+    .replace(PROTEGIDO, (m) => `\uE000${guardados.push(m) - 1}\uE000`)
+    .replace(/[\d-]*\d@(?:s\.whatsapp\.net|g\.us|c\.us|lid)\b/gi, '[número omitido]')
+    .replace(/(?<![\d\uE000])\+?\(?(?:\d[\s().-]{0,2}){7,14}\d(?![\d\uE000])/g, '[número omitido]')
+    .replace(/\uE000(\d+)\uE000/g, (_, i: string) => guardados[Number(i)]);
+}
 
 const falhouOModelo = (output: Record<string, unknown>): boolean =>
   typeof output.motivo === 'string' && MOTIVOS_DA_FALHA_DO_MODELO.has(output.motivo);

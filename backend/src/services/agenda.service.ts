@@ -928,7 +928,21 @@ class AgendaService {
     textoEntregue: string,
     gravada: 'consultada' | 'antes'
   ): Promise<{ leitura: LeituraDaMensagem; trocou: boolean }> {
-    const leitura = lerHorariosDaMensagem(t.consultada.horarios, textoEntregue ?? '', t.tz);
+    let leitura = lerHorariosDaMensagem(t.consultada.horarios, textoEntregue ?? '', t.tz);
+    // Reserva pendente na consulta, mas fora do que a mensagem mostrou ("Tenho também 14h ou 16h", com 15h
+    // reservado): a oferta sem ela faria o "mantém às 15h" do lead ser recusado como reserva antiga — o que a
+    // v1.6 não fazia. Na dúvida, a lista inteira da consulta.
+    if (leitura.tipo === 'vistos') {
+      const pendente = await this.reservaPendente({
+        accountId: t.lugar.accountId,
+        conversationId: t.lugar.conversationId,
+        chaveDeSombra: t.lugar.chaveDeSombra,
+        shadow: t.lugar.shadow,
+      });
+      if (pendente && ofertaContem(t.consultada, pendente) && !ofertaContem(leitura, pendente)) {
+        leitura = { tipo: 'incerto', motivo: `a reserva pendente (${pendente.rotulo}) está na consulta, mas a mensagem não a mostra` };
+      }
+    }
     const fica = ofertaQueFica(t, leitura);
     const atual = gravada === 'consultada' ? t.consultada : t.antes;
     if (leitura.tipo === 'incerto') {

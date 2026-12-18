@@ -304,13 +304,15 @@ export function formatFichaDeMemoria(
     // conhecia. É a falha que esta ficha existe pra evitar.
     const declarado = c.escopo === 'sessao' ? valores.sessao : valores.memoria;
     const outro = c.escopo === 'sessao' ? valores.memoria : valores.sessao;
-    const cru = lerValor(declarado?.[c.chave]) ?? lerValor(outro?.[c.chave]);
-    const preenchido =
-      cru !== null && cru !== undefined && String(cru).trim() !== ''
-        ? typeof cru === 'string'
-          ? cru
-          : JSON.stringify(cru)
-        : null;
+    // Valor que não diz nada ("Não informado", "Aguardando resposta"), gravado antes de `lembrar` recusá-lo:
+    // é buraco, não fato — mostrado como preenchido, o agente nunca mais perguntaria.
+    const util = (v: unknown): string | null => {
+      const cru = lerValor(v);
+      if (cru === null || cru === undefined) return null;
+      const texto = typeof cru === 'string' ? cru : JSON.stringify(cru);
+      return texto.trim() === '' || valorDeMemoriaVazio(texto) ? null : texto;
+    };
+    const preenchido = util(declarado?.[c.chave]) ?? util(outro?.[c.chave]);
 
     if (preenchido) {
       linhas.push(`- ${c.chave}: ${preenchido}`);
@@ -399,13 +401,40 @@ const VALORES_VAZIOS = new Set([
   'nao perguntada',
   'nao identificado',
   'nao identificada',
+  'nao consta',
+  'nao perguntei',
+  'nao coletado',
+  'nao coletada',
+  'nao registrado',
+  'nao registrada',
+  'nao preenchido',
+  'nao preenchida',
+  'nao apurado',
+  'nao apurada',
+  'nao houve resposta',
+  'nao ha informacao',
+  'nao tenho essa informacao',
+  'nao se sabe',
+  'nao ficou claro',
+  'informacao nao fornecida',
+  'informacao nao informada',
+  'informacao nao disponivel',
+  'a ser definido',
+  'a ser definida',
+  'a ser informado',
+  'a ser informada',
+  'a perguntar',
+  'a verificar',
   'sem resposta',
+  'aguardando resposta',
+  'aguardando retorno',
   // o lead (ou o modelo) não sabe. "ainda não" é conferido antes de qualquer camada: a do "ainda" na
   // frente deixaria "não", que é resposta.
   'ainda nao',
   'nao sei',
   'nao sabe',
   'nao soube',
+  'nao sabemos',
   'nao sei dizer',
   'nao sabe dizer',
   'nao soube dizer',
@@ -431,15 +460,33 @@ const VALORES_VAZIOS = new Set([
   'nenhuma informacao',
   'sem dados',
   'vazio',
+  'em branco',
+  'nenhuma info',
+  'nenhum dado',
   'n/a',
   'n/i',
   'n/d',
   'na',
+  'n.a',
+  'n. a',
+  'n.i',
+  'n.d',
+  'n/c',
+  's/i',
   'nd',
+  'tbd',
+  'tbc',
+  'unknown',
+  'not informed',
+  'not provided',
+  'not specified',
   // vazamento de código do modelo
   'null',
   'undefined',
   'none',
+  'nan',
+  'nil',
+  'empty',
 ]);
 
 /** Pontuação e espaço nas pontas: o enfeite que o modelo põe em volta do valor ("**Não informado**", "-"). */
@@ -453,7 +500,7 @@ const QUEM = String.raw`(?:lead|cliente|paciente|contato|usuari[oa])`;
  * sozinho não vira vazio.
  */
 const QUALIFICADOR_NO_FIM = new RegExp(
-  String.raw`[\s.,;:!?…*_\-–—]+(?:ainda|ate o momento|ate agora|ate entao|no momento|por enquanto|por ora|pel[oa](?: [oa])? ${QUEM})$`
+  String.raw`[\s.,;:!?…*_\-–—]+(?:ainda|ate o momento|ate agora|ate entao|no momento|por enquanto|por ora|pel[oa](?: [oa])? ${QUEM}|d[oa] ${QUEM}|ate o momento da conversa|(?:na|nesta|nessa|durante a) conversa|no chat|nas? mensage(?:m|ns)|no atendimento)$`
 );
 /**
  * Sujeito na frente — "Lead não informou", "O paciente ainda não sabe", "Ela não informou". Só sai quando
@@ -505,6 +552,21 @@ const CAMADAS: readonly (readonly [RegExp, string])[] = [
  * o agente perguntar de novo o que o lead já disse.
  */
 export function valorDeMemoriaVazio(valor: string): boolean {
+  // "Não informado (lead não respondeu)", "Não informado - perguntar depois": o vazio com a explicação dele.
+  // Vazio só se TODAS as partes forem vazio ou motivo do vazio — "Não sei, talvez à tarde" é resposta.
+  // "Desconhecido(a)", "desconhecido/a": a marca de gênero não muda o valor.
+  valor = valor.replace(/(?<=\p{L}{2})\s*(?:\((?:a|o|as|os)\)|\/(?:a|o|as|os))(?!\p{L})/giu, '');
+  const partes = valor.split(/\s*(?:[()[\],;]|\s[-–—]\s)\s*/).filter((p) => /[\p{L}\p{N}]/u.test(p));
+  if (partes.length > 1 && partes.every((p) => valorSoVazio(p) || MOTIVO_DO_VAZIO.test(semAcento(p)))) return true;
+  return valorSoVazio(valor);
+}
+
+/** Por que ficou vazio, escrito pelo modelo ao lado do marcador: "perguntar depois", "aguardar retorno". */
+const MOTIVO_DO_VAZIO =
+  /^(?:(?:(?:o|a) )?(?:lead|cliente|paciente|contato) )?(?:(?:ainda )?nao (?:respondeu|informou|disse|falou|mencionou|quis)|perguntar (?:depois|novamente|de novo|mais tarde|na proxima)|confirmar depois|aguardar(?:ando)? (?:resposta|retorno)|sem resposta)\b/;
+const semAcento = (s: string) => s.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+
+function valorSoVazio(valor: string): boolean {
   let limpo = valor
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')

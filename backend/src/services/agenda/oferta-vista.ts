@@ -120,6 +120,12 @@ interface HoraLida extends Trecho {
   papel: Papel;
   /** Fim de faixa escrita "entre X e Y" (sem verbo de escolha): pode ser faixa OU duas opções. */
   fimDeEntre?: boolean;
+  /** Fim de faixa: a hora do começo dela ("das 14h às 16h"). */
+  inicioDaFaixa?: HoraLida;
+  /** Número solto lido como hora só porque abre uma lista com marca no fim ("9, 10 ou 11h"). */
+  abreLista?: boolean;
+  /** "entre X e Y" depois de verbo de escolha (lido como duas opções); `janela`: depois de "algo", "algum", "período". */
+  entreDeEscolha?: { a: HoraLida; b: HoraLida; janela: boolean };
 }
 
 const UNIDADE_DE_HORA = /^\s?(?:h|hs|hrs?|horas?)(?![\p{L}\d])/u;
@@ -148,6 +154,10 @@ function contagemDeOpcoes(antes: string, depois: string, n: number, original: st
   return original !== null && !/[àá]s\s+$/.test(original.slice(Math.max(0, p - 6), p));
 }
 
+/** O que pode vir depois de "as 10" quando é hora ("as 10 na sexta", "as 10 ou 11", "as 10 tá bom?"). */
+const SEGUE_HORA =
+  /^\s+(?:e|ou|a|as|ate|na|no|nas|nos|de|da|do|em|pra|para|pro|com|hoje|amanha|segunda|terca|quarta|quinta|sexta|sabado|domingo|ta|esta|fica|pode|seria|certo|ok|beleza|entao|tambem|mesmo|ainda|ja|que|se|mas|ne|tudo|combinado|confirmado|marcado|agendado|reservado|certinho|horas?)(?![\p{L}\d])/u;
+
 /** Separador de itens de lista de horas, na mesma linha: ", ", " e ", " ou ", ", e às ". */
 const SEPARADOR_DE_LISTA = String.raw`(?:[ \t]*,[ \t]*(?:(?:e|ou)[ \t]+)?|[ \t]+(?:e|ou)[ \t]+)(?:as[ \t]+)?`;
 /**
@@ -164,12 +174,13 @@ const ABRE_LISTA = new RegExp(
 /** Número que nunca é hora: parte de preço, decimal, telefone, porcentagem, ordinal, "nº 12", "2x". */
 function naoEHora(t: string, p: number, fimDoNumero: number): boolean {
   const anterior = p > 0 ? t[p - 1] : '';
-  if (anterior === '/') {
-    // "8h/9h", "08:00/09:00" é lista de horas; sem hora escrita dos dois lados é data ou fração ("24/7").
-    const horaAntes = /\d(?:\s?h(?:s|rs?)?|:\d{2}(?:\s?h(?:s|rs?)?)?)\s*$/.test(t.slice(Math.max(0, p - 12), p - 1));
+  if (anterior === '/' || anterior === ',') {
+    // "8h/9h", "08:00/09:00", "8h/11h30/13h", "9h,10h" é lista de horas; sem hora escrita dos dois lados é data,
+    // fração ("24/7") ou decimal ("150,10").
+    const horaAntes = /\d(?:\s?h(?:s|rs?)?|h\d{2}(?:\s?min)?|:\d{2}(?:\s?h(?:s|rs?)?)?)\s*$/.test(t.slice(Math.max(0, p - 12), p - 1));
     const horaAqui = /^(?:\s?h|:\d{2})/.test(t.slice(fimDoNumero, fimDoNumero + 3));
     if (!horaAntes || !horaAqui) return true;
-  } else if (anterior && ':.,#$+'.includes(anterior)) {
+  } else if (anterior && ':.#$+'.includes(anterior)) {
     return true;
   }
   const antes = t.slice(Math.max(0, p - 8), p);
@@ -209,6 +220,7 @@ function lerHoras(t: string, naData: (pos: number) => boolean, original: string 
     let x: RegExpExecArray | null;
     /** Período escrito só no fim da lista ("2 ou 3 da tarde"): vale para os números soltos antes dele. */
     let periodoDaLista: string | null = null;
+    let soPorLista = false;
 
     if ((x = /^:(\d{2})(?!\d)/.exec(depois))) {
       // "09:00", "9:00h", "14:30hs"
@@ -290,6 +302,20 @@ function lerHoras(t: string, naData: (pos: number) => boolean, original: string 
       } else if (comAs || continuaLista || abreLista) {
         if (CONTAGEM.test(depois)) continue;
         if (comAs && contagemDeOpcoes(antes, depois, n, original, p)) continue;
+        // "as 10 aplicações", "as 3 unidades": "as" sem crase e palavra que não é de hora depois é artigo.
+        if (
+          comAs &&
+          !continuaLista &&
+          !abreLista &&
+          original !== null &&
+          /(?<![\p{L}\d])as\s+$/u.test(antes) &&
+          !/[àá]s\s+$/.test(original.slice(Math.max(0, p - 6), p)) &&
+          /^\s+\p{L}/u.test(depois) &&
+          !SEGUE_HORA.test(depois)
+        ) {
+          continue;
+        }
+        soPorLista = !comAs && !continuaLista;
         // "1) 08:00, 2) 14:00" e "1. 08:00, 2. 14:00": o número é a opção, não a hora.
         if (/^\s*\)/.test(depois) || /^\s*\.\s*\d/.test(depois)) continue;
         // "às 9 e 15": duas horas pela regra, mas pode ser 9:15.
@@ -315,15 +341,17 @@ function lerHoras(t: string, naData: (pos: number) => boolean, original: string 
       // "à tarde, às 2": sem período escrito, "às 2" pode ser 14:00.
       outras.push(minutos + 12 * 60);
     }
-    horas.push({ ini: p, fim, minutos, outras, papel: 'oferta' });
+    horas.push({ ini: p, fim, minutos, outras, papel: 'oferta', ...(soPorLista ? { abreLista: true } : {}) });
   }
   return horas;
 }
 
 const DURACAO_ANTES =
-  /(?:\bdura(?:m|r|ria|ra)?|\bduracao(?:\s+d[eao])?|\bleva(?:m|r|ria)?|\bdemora(?:m|r|ria)?|\btempo(?:\s+d[eao])?|\b(?:sessao|sessoes|procedimento|procedimentos|tratamento|aplicacao)\s+de|\bpor|\bcerca\s+de|\baproximadamente|\bem\s+media|\bmais\s+ou\s+menos)\s+(?:(?:cerca\s+de|aproximadamente|uns|umas|mais\s+ou\s+menos|ate|em\s+media|so|apenas|somente|entre)\s+)?$/;
+  /(?:\bdura(?:m|r|ria|ra)?|\bduracao(?:\s+d[eao])?|\bleva(?:m|r|ria)?|\bdemora(?:m|r|ria)?|\btempo(?:\s+d[eao])?|\b(?:sessao|sessoes|procedimento|procedimentos|tratamento|aplicacao)\s+de|\bjejum(?:\s+de)?|\bcarga\s+horaria(?:\s+de)?|\b(?:antecedencia|intervalo|repouso|prazo)\s+de|\bpor|\bcerca\s+de|\baproximadamente|\bem\s+media|\bmais\s+ou\s+menos)\s+(?:(?:cerca\s+de|aproximadamente|uns|umas|mais\s+ou\s+menos|ate|em\s+media|so|apenas|somente|entre|no\s+minimo|no\s+maximo)\s+)?$/;
 const DURACAO_DEPOIS =
-  /^\s*(?:de\s+(?:duracao|procedimento|sessao|consulta|atendimento|tratamento|aplicacao)|no\s+maximo|no\s+minimo|em\s+media|aproximadamente|cada|por\s+sessao)\b/;
+  /^\s*(?:de\s+(?:duracao|procedimento|sessao|consulta|atendimento|tratamento|aplicacao|curso|aulas?|jejum|antecedencia|intervalo|espera|viagem|treino|descanso|repouso|trabalho)|no\s+total|no\s+maximo|no\s+minimo|em\s+media|aproximadamente|cada|por\s+sessao)\b/;
+/** "Qual o melhor horário… entre 8h e 12h?" depois de "algo", "algum", "período": pergunta de janela. */
+const JANELA_ANTES_DE_ENTRE = /\b(?:algum|alguma|algo|periodo|faixa|qualquer|momento|janela)\b[^.!?\n]*\bentre\s+(?:as\s+)?$/;
 const QUALIFICADOR = /(?:\bate|\bantes\s+d[aoe]s?|\bdepois\s+d[aoe]s?|\ba\s+partir\s+d[aoe]s?|\bapos)\s+(?:(?:as|a|o)\s+)?$/;
 const SO_TRACO = /^\s*[-–—]\s*$/;
 /** "pode escolher entre 9h e 10h", "qual prefere entre 9h e 10h?": duas opções, não a faixa "entre X e Y". */
@@ -336,6 +364,18 @@ function marcarPapeis(t: string, horas: HoraLida[]): void {
     if (DURACAO_ANTES.test(antes) || DURACAO_DEPOIS.test(t.slice(h.fim))) h.papel = 'duracao';
     else if (QUALIFICADOR.test(antes)) h.papel = 'qualificador';
   }
+  // "8 ou 10 horas de jejum", "de 9 a 11 horas de aula": o número solto ligado à duração também é duração.
+  for (let i = horas.length - 2; i >= 0; i--) {
+    const [a, b] = [horas[i], horas[i + 1]];
+    if (
+      b.papel === 'duracao' &&
+      a.papel !== 'duracao' &&
+      /^\d{1,2}$/.test(t.slice(a.ini, a.fim)) &&
+      /^(?:\s*[,\-–—]\s*(?:(?:e|ou)\s+)?|\s+(?:e|ou|a|ate)\s+)$/.test(t.slice(a.fim, b.ini))
+    ) {
+      a.papel = 'duracao';
+    }
+  }
   for (let i = 0; i + 1 < horas.length; i++) {
     const [a, b] = [horas[i], horas[i + 1]];
     if (a.papel === 'duracao' || b.papel === 'duracao') continue;
@@ -347,11 +387,13 @@ function marcarPapeis(t: string, horas: HoraLida[]): void {
       (i + 2 < horas.length && SO_TRACO.test(t.slice(b.fim, horas[i + 2].ini)));
     // Faixa é na mesma linha: "- 08:00\n- 09:00" é lista com marcador de traço, não "08:00 - 09:00".
     const mesmaLinhaEAdiante = !/\n/.test(entre) && b.minutos > a.minutos;
-    const faixaDeEntre =
-      mesmaLinhaEAdiante &&
-      /^\s*e\s+(?:as\s+)?$/.test(entre) &&
-      /\bentre\s+(?:as\s+)?$/.test(antesDeA) &&
-      !ESCOLHA_ANTES_DE_ENTRE.test(antesDeA);
+    const entreXeY = mesmaLinhaEAdiante && /^\s*e\s+(?:as\s+)?$/.test(entre) && /\bentre\s+(?:as\s+)?$/.test(antesDeA);
+    const faixaDeEntre = entreXeY && !ESCOLHA_ANTES_DE_ENTRE.test(antesDeA);
+    if (entreXeY && !faixaDeEntre) {
+      const par = { a, b, janela: JANELA_ANTES_DE_ENTRE.test(antesDeA) };
+      a.entreDeEscolha = par;
+      b.entreDeEscolha = par;
+    }
     const faixa =
       faixaDeEntre ||
       (mesmaLinhaEAdiante &&
@@ -359,6 +401,7 @@ function marcarPapeis(t: string, horas: HoraLida[]): void {
           (/^\s*a\s+$/.test(entre) && /\b(?:das?|de|do)\s+$/.test(antesDeA))));
     if (!faixa) continue;
     b.papel = 'fim_de_faixa';
+    b.inicioDaFaixa = a;
     if (faixaDeEntre) b.fimDeEntre = true;
     // "das 8h às 18h" é janela (expediente, tarde livre), não um horário; "das 14h às 15h" oferece 14:00.
     if (a.papel === 'oferta' && b.minutos - a.minutos > 120) a.papel = 'janela';
@@ -367,7 +410,18 @@ function marcarPapeis(t: string, horas: HoraLida[]): void {
 
 /** Frase sobre funcionamento: as horas dela não são oferta. "Seu atendimento" é a consulta do lead, não o expediente. */
 const FUNCIONAMENTO =
-  /\b(?:atendemos|funcionamos|funcionamento|expediente|abrimos|fechamos)\b|\bnosso\s+horario\b|\bhorario\s+de\b|(?<!\b(?:seu|sua|teu)\s)\batendimento\b/;
+  /\b(?:atendemos|funcionamos|funcionamento|expediente|abrimos|fechamos|abre|abrem|fecha|fecham)\b|\bnosso\s+horario\b|\bhorario\s+de\b|(?<!\b(?:seu|sua|teu)\s)\batendimento\b/;
+
+/** Última palavra antes de um número solto que abre lista de horas ("tenho 9, 10 ou 11h"): ali ele é hora. */
+const INTRODUZ_HORA =
+  /\b(?:tenho|temos|tem|consigo|conseguimos|posso|podemos|pode|ser|seria|sao|fica|ficaria|ou|e|as|das|pelas|entre|horario|horarios|vaga|vagas|livre|livres|disponivel|disponiveis|opcao|opcoes|manha|tarde|noite|hoje|amanha|encaixar|marcar|agendar|reservar|oferecer|sugiro)$/;
+
+/**
+ * Oração que fala de outra coisa, não da oferta: a rotina do lead ("Como você sai do trabalho às 14h"), uma
+ * consulta passada ("Sua consulta anterior foi às 9h"), um horário que já passou.
+ */
+const CONTEXTO =
+  /\b(?:voce|vc)\s+(?:(?:ja|so|sempre|normalmente|geralmente)\s+)?(?:sai|sair|saia|chega|chegar|trabalha|trabalhar|termina|terminar|estuda|estudar|disse|falou|mencionou|comentou|pediu|tinha|estava|marcou|agendou)\b|\b(?:anterior|passad[ao]|passou|foi|era|eram|estava)\b/;
 
 // ─── Hora que esta leitura não lê ──────────────────────────────────────────────────────────────────────
 
@@ -376,7 +430,7 @@ const FUNCIONAMENTO =
  * "às duas" (hora) de "as duas" (artigo, "quer fazer as duas?"). O que vem depois também tem de ser de hora
  * — "responda às duas perguntas" não é.
  */
-const POR_EXTENSO = String.raw`[àá]s\s+(?:duas|tr[eê]s|quatro|cinco|seis|sete|oito|nove|dez|onze|doze)|[àá]\s+uma`;
+const POR_EXTENSO = String.raw`[àá]s\s+(?:duas|tr[eê]s|quatro|cinco|seis|sete|oito|nove|dez|onze|doze|treze|quatorze|catorze|quinze|dezesseis|dezessete|dezoito|dezenove|vinte(?:\s+e\s+(?:uma|duas|tr[eê]s))?)|[àá]\s+uma`;
 const DEPOIS_DE_HORA = [
   String.raw`$|[.,;:!?)\n]`,
   String.raw`(?:horas?|hrs?|h|e|ou)(?!\p{L})`,
@@ -490,11 +544,17 @@ function diasDaSemana(t: string): { mencoes: Mencao[]; segundaIncerta: boolean }
     const fim = ini + m[0].length;
     if (!m[2] && nome !== 'terca' && nome !== 'sabado' && nome !== 'domingo') {
       // "segunda opção", "quinta vez": o ordinal (segunda, quarta, quinta e sexta também são ordinais).
-      if (/^\s+(?:opcao|opcoes|alternativas?|vez|vezes|sugestao|possibilidade|data|hora|horario|chance)\b/.test(t.slice(fim))) continue;
+      if (
+        /^\s+(?:opcao|opcoes|alternativas?|vez|vezes|sugestao|possibilidade|data|hora|horario|chance|sessao|sessoes|consultas?|etapas?|parcelas?|aplicac(?:ao|oes)|doses?|fase|visita|tentativa|parte)\b/.test(t.slice(fim))
+      ) {
+        continue;
+      }
       // "a segunda às 11h30": com o artigo "a" (não "na", "da", "nesta"), é a segunda opção — salvo em
       // "de sexta a segunda", que é faixa de dias.
       // "para a segunda", "pra a segunda", "até a segunda" são o dia.
       const antes = t.slice(0, ini);
+      // "sua segunda", "seu quinto": com possessivo é ordinal.
+      if (/\b(?:sua|seu|suas|seus|minha|meu|nossa|nosso|tua|teu)\s+$/.test(antes)) continue;
       if (
         nome === 'segunda' &&
         /(?:^|[^\p{L}\d])a\s+$/u.test(antes) &&
@@ -541,7 +601,9 @@ function juntarDias(t: string, mencoes: Mencao[]): Dia[] {
   return dias;
 }
 
-const COORDENA = /^[\s)\]]*(?:,|\/|,?\s*(?:e|ou)\b)\s*(?:(?:n|d)?[ao]s?\s+|em\s+)?[\s([]*$/;
+const COORDENA = /^[\s)\]]*(?:,|\/|,?\s*(?:e|ou)\b(?:\s+tambem\b)?|\s+quanto\b)\s*(?:(?:n|d)?[ao]s?\s+|em\s+)?[\s([]*$/;
+const DIA_COORDENADO =
+  /\bdias?\s+\d{1,2}[oº]?\s*(?:,|\be\b|\bou\b)\s*(?:o\s+|dia\s+)?\d{1,2}(?![\d:h])|(?<![\d/:])\d{1,2}[oº]?\s*(?:,|\be\b|\bou\b)\s*(?:o\s+|dia\s+)?\d{1,2}\/\d{1,2}/;
 const FAIXA_COM_A = /^[\s)\]]*(?:a|ate)\s+(?:[ao]\s+)?[\s([]*$/;
 const FAIXA_COM_E = /^[\s)\]]*e\s+(?:[ao]\s+)?[\s([]*$/;
 
@@ -686,6 +748,13 @@ function ler(horarios: readonly HorarioDaOferta[], mensagem: string, tz: string,
     return FUNCIONAMENTO.test(t.slice(f.ini, f.fim));
   };
   const naoLida = horaNaoLida(mensagem, t, deFuncionamento);
+  // Oração: entre vírgula, ponto e vírgula, fim de frase ou de linha ("09:00" e "8.30" não cortam).
+  const cortes = [...t.matchAll(/[,;!?\n]|[.:](?!\d)/g)].map((m) => m.index!);
+  const oracaoDe = (pos: number): string => {
+    const ini = cortes.filter((c) => c < pos).pop();
+    const fim = cortes.find((c) => c >= pos);
+    return t.slice(ini === undefined ? 0 : ini + 1, fim ?? t.length);
+  };
 
   const datas = datasComPosicao(base);
   // O texto original nas posições do normalizado, só para ver a crase; se o tamanho muda, não se usa.
@@ -716,6 +785,46 @@ function ler(horarios: readonly HorarioDaOferta[], mensagem: string, tz: string,
       duvidar(`"entre … e ${hhmm(h.minutos)}" pode ser faixa ou duas opções, e ${hhmm(h.minutos)} está na oferta`);
     }
   }
+  // Hora com marca ("13h", "14:00") que a leitura pulou: se está na oferta, um `vistos` sem ela sairia pela metade.
+  for (const m of t.matchAll(/(?<![\p{L}\d])(\d{1,2})(?::(\d{2})|h(\d{2})?)(?!\d)/gu)) {
+    const p = m.index!;
+    if (Number(m[1]) > 23 || horas.some((h) => p >= h.ini && p < h.fim) || datas.some((d) => p >= d.ini && p < d.fim)) continue;
+    if (!deFuncionamento(p) && horasDaOferta.has(Number(m[1]) * 60 + Number(m[2] ?? m[3] ?? 0))) {
+      duvidar(`"${m[0]}" parece hora, mas esta leitura não a leu`);
+    }
+  }
+  // Número solto que abre lista depois de palavra que não introduz hora: "sala 10, 9h ou 11h", "sexta, 18, às 9h"
+  // (o 18 é o dia). Na oferta, pode ser um horário que o lead não viu.
+  for (const h of horas) {
+    if (!h.abreLista || h.papel !== 'oferta' || deFuncionamento(h.ini) || !horasDaOferta.has(h.minutos)) continue;
+    const antes = t.slice(0, h.ini).replace(/[\s,(]+$/, '');
+    if (antes === '' || /[\n.!?:;\-–—]$/.test(antes) || INTRODUZ_HORA.test(antes)) continue;
+    // Depois do dia da semana: "quinta 9 ou 10h" é hora; "sexta 18, 9h ou 10h", com a sexta da oferta no dia
+    // 18, é o dia.
+    const dia = new RegExp(String.raw`\b(${SEMANA_RE})(?:(?:\s*-\s*|\s+)feira)?$`).exec(antes);
+    const numero = Number(/\d+/.exec(t.slice(h.ini, h.fim))?.[0]);
+    if (dia && !vagas.some((v) => v.semana === SEMANA.indexOf(dia[1]) && v.dia === numero)) continue;
+    duvidar(`o número "${t.slice(h.ini, h.fim)}" abre uma lista de horas, mas pode não ser hora`);
+  }
+  // "entre X e Y" com verbo de escolha foi lido como duas opções. Depois de "algo", "algum", "período" — ou com
+  // só uma das pontas na oferta — é pergunta de janela ("Qual o melhor horário amanhã entre 8h e 12h?").
+  for (const h of horas) {
+    const e = h.entreDeEscolha;
+    if (!e || e.a !== h || deFuncionamento(h.ini)) continue;
+    const naOferta = [e.a, e.b].filter((x) => horasDaOferta.has(x.minutos)).length;
+    if (naOferta > 0 && (e.janela || naOferta === 1)) {
+      duvidar(`"entre ${hhmm(e.a.minutos)} e ${hhmm(e.b.minutos)}" pode ser uma janela, não duas opções`);
+    }
+  }
+  // Faixa curta lida como o horário do começo ("das 14h às 16h" → 14:00): com outro horário da oferta dentro
+  // dela, o lead pode ter lido os dois. (O fim na oferta não conta: "das 8h às 10h" com 10h é a vaga seguinte.)
+  for (const b of horas) {
+    const a = b.inicioDaFaixa;
+    if (!a || a.papel !== 'oferta' || deFuncionamento(a.ini)) continue;
+    if ([...horasDaOferta].some((m) => m > a.minutos && m < b.minutos)) {
+      duvidar(`a faixa ${hhmm(a.minutos)}–${hhmm(b.minutos)} cobre outro horário da oferta`);
+    }
+  }
   const ofertas = horas.filter((h) => h.papel === 'oferta' && !deFuncionamento(h.ini));
   const emAberto = horas.some((h) => (h.papel === 'qualificador' || h.papel === 'janela') && !deFuncionamento(h.ini));
   // Horário da oferta sem data válida: a hora da mensagem pode ser ele, e não há como conferir.
@@ -724,6 +833,9 @@ function ler(horarios: readonly HorarioDaOferta[], mensagem: string, tz: string,
   if (ofertas.length > 0 && datas.length > 0 && !mesmasDatasDoVerificador(mensagem, datas)) {
     duvidar('as datas lidas na mensagem não são as mesmas do verificador de data');
   }
+  // "dias 18 e 21/12", "dia 18 ou 21", "18 ou 21/12": o número coordenado com a data também é dia, mas esta
+  // leitura não o lê — a hora iria só para a data escrita inteira.
+  if (ofertas.length > 0 && DIA_COORDENADO.test(t)) duvidar('a mensagem coordena um dia escrito só com o número');
 
   // Dias citados fora das frases de funcionamento ("atendemos de segunda a sábado" não diz o dia da hora).
   const semana = diasDaSemana(t);
@@ -874,7 +986,27 @@ function ler(horarios: readonly HorarioDaOferta[], mensagem: string, tz: string,
       duvidar(`os dias citados com ${hhmm(h.minutos)} servem a horas antes e depois deles`);
       continue;
     }
+    if (CONTEXTO.test(oracaoDe(h.ini))) {
+      duvidar(`${hhmm(h.minutos)} está numa oração sobre outra coisa (a rotina do lead, uma consulta passada)`);
+      continue;
+    }
     for (const v of r.vagas) if (!vistas.includes(v)) vistas.push(v);
+  }
+
+  // Dia citado que nenhuma hora pegou, com horário da oferta numa hora lida, e sem nenhum horário visto: a
+  // ligação hora → dia perdeu esse dia ("Tenho sexta (18) e segunda (21) às 9h" ficaria só com a segunda). Dia
+  // ligado a uma hora ("Às 15h não tenho na quinta") não está perdido.
+  if (!duvida && vistas.length > 0) {
+    const minutosLidos = new Set(ofertas.map((h) => h.minutos).filter((m) => horasDaOferta.has(m)));
+    const ligados = new Set<Grupo | null>([...ligacao.values(), ...alternativa.values()]);
+    for (const d of dias) {
+      if (ligados.has(grupoDe(d))) continue;
+      const naOferta = vagas.some((v) => minutosLidos.has(v.minutos) && casaDia(d, v, hoje) === 'sim');
+      if (naOferta && !vistas.some((v) => casaDia(d, v, hoje) === 'sim')) {
+        duvidar(`"${t.slice(d.ini, d.fim).trim()}" tem horário da oferta numa hora da mensagem, mas ficou sem horário visto`);
+        break;
+      }
+    }
   }
 
   if (duvida) return incerto(duvida);

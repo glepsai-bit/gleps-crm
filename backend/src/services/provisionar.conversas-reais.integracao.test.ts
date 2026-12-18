@@ -25,6 +25,7 @@ import { createTestApp } from '../test/app';
 import { flowService } from './flow.service';
 import { criarEtapasFixas } from './tag.service';
 import type { FlowGraph } from './flow/types';
+import { semTelefone } from './provisionar/conversas-reais';
 
 const app = createTestApp();
 const ROTA = '/api/admin/provisionar';
@@ -913,5 +914,16 @@ describe('GET /admin/provisionar/agente/:agentId/conversas — o que está grava
     const anoZero = await ler(c.agente.id, '?ate=0000-01-03T00:00:00Z');
     expect(anoZero.status).toBe(200);
     expect(anoZero.body.data).toMatchObject({ de: '0000-01-01T00:00:00.000Z', ate: '0000-01-03T00:00:00.000Z', conversas: [] });
+  });
+});
+
+describe('avaliação de 17/12 — o telefone sai mascarado em qualquer formato', () => {
+  it('com espaço, traço, parênteses, JID do WhatsApp e colado a um nome; UUID, data e hora ficam', () => {
+    for (const t of ['+55 (11) 98888-7777', '55 11 98888 7777', '(11) 98888-7777', '988887777', '5511988887777@s.whatsapp.net', '5511988887777-1612345678@g.us']) {
+      expect(semTelefone(`contato ${t} falhou`), t).toBe('contato [número omitido] falhou');
+    }
+    expect(semTelefone('tel_5511988887777')).toBe('tel_[número omitido]');
+    const id = '123e4567-e89b-12d3-a456-426614174000 em 2026-12-17T10:00:00.000Z, R$ 1.234,56 às 14:00 de 17/12/2026';
+    expect(semTelefone(id)).toBe(id);
   });
 });

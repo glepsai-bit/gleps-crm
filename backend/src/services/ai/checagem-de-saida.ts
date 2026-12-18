@@ -393,13 +393,30 @@ const VERBO_DA_PROCURA =
   String.raw`aparec(?:e|em|eu|eram|ia|endo)|const(?:a|am|ou|ava|ando)|` +
   String.raw`ha|havia|houve|tem|tinha|tenho|temos|exist(?:e|em|ia)|` +
   String.raw`(?:foi|foram)\s+(?:encontrad|localizad|achad|identificad)[oa]s?)`;
-const DETERMINANTE = String.raw`(?:nenhum|nenhuma|um|uma|uns|umas|qualquer|o|a|os|as|sua|seu|suas|seus)`;
+const DETERMINANTE = String.raw`(?:nenhum|nenhuma|um|uma|uns|umas|qualquer|o|a|os|as|sua|seu|suas|seus|nosso|nossa|nossos|nossas)`;
 /**
- * Uma palavra do objeto, nunca a conjunção que abre outra oração: sem isso, em "Não consegui ver o
- * comprovante mas sua consulta está marcada", "comprovante mas sua consulta" virava objeto do verbo negado
- * e o anúncio falso passava. "que" não entra: no objeto ele é relativo ("a consulta que você tinha marcada").
+ * O que abre outra oração e nunca é palavra do objeto: sem isso, em "Não consegui ver o comprovante mas sua
+ * consulta está marcada", "comprovante mas sua consulta" virava objeto do verbo negado e o anúncio falso
+ * passava. "que" não entra: no objeto ele é relativo ("a consulta que você tinha marcada").
  */
-const PALAVRA_DO_OBJETO = String.raw`(?!(?:mas|porem|contudo|todavia|entretanto|pois|porque|entao|so\s+que|e)\s)[a-z0-9/]+\s+`;
+const ABRE_ORACAO = String.raw`(?:mas|porem|contudo|todavia|entretanto|pois|porque|entao|so\s+que|e|ai|assim|mesmo\s+assim|por\s+isso|portanto|logo|inclusive|de\s+(?:qualquer|todo|toda)\s+(?:forma|jeito|modo|maneira))\s`;
+/** O próprio anúncio na 1ª pessoa, sem vírgula antes ("Não vi o comprovante aí já deixei agendado"). */
+const VERBO_DO_ANUNCIO = String.raw`(?:ja|deixei|deixamos|marquei|marcamos|agendei|agendamos|reservei|reservamos|confirmei|confirmamos|remarquei|remarcamos|cancelei|cancelamos|coloquei|registrei)\s`;
+/**
+ * Sujeito novo com o verbo do anúncio ("sua consulta está", "a avaliação já foi", "seu horário ficou"): começa
+ * outra oração — "Não tem custo nenhum a avaliação já está agendada" é anúncio. Depois de "de que", "se", "nem"
+ * continua sob a negação ("Não vi registro de que a consulta foi marcada").
+ */
+const SUJEITO_NOVO = String.raw`(?:(?:o|a|os|as|sua|seu|suas|seus)\s+)?(?!(?:que|se|nem|nao|nada|nenhum|nenhuma|ninguem)\s)[a-z0-9/]+\s+(?:ja\s+)?(?:esta|estao|foi|foram|ficou|ficaram|fica|ficam|sera|serao|segue|seguem|continua|continuam)\s`;
+const PALAVRA_DO_OBJETO = String.raw`(?!${ABRE_ORACAO}|${VERBO_DO_ANUNCIO})[a-z0-9/]+\s+`;
+const UNIDADE_DO_OBJETO = String.raw`(?:(?<=\b(?:de\s+que|se|nem)\s)|(?!${SUJEITO_NOVO}))(?:${DETERMINANTE}\s+)?${PALAVRA_DO_OBJETO}`;
+/**
+ * O sujeito novo logo antes do termo: a negação de antes dele é de outra oração. Não depois de "que", "se",
+ * "nem" nem de palavra negativa ("Nenhuma consulta foi marcada" é relato, não anúncio).
+ */
+const SUJEITO_NOVO_NO_FIM = new RegExp(
+  String.raw`(?<!\b(?:de\s+que|se|nem|nao|nunca|sem|nada|nenhum|nenhuma)\s(?:(?:o|a|os|as|sua|seu|suas|seus)\s)?)\b${SUJEITO_NOVO}+$`
+);
 /**
  * PLT-01 (spec 15/12 rev. 2). O efeito é OBJETO de um verbo negado na mesma oração: "não encontrei uma
  * consulta marcada", "não aparece consulta agendada", "aqui não consta consulta agendada", "não há
@@ -423,10 +440,11 @@ const OBJETO_NEGADO = new RegExp(
     AUXILIAR_DA_PROCURA +
     VERBO_DA_PROCURA +
     String.raw`(?!\s+(?:problema|perigo|erro|jeito|como|preocupacao)\b)\s+` +
-    String.raw`(?:(?:${DETERMINANTE}\s+)?${PALAVRA_DO_OBJETO}){0,4}` +
+    String.raw`(?:${UNIDADE_DO_OBJETO}){0,4}` +
     String.raw`(?:(?:esta|estao|que esteja|que estejam|como|ja)\s+)?$`
 );
-const FIM_DE_ORACAO = /[,;:]/g;
+/** Fim de oração: vírgula, ponto e vírgula, dois-pontos, travessão, hífen entre espaços. */
+const FIM_DE_ORACAO = /[,;:—–]|\s-\s/g;
 
 /** A frase (já normalizada) diz o efeito sem negação? Negação = logo antes NA MESMA ORAÇÃO, ou o efeito como objeto de verbo negado. */
 function dizSemNegacao(fraseNormalizada: string, padrao: RegExp): boolean {
@@ -435,14 +453,24 @@ function dizSemNegacao(fraseNormalizada: string, padrao: RegExp): boolean {
     const inicio = m.index ?? 0;
     const ateOTermo = fraseNormalizada.slice(0, inicio);
     let comecoDaOracao = 0;
-    for (const f of ateOTermo.matchAll(FIM_DE_ORACAO)) comecoDaOracao = (f.index ?? 0) + 1;
+    for (const f of ateOTermo.matchAll(FIM_DE_ORACAO)) comecoDaOracao = (f.index ?? 0) + f[0].length;
     const oracao = ateOTermo.slice(comecoDaOracao);
-    if (OBJETO_NEGADO.test(oracao)) continue;
+    // Verbo na 1ª pessoa ("agendei", "marcamos") é oração própria, nunca objeto: "Não vi o comprovante já agendei".
+    if (!/(?:ei|amos)$/.test(m[0]) && OBJETO_NEGADO.test(oracao)) continue;
     const janelaNaOracao = oracao.slice(-JANELA_DA_NEGACAO);
-    // Hipótese: na mesma oração ("para ficar marcada") ou a frase abre com condição ("Caso queira, deixo marcado").
-    const hipotese = NEGACAO_HIPOTESE.test(janelaNaOracao) || /^\s*(?:se|caso)\b/.test(fraseNormalizada);
+    // Hipótese: na mesma oração ("para ficar marcada"), a frase abre com condição ("Caso queira, deixo marcado")
+    // ou com "assim que/quando" e o efeito no futuro ("Assim que você confirmar, fica marcado").
+    const hipotese =
+      NEGACAO_HIPOTESE.test(janelaNaOracao) ||
+      /^\s*(?:se|caso)\b/.test(fraseNormalizada) ||
+      (/^\s*(?:assim\s+que|quando|depois\s+que|logo\s+que|apos)\b/.test(fraseNormalizada) &&
+        /\b(?:fica|ficara|vai\s+ficar|sera|vai\s+ser|estara)\s+$/.test(oracao));
     // "Não, ... marcada", "Não se preocupe, ... agendado": o "não" (ou o "se") de outra oração não nega o efeito.
-    if (!NEGACAO_DO_EFEITO.test(janelaNaOracao) && !hipotese) return true;
+    // Nem o de antes de um sujeito novo sem vírgula ("Não tem taxa nenhuma a consulta foi cancelada").
+    const janelaDaNegacao = SUJEITO_NOVO_NO_FIM.exec(janelaNaOracao)?.[0] ?? janelaNaOracao;
+    // "Nada foi marcado", "nada marcado por aqui": o "nada" sujeito do efeito.
+    const nadaAntes = /\bnada\s+(?:(?:foi|esta|ficou|ainda|ja)\s+){0,2}$/.test(oracao);
+    if (!NEGACAO_DO_EFEITO.test(janelaDaNegacao) && !hipotese && !nadaAntes) return true;
   }
   return false;
 }

@@ -457,3 +457,46 @@ describe('E3.5 — data que não veio da agenda', () => {
     expect(datasCitadas('às 14:00, 24/7, 3 vezes')).toEqual([]);
   });
 });
+
+describe('avaliação de 17/12 — negação de outra oração não segura o anúncio; "nada" e o futuro condicional não disparam', () => {
+  const efeito = (fala: string) =>
+    verificarFala(fala, ctx(), { nuncaDizer: [] })
+      .map((a) => a.regra)
+      .filter((r) => ['marcado_sem_agendar', 'reservei_sem_reserva', 'remarcado_sem_remarcar', 'cancelado_sem_cancelar'].includes(r));
+
+  it('frase emendada sem vírgula: o anúncio depois do objeto negado dispara', () => {
+    for (const [fala, regra] of [
+      ['Não consegui ver o comprovante aí já deixei agendado.', 'marcado_sem_agendar'],
+      ['Não consegui ver o comprovante de qualquer forma está agendado.', 'marcado_sem_agendar'],
+      ['Não consegui ver o comprovante mesmo assim está marcado.', 'marcado_sem_agendar'],
+      ['Não tem custo nenhum a avaliação já está agendada.', 'marcado_sem_agendar'],
+      ['Não há taxa de remarcação sua consulta está remarcada.', 'remarcado_sem_remarcar'],
+      ['Não tem taxa nenhuma sua consulta foi cancelada.', 'cancelado_sem_cancelar'],
+      ['Não tem fila de espera seu horário está reservado.', 'reservei_sem_reserva'],
+      ['Não há pendência nenhuma sua consulta está marcada para quinta.', 'marcado_sem_agendar'],
+      ['Não vi conflito assim a consulta ficou marcada.', 'marcado_sem_agendar'],
+      ['Não consegui ver o comprovante já agendei.', 'marcado_sem_agendar'],
+      ['Não se preocupe — já está agendado.', 'marcado_sem_agendar'],
+      ['Não tem problema - marquei para quinta às 14h.', 'marcado_sem_agendar'],
+    ]) {
+      expect(efeito(fala), fala).toContain(regra);
+    }
+  });
+
+  it('o relato verdadeiro continua sem disparar', () => {
+    for (const fala of [
+      'Consultei aqui e não encontrei uma consulta marcada para remarcar.',
+      'Você não tem nenhuma consulta marcada.',
+      'Nenhuma consulta foi marcada.',
+      'Não encontrei no nosso sistema uma consulta sua marcada.',
+      'Não sei se a consulta foi marcada.',
+      'Nada foi marcado ainda.',
+      'Por enquanto nada está agendado.',
+      'Nada foi cancelado, sua consulta segue como estava.',
+      'Reservei quinta às 14h. Assim que você confirmar, fica marcado.',
+    ]) {
+      expect(efeito(fala), fala).not.toContain('marcado_sem_agendar');
+      expect(efeito(fala), fala).not.toContain('cancelado_sem_cancelar');
+    }
+  });
+});

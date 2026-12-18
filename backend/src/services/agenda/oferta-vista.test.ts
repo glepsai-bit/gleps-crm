@@ -468,3 +468,73 @@ describe('retorno da revisão: mensagens comuns de agente que liam errado', () =
     expect(ler(o, 'Na quinta, prefere às 2?').tipo).toBe('incerto');
   });
 });
+
+describe('avaliação de 17/12: na dúvida, a lista inteira — nunca um vistos sem um horário visto ou com hora a mais', () => {
+  const seg = (hm: string) => `2026-12-21T${hm}`;
+  const ter22 = (hm: string) => `2026-12-22T${hm}`;
+
+  it('dia citado que a ligação hora → dia perderia → incerto; "tanto… quanto", "e também" agrupam', () => {
+    const b = oferta(sex('09:00'), seg('09:00'), ter22('14:00'));
+    for (const msg of [
+      'Tenho sexta (18) e segunda (21) às 9h.',
+      'Tenho dia 18 ou 21 às 9h.',
+      'Tenho 18 ou 21/12 às 9h.',
+      'Tenho nos dias 18 e 21/12 às 9h, ou dia 22/12 às 14h.',
+    ]) {
+      expect(ler(b, msg).tipo, msg).toBe('incerto');
+    }
+    expect(ler(oferta(sex('09:00'), sex('14:00'), seg('09:00')), 'Sexta: 09:00 - 14:00\nSegunda: 09:00').tipo).toBe('incerto');
+    expect(vistos(ler(b, 'Tenho às 9h tanto na sexta quanto na segunda.'))).toEqual(['1:sex 09:00', '2:seg 09:00']);
+    expect(vistos(ler(b, 'Tenho 9h na sexta e também na segunda.'))).toEqual(['1:sex 09:00', '2:seg 09:00']);
+    // Dia ligado a uma hora fora da oferta não está perdido.
+    expect(vistos(ler(b, 'Às 15h não tenho na segunda, mas tenho sexta às 9h.'))).toEqual(['1:sex 09:00']);
+  });
+
+  it('hora de contexto que está na oferta (expediente, rotina do lead, consulta passada) → incerto', () => {
+    const k = oferta(sex('09:00'), sex('14:00'));
+    for (const msg of [
+      'A clínica abre às 9h. Na sexta tenho às 14h.',
+      'Como você sai do trabalho às 14h, que tal sexta às 9h?',
+      'Sua consulta anterior foi às 9h, né? Desta vez tenho sexta às 14h.',
+    ]) {
+      expect(ler(k, msg).tipo, msg).toBe('incerto');
+    }
+  });
+
+  it('duração e contagem não são hora; número solto depois de substantivo abrindo lista → incerto', () => {
+    const m = oferta(sex('09:00'), sex('10:00'), sex('11:00'));
+    for (const msg of [
+      'O pacote inclui as 10 aplicações e o retorno.',
+      'São 10 horas de curso no total.',
+      'O curso tem carga horária de 10h.',
+      'O pacote tem de 9 a 11 horas de aula.',
+      'Para o exame é necessário jejum de 9 horas.',
+    ]) {
+      expect(ler(m, msg), msg).toEqual({ tipo: 'sem_horario' });
+    }
+    expect(ler(m, 'Estamos na sala 10, 9h ou 11h na sexta?').tipo).toBe('incerto');
+    expect(ler(oferta(sex('09:00'), sex('10:00'), sex('18:00')), 'Tenho sexta, 18, às 9h ou 10h.').tipo).toBe('incerto');
+  });
+
+  it('"entre X e Y" que pergunta janela, e faixa com outro horário da oferta dentro → incerto', () => {
+    expect(ler(oferta(sex('08:00'), sex('11:30'), sex('13:00')), 'Qual o melhor horário para você na sexta entre 8h e 12h?').tipo).toBe('incerto');
+    const m = oferta(sex('09:00'), sex('10:00'), sex('11:00'));
+    expect(ler(m, 'Na sexta, prefere algo entre 9h e 11h?').tipo).toBe('incerto');
+    expect(vistos(ler(m, 'Na sexta você pode escolher entre 9h e 11h.'))).toEqual(['1:sex 09:00', '2:sex 11:00']);
+    expect(ler(oferta(sex('14:00'), sex('15:00'), sex('16:00')), 'Tenho sexta das 14h às 16h.').tipo).toBe('incerto');
+  });
+
+  it('hora com marca colada por barra ou vírgula entra na lista; "sua segunda sessão" é ordinal', () => {
+    const a = oferta(sex('08:00'), sex('11:30'), sex('13:00'));
+    const todas = ['1:sex 08:00', '2:sex 11:30', '3:sex 13:00'];
+    expect(vistos(ler(a, 'Sexta: 8h/11h30/13h'))).toEqual(todas);
+    expect(vistos(ler(a, 'Sexta: 8h,11h30,13h'))).toEqual(todas);
+    // Número solto depois do dia da semana: hora, salvo se é a data daquele dia na oferta.
+    expect(vistos(ler(oferta(qui('09:00'), qui('10:00'), qui('16:00')), 'Tenho quinta 9 ou 10h.'))).toEqual(['1:qui 09:00', '2:qui 10:00']);
+    expect(ler(oferta(qui('15:00'), qui('16:00')), 'Na quinta, às quinze horas.').tipo).toBe('incerto');
+    expect(vistos(ler(oferta(sex('09:00'), ter22('14:00'), seg('09:00')), 'Para a sua segunda sessão, tenho sexta às 9h ou terça às 14h.'))).toEqual([
+      '1:sex 09:00',
+      '2:ter22 14:00',
+    ]);
+  });
+});

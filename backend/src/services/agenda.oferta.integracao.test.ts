@@ -262,6 +262,23 @@ describe('E2.6 — troca de horário com reserva pendente', () => {
     expect(await t.chamar('agendar')).toContain(`Marcado: ${ofertaA[1].rotulo}`);
   });
 
+  it('item 5: a mensagem que mostra só as alternativas não tira a reserva da oferta — o "mantém" do lead marca a reserva', async () => {
+    const c = await cenario();
+    const conv = await c.conversa();
+    const t = await turno(c, conv);
+    const lugar = { accountId: c.account.id, conversationId: conv.id, chaveDeSombra: null, shadow: false };
+    const ofertaA = linhas(await t.chamar('consultar_horarios', { servico: 'Consulta', dia: diaDaquiA(3) }));
+    await t.chamar('reservar', { opcao: 2 });
+    const antes = await agendaService.ofertaDaConversa(lugar);
+    const nova = linhas(await t.chamar('consultar_horarios', { servico: 'Consulta', dia: diaDaquiA(3) }));
+    const consultada = (await agendaService.ofertaDaConversa(lugar))!;
+    const outra = nova.find((o) => o.rotulo !== ofertaA[1].rotulo)!;
+
+    const r = await agendaService.fecharOfertaDoTurno({ lugar, tz: TZ, antes, consultada }, `Tenho também ${outra.rotulo}. Prefere trocar?`, 'consultada');
+    expect(r.leitura).toMatchObject({ tipo: 'incerto' });
+    expect(await t.chamar('agendar')).toContain(`Marcado: ${ofertaA[1].rotulo}`);
+  });
+
   it('sem consulta depois da reserva, nada muda (o caminho normal)', async () => {
     const c = await cenario();
     const conv = await c.conversa();

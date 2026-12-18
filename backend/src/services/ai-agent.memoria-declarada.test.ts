@@ -39,6 +39,7 @@ import {
   lerCamposDeMemoria,
   validarCamposDeMemoria,
   definicaoDoLembrarDeclarado,
+  valorDeMemoriaVazio,
   type CampoDeMemoria,
 } from './ai/memoria-declarada';
 
@@ -306,6 +307,57 @@ describe('a ficha no prompt', () => {
 // ============================================
 // VALIDAÇÃO — o que o admin pode declarar
 // ============================================
+
+describe('avaliação de 17/12 — lixo na memória', () => {
+  beforeEach(() => {
+    prismaMock.aiAgent.findFirst.mockResolvedValue(agente({ memoryFields: CAMPOS }));
+  });
+
+  it('valor que não diz nada, gravado antes do filtro, aparece na ficha como buraco', async () => {
+    await aiAgentService.run({
+      accountId: ACC,
+      agentId: 'ag-1',
+      userMessage: 'oi',
+      memory: { faturamento_mensal: 'Não informado na conversa', decisor: { v: 'Aguardando resposta', por: 'x', em: 'y' } },
+      session: { objecao_atual: 'Não informado (lead não respondeu)' },
+    });
+    const s = systemDe();
+    expect(s).toContain('faturamento_mensal: (ainda não sei)');
+    expect(s).toContain('decisor: (ainda não sei)');
+    expect(s).toContain('objecao_atual: (ainda não sei)');
+  });
+
+  it('as formas que escapavam são recusadas; resposta de verdade, não', () => {
+    for (const v of [
+      'Não informado na conversa',
+      'Não mencionado na conversa',
+      'Não informado (lead não respondeu)',
+      'Não informado - lead não respondeu',
+      'Não informado, perguntar depois',
+      'Informação não fornecida',
+      'Não consta',
+      'Aguardando resposta',
+      'Não perguntei',
+      'Não coletado',
+      'Não registrado',
+      'Não preenchido',
+      'TBD',
+      'unknown',
+      'not informed',
+      'N.A.',
+      'em branco',
+      'NaN',
+      'Não sabemos',
+      'Desconhecido(a)',
+      'Sem resposta do lead',
+    ]) {
+      expect(valorDeMemoriaVazio(v), v).toBe(true);
+    }
+    for (const v of ['Não quis informar', 'Não sei, talvez à tarde', 'não tem convênio', 'Indisponível', 'pendente', 'N/A no plano dela é coparticipação']) {
+      expect(valorDeMemoriaVazio(v), v).toBe(false);
+    }
+  });
+});
 
 describe('validação dos campos declarados', () => {
   it('aceita o bem formado', () => {
