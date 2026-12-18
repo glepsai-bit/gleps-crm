@@ -49,6 +49,10 @@ const agentCreateSchema = z.object({
       // mas devolve o que leu: sem o campo aqui, salvar o agente pela tela
       // desligaria a trava em silêncio.
       exigirReserva: z.boolean().optional(),
+      // Correções 17/12 — feriados e bloqueios (vêm do spec). Mesma razão do exigirReserva: sem os
+      // campos aqui, salvar pela tela apagaria os bloqueios em silêncio. As regras, no service.
+      feriadosNacionais: z.boolean().optional(),
+      bloqueios: z.array(z.record(z.unknown())).max(100).optional(),
     })
     .optional()
     .nullable(),

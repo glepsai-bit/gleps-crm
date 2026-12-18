@@ -659,3 +659,35 @@ describe('chave reservada ao atendimento é recusada', () => {
     expect(prismaMock.contact.update).not.toHaveBeenCalled();
   });
 });
+
+describe('correções 17/12 (item 4) — lembrar', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('recusa valor que CONTENHA "não especificado", "não informado" ou "a definir" em qualquer parte', () => {
+    for (const v of ['Manhã, horário não especificado', 'Convênio não informado pelo lead', 'Data a definir', 'Plano: NÃO INFORMADA', 'Horários não especificados']) {
+      expect(valorDeMemoriaVazio(v), v).toBe(true);
+    }
+    for (const v of ['Não quis informar', 'Unimed', 'quer definir a data depois do exame']) {
+      expect(valorDeMemoriaVazio(v), v).toBe(false);
+    }
+  });
+
+  it('valor idêntico ao guardado (acento, maiúscula e ponto final à parte) não é gravado de novo', async () => {
+    prismaMock.contact.findFirst.mockResolvedValue({ customAttributes: { queixa: { v: 'Dor no joelho', por: 'Lia', em: '2026-12-17T10:00:00Z' } } });
+    const igual = await AVAILABLE_TOOLS.lembrar.execute(
+      { campo: 'queixa', valor: 'dor no joelho.' },
+      { accountId: ACC, agent: agente() as never, contactId: 'contato-1' }
+    );
+    expect(igual).toBe('Já estava guardado (nada mudou): queixa = dor no joelho.');
+    expect(prismaMock.contact.update).not.toHaveBeenCalled();
+
+    const diferente = await AVAILABLE_TOOLS.lembrar.execute(
+      { campo: 'queixa', valor: 'Dor no joelho direito' },
+      { accountId: ACC, agent: agente() as never, contactId: 'contato-1' }
+    );
+    expect(diferente).toContain('Guardado: queixa = Dor no joelho direito');
+    expect(prismaMock.contact.update).toHaveBeenCalledTimes(1);
+  });
+});

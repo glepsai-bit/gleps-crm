@@ -134,9 +134,17 @@ function secaoIdentidade(spec: SpecV1): string {
   } else {
     linhas.push('Apresente-se pelo nome na primeira mensagem de uma conversa nova; depois não repita.');
   }
-  linhas.push(
-    'Não se declare "virtual", "assistente de IA" ou "robô" por conta própria. Se perguntarem se é uma pessoa ou uma IA, confirme com naturalidade que é a assistente de IA da equipe e siga ajudando. Nunca diga que é humano.'
-  );
+  if (spec.politicas?.ia?.modo === 'declarar') {
+    // Correções 17/12 (item 3): clínica médica precisa declarar (Resolução CFM 2.454/2026). O verificador
+    // confere a primeira resposta (`ia_nao_declarada`).
+    linhas.push(
+      `Na primeira mensagem de toda conversa — inclusive em urgência e quando for passar para a equipe — diga que você é a assistente virtual de ${negocio.nome} (por exemplo: "Aqui é ${agente.nome}, assistente virtual de ${negocio.nome}"). Se perguntarem se é uma pessoa ou uma IA, confirme que é uma IA e siga ajudando. Nunca diga que é humano.`
+    );
+  } else {
+    linhas.push(
+      'Não se declare "virtual", "assistente de IA" ou "robô" por conta própria. Se perguntarem se é uma pessoa ou uma IA, confirme com naturalidade que é a assistente de IA da equipe e siga ajudando. Nunca diga que é humano.'
+    );
+  }
   return `IDENTIDADE\n\n${linhas.join('\n')}`;
 }
 
@@ -452,7 +460,7 @@ function secaoFormato(): string {
     'FORMATO DA RESPOSTA\n\n' +
     'Responda sempre em JSON com estes campos, nesta ordem:\n' +
     '- intencao: o que a pessoa quer neste turno (agendar, duvida, preco, objecao, recusa, urgencia, saudacao ou outro).\n' +
-    '- rota: "respondeu" quando você atendeu; "humano" quando a conversa precisa de uma pessoa; "encerrou" quando a conversa acabou.\n' +
+    '- rota: "respondeu" quando você atendeu; "humano" quando a conversa precisa de uma pessoa; "encerrou" só quando a pessoa pede para parar, diz que não tem interesse ou teve tudo resolvido; "vou pensar" é "respondeu".\n' +
     '- motivo_transferencia: só com rota "humano" — obrigatório, a chave que diz por quê; nas outras rotas, null.\n' +
     '- motivo_encerramento: só com rota "encerrou" — pediu_parar, sem_interesse ou concluido; nas outras rotas, null.\n' +
     '- mensagem_de_resposta: o texto que vai para o lead. Com rota "humano", são as 1–2 frases de orientação enviadas antes da transferência.\n' +
@@ -535,7 +543,7 @@ export function schemaDeSaida(spec?: Pick<SpecV1, 'regras'>) {
         type: 'string',
         enum: [...ROTAS],
         description:
-          '"respondeu" = você atendeu; "humano" = precisa de uma pessoa da equipe; "encerrou" = a pessoa pediu para parar, não tem interesse ou a conversa terminou.',
+          '"respondeu" = você atendeu; "humano" = precisa de uma pessoa da equipe; "encerrou" = só quando a pessoa pede para parar, diz que não tem interesse ou teve tudo resolvido; "vou pensar" é "respondeu".',
       },
       motivo_transferencia: {
         type: ['string', 'null'],

@@ -104,7 +104,7 @@ export function mandouOpcao(v: unknown): boolean {
  * A recusa de uma opção que não resolve. Só dado e erro acionável.
  * `verbo`: "reservei" | "marquei".
  */
-export function recusaDeOpcao(verbo: 'reservei' | 'marquei', opcao: number | null, leitura: LeituraDaOferta, tz: string): string {
+export function recusaDeOpcao(verbo: 'reservei' | 'marquei' | 'remarquei', opcao: number | null, leitura: LeituraDaOferta, tz: string): string {
   const prefixo = `NÃO ${verbo}:`;
   if (leitura.situacao === 'nenhuma') {
     return `${prefixo} esta conversa não tem oferta de horários. Consulte os horários.`;

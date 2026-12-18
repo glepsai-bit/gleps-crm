@@ -467,3 +467,31 @@ describe('spec v1.2 no prompt (E5.1) e política de preço (E5.2)', () => {
     expect(comPreco({ modo: 'nunca' })).toContain('nunca cite valor em reais');
   });
 });
+
+describe('correções 17/12 — politicas.ia.modo e a linha do encerrou', () => {
+  it('item 3: sem o campo novo, o prompt é idêntico ao de "se_perguntarem" e mantém a linha de sempre', () => {
+    const sem = montarPrompt(validarSpec(SPEC_CLINICA));
+    const padrao = montarPrompt(validarSpec({ ...SPEC_CLINICA, politicas: { ia: { modo: 'se_perguntarem' } } }));
+    expect(padrao).toBe(sem);
+    expect(sem).toContain('Não se declare "virtual", "assistente de IA" ou "robô" por conta própria.');
+  });
+
+  it('item 3: "declarar" manda se declarar na primeira mensagem de toda conversa, urgência e transferência incluídas', () => {
+    const spec = validarSpec({ ...SPEC_CLINICA, politicas: { ia: { modo: 'declarar' } } });
+    const p = montarPrompt(spec);
+    expect(p).not.toContain('Não se declare');
+    expect(p).toContain('Na primeira mensagem de toda conversa — inclusive em urgência e quando for passar para a equipe — diga que você é a assistente virtual de');
+    expect(p).toContain(`"Aqui é ${spec.agente.nome}, assistente virtual de ${spec.negocio.nome}"`);
+  });
+
+  it('item 3: modo desconhecido é recusado no spec', () => {
+    expect(() => validarSpec({ ...SPEC_CLINICA, politicas: { ia: { modo: 'sempre' } } })).toThrow(/politicas\.ia\.modo precisa ser um de: se_perguntarem, declarar/);
+  });
+
+  it('item 4: "encerrou" só para parar, sem interesse ou tudo resolvido; "vou pensar" é "respondeu"', () => {
+    const p = montarPrompt(validarSpec(SPEC_CLINICA));
+    expect(p).toContain('"encerrou" só quando a pessoa pede para parar, diz que não tem interesse ou teve tudo resolvido; "vou pensar" é "respondeu".');
+    expect(p).not.toContain('"encerrou" quando a conversa acabou');
+    expect((schemaDeSaida() as { properties: { rota: { description: string } } }).properties.rota.description).toContain('"vou pensar" é "respondeu"');
+  });
+});

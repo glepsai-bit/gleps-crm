@@ -189,11 +189,27 @@ describe('selecionarHorarios', () => {
     expect(r.every((h) => Number(hora(h).slice(0, 2)) < 12)).toBe(true);
   });
 
-  it('horário desejado 15:00: o mais próximo de cada dia primeiro (rodadas), depois o segundo; saída cronológica', () => {
+  it('horário desejado 15:00: QUAIS entram vem das rodadas; a ORDEM é a da proximidade dentro de cada dia, dias em ordem', () => {
     const r = selecionarHorarios(todos, { tz: TZ, limite: 4, horarioDesejadoMinutos: 15 * 60, porDia: 2 });
-    // Rodada 1: 15:00 dos 3 dias; rodada 2: 14:30 do primeiro dia. Ordenado no tempo.
-    expect(r.map(hora)).toEqual(['14:30', '15:00', '15:00', '15:00']);
-    expect(r[0].inicio < r[1].inicio && r[1].inicio < r[2].inicio).toBe(true);
+    // Rodada 1: 15:00 dos 3 dias; rodada 2: 14:30 do primeiro dia. Correções 17/12 (item 1): a hora
+    // pedida é a opção 1 — o 15:00 do primeiro dia vem antes do 14:30 dele.
+    expect(r.map(hora)).toEqual(['15:00', '14:30', '15:00', '15:00']);
+    expect(r[0].inicio > r[1].inicio && r[1].inicio < r[2].inicio && r[2].inicio < r[3].inicio).toBe(true);
+  });
+
+  it('correções 17/12 (item 1): um dia, limite 8, pedido 09:30 livre — as 3 primeiras são 09:30, 09:00, 10:00', () => {
+    const r = selecionarHorarios(todos, { tz: TZ, limite: 8, horarioDesejadoMinutos: 9 * 60 + 30, porDia: 8, diasMaximos: 1 });
+    expect(r.slice(0, 3).map(hora)).toEqual(['09:30', '09:00', '10:00']);
+  });
+
+  it('correções 17/12 (item 2): calcularHorarios pula o dia fechado', () => {
+    // Quinta 01/10 e sexta 02/10 com expediente; a quinta fechada.
+    const p = { ...base, horarios: { '4': [{ inicio: '09:00', fim: '12:00' }], '5': [{ inicio: '09:00', fim: '12:00' }] } };
+    const dia = (h: { inicio: Date }) => rotuloDoHorario(h.inicio, TZ).slice(-14, -9);
+    const aberto = calcularHorarios({ ...p, diaFechado: () => false });
+    const fechado = calcularHorarios({ ...p, diaFechado: (d) => d === '2026-10-01' });
+    expect(new Set(aberto.map(dia))).toEqual(new Set(['01/10', '02/10']));
+    expect(new Set(fechado.map(dia))).toEqual(new Set(['02/10']));
   });
 
   it('sem pedido: 2 de manhã + 2 à tarde de cada um dos 3 próximos dias', () => {

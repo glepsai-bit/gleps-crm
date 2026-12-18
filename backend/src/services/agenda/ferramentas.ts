@@ -50,8 +50,9 @@ import {
   type HorarioDaOferta,
 } from './oferta';
 import { logger } from '../../utils/logger';
+import { lerBloqueios, validarBloqueios, type FechamentosDaAgenda } from './feriados';
 
-export interface AgendaDoAgente {
+export interface AgendaDoAgente extends FechamentosDaAgenda {
   ativo: boolean;
   profissionalIds: string[];
   produtoIds: string[];
@@ -146,6 +147,16 @@ export function lerAgendaDoAgente(raw: unknown): AgendaDoAgente | null {
     produtoIds: ids(o.produtoIds),
     // true/false gravados pelo provisionamento; sem o campo (agente antigo) = desligada.
     ...(typeof o.exigirReserva === 'boolean' ? { exigirReserva: o.exigirReserva } : {}),
+    ...lerFechamentos(o),
+  };
+}
+
+/** Correções 17/12: feriados (só `false` desliga) e bloqueios gravados no agente. */
+function lerFechamentos(o: Record<string, unknown>): FechamentosDaAgenda {
+  const bloqueios = lerBloqueios(o.bloqueios);
+  return {
+    ...(o.feriadosNacionais === false ? { feriadosNacionais: false } : {}),
+    ...(bloqueios.length > 0 ? { bloqueios } : {}),
   };
 }
 
@@ -177,6 +188,11 @@ export function validarAgendaDoAgente(raw: unknown): { agenda: AgendaDoAgente | 
   if (o.exigirReserva !== undefined && typeof o.exigirReserva !== 'boolean') {
     erros.push('agenda.exigirReserva precisa ser true ou false');
   }
+  if (o.feriadosNacionais !== undefined && typeof o.feriadosNacionais !== 'boolean') {
+    erros.push('agenda.feriadosNacionais precisa ser true ou false');
+  }
+  const { bloqueios, erros: errosDosBloqueios } = validarBloqueios(o.bloqueios);
+  erros.push(...errosDosBloqueios);
   if (erros.length > 0) return { agenda: null, erros };
   return {
     agenda: {
@@ -184,6 +200,8 @@ export function validarAgendaDoAgente(raw: unknown): { agenda: AgendaDoAgente | 
       profissionalIds,
       produtoIds,
       ...(typeof o.exigirReserva === 'boolean' ? { exigirReserva: o.exigirReserva } : {}),
+      ...(o.feriadosNacionais === false ? { feriadosNacionais: false } : {}),
+      ...(bloqueios.length > 0 ? { bloqueios } : {}),
     },
     erros: [],
   };
@@ -348,11 +366,13 @@ export async function definicoesDasFerramentasDeAgenda(
       name: 'remarcar',
       description:
         'Move a reunião marcada desta pessoa para um horário devolvido por consultar_horarios. ' +
-        'Só chame depois de o lead confirmar o novo horário.',
+        'Só chame depois de o lead confirmar o novo horário. Use `opcao` com o número do novo horário em <estado>.',
       parameters: {
         type: 'object',
-        properties: { horario_id: { type: 'string', description: 'O id do novo horário.' } },
-        required: ['horario_id'],
+        properties: {
+          opcao: { type: 'integer', minimum: 1, description: 'O número do novo horário, como está em <estado>.' },
+          horario_id: { type: 'string', description: 'Alternativa a `opcao`: o id do novo horário.' },
+        },
       },
     },
     {
@@ -416,9 +436,7 @@ export async function executarFerramentaDeAgenda(
         return `Não entendi o horário "${texto(args.horario_desejado)}". Passe no formato HH:MM (ex.: 15:00).`;
       }
       const de = dia ? null : quando?.aPartirDe ? dataMinima(quando.aPartirDe, catalogo.timezone) : dataMinima(texto(args.a_partir_de), catalogo.timezone);
-      const foraDoExpediente = dia ? motivoForaDoExpediente({ dia, periodo, horarioDesejado, prof, catalogo }) : null;
-
-      const { horarios, avisos } = await agendaService.consultarHorarios({
+      const { horarios, avisos, fechado } = await agendaService.consultarHorarios({
         accountId: ctx.accountId,
         agenda,
         // E6.7: o MESMO relógio que interpretou "hoje"/"amanhã" calcula os horários.
@@ -448,6 +466,9 @@ export async function executarFerramentaDeAgenda(
       const quantidade = lerQuantidade(args.quantidade);
       const mostrados = horarios.slice(0, quantidade);
       const linhas: string[] = [];
+      // Correções 17/12 (item 2): dia fechado — a linha diz por quê; abaixo, o próximo dia com atendimento.
+      if (fechado) linhas.push(fechado);
+      const foraDoExpediente = dia && !fechado ? motivoForaDoExpediente({ dia, periodo, horarioDesejado, prof, catalogo }) : null;
       // E2.7: pedido fora do expediente. É dado, não instrução: o que foi pedido, por que não cabe,
       // e logo abaixo vêm os horários mais próximos DENTRO dele.
       if (foraDoExpediente) linhas.push(`fora_do_expediente: true (${foraDoExpediente}). Os horários abaixo são os mais próximos dentro do expediente.`);
@@ -484,6 +505,10 @@ export async function executarFerramentaDeAgenda(
             error: err instanceof Error ? err.message : String(err),
           });
         }
+        // Correções 17/12 (item 1): a hora pedida ocupada é dita numa linha própria — o modelo não pode
+        // concluir "não tem" nem "tem" por conta própria. Livre, ela é a opção 1.
+        const ocupada = horaPedidaOcupada(horarioDesejado, dia, mostrados, catalogo.timezone, fechado, foraDoExpediente);
+        if (ocupada) linhas.push(ocupada);
         linhas.push(`Horários livres para ${servico.nome} (${servico.duracaoMinutos} min)${pedido ? ` — pedido: ${pedido}` : ''}:`);
         // O número é o MESMO do <estado> (`opcao`); o id segue na linha para quem
         // ainda o usa (`id` continua aceito) e para a consulta sem conversa.
@@ -583,10 +608,18 @@ export async function executarFerramentaDeAgenda(
     case 'remarcar': {
       // Em sombra, a reunião fingida da conversa é remarcada pelo próprio
       // serviço (calendário em memória) — nada é gravado.
+      // Correções 17/12 (item 4): `opcao` (o número da oferta), como em reservar e agendar.
+      let horarioId = texto(args.horario_id);
+      if (mandouOpcao(args.opcao)) {
+        const alvo = await resolverAlvo('remarquei', args, ctx, chaveDeSombra, catalogo.timezone);
+        if ('recusa' in alvo) return alvo.recusa;
+        horarioId = alvo.id;
+      }
+      if (!horarioId) return 'NÃO remarquei: informe `opcao` com o número do novo horário em <estado>.';
       const r = await agendaService.remarcar({
         accountId: ctx.accountId,
         agenda,
-        horarioId: texto(args.horario_id),
+        horarioId,
         contactId: ctx.contactId,
         conversationId: ctx.conversationId,
         chaveDeSombra,
@@ -706,7 +739,7 @@ async function textoDeReservaVencidaOcupada(
  * oferta vencida é recusa de dado, sem instrução de conversa.
  */
 async function resolverAlvo(
-  verbo: 'reservei' | 'marquei',
+  verbo: 'reservei' | 'marquei' | 'remarquei',
   args: Record<string, unknown>,
   ctx: ContextoDeAgenda,
   chaveDeSombra: string | null,
@@ -766,6 +799,27 @@ function motivoForaDoExpediente(p: {
     }
   }
   return null;
+}
+
+/**
+ * Correções 17/12 (item 1): "09:30 não está livre em 18/12." quando a hora pedida não está entre as
+ * opções do dia — o dia pedido ou, sem dia, o da primeira opção. Nada quando a hora está livre, quando
+ * o dia está fechado ou fora do expediente (essas já têm linha própria), ou sem hora pedida.
+ */
+function horaPedidaOcupada(
+  horario: string | null,
+  dia: string | null,
+  mostrados: { inicio: Date }[],
+  tz: string,
+  fechado: string | undefined,
+  foraDoExpediente: string | null
+): string | null {
+  if (!horario || fechado || foraDoExpediente || mostrados.length === 0) return null;
+  const alvo = dia ?? formatInTimeZone(mostrados[0].inicio, tz, 'yyyy-MM-dd');
+  const livre = mostrados.some(
+    (h) => formatInTimeZone(h.inicio, tz, 'yyyy-MM-dd') === alvo && formatInTimeZone(h.inicio, tz, 'HH:mm') === horario
+  );
+  return livre ? null : `${horario} não está livre em ${alvo.slice(8, 10)}/${alvo.slice(5, 7)}.`;
 }
 
 /** "manha" | "tarde" | "noite" → período; "qualquer", vazio ou lixo → null. */

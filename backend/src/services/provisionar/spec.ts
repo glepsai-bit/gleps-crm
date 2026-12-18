@@ -26,6 +26,7 @@
  */
 
 import { z } from 'zod';
+import { validarBloqueios } from '../agenda/feriados';
 import { FERRAMENTAS_COM_COMPLEMENTO, MAX_COMPLEMENTO_DA_FERRAMENTA } from './ajustes-do-spec';
 import { MAX_TERMOS_VETADOS, MAX_TAMANHO_DO_TERMO, MIN_TAMANHO_DO_TERMO } from '../ai/checagem-de-saida';
 
@@ -62,6 +63,8 @@ export const MAX_CHARS_POR_EXEMPLO = 800;
 
 /** v1.2 — como a política de preço limita o que o agente diz. */
 export const MODOS_DE_PRECO = ['informar', 'faixa', 'so_da_etapa_agendada', 'nunca'] as const;
+/** Correções 17/12 — `politicas.ia.modo`. */
+export const MODOS_DE_IA = ['se_perguntarem', 'declarar'] as const;
 export type ModoDePreco = (typeof MODOS_DE_PRECO)[number];
 
 /** v1.2 — chaves que o motor já usa em `motivo_transferencia`; o cliente não as reaproveita. */
@@ -479,6 +482,17 @@ export const specSchema = z
         // tem `valorPadrao` > 0; `true`/`false` explícito vence. O que sai de
         // `validarSpec` já traz o valor efetivo (ver `resolverExigirReserva`).
         exigirReserva: z.boolean({ invalid_type_error: 'agenda.exigirReserva precisa ser true ou false' }).optional(),
+        // Correções 17/12 (item 2): feriados nacionais (os móveis incluídos) fechados por padrão;
+        // `false` desliga. `bloqueios[]`: recesso, feriado local — { inicio, fim, motivo }, AAAA-MM-DD.
+        feriadosNacionais: z.boolean({ invalid_type_error: 'agenda.feriadosNacionais precisa ser true ou false' }).optional(),
+        bloqueios: z
+          .unknown()
+          .optional()
+          .transform((v, ctx) => {
+            const { bloqueios, erros } = validarBloqueios(v);
+            for (const message of erros) ctx.addIssue({ code: z.ZodIssueCode.custom, message });
+            return bloqueios;
+          }),
       })
       .optional()
       .default({ ativo: false, horarios: [], profissionais: [], antecedenciaMinimaHoras: 2 }),
@@ -511,7 +525,19 @@ export const specSchema = z
     exemplos: z.array(exemploSchema).max(MAX_EXEMPLOS, `exemplos: no máximo ${MAX_EXEMPLOS}`).optional().default([]),
     naoAtende: z.array(naoAtendeSchema).max(MAX_NAO_ATENDE, `naoAtende: no máximo ${MAX_NAO_ATENDE}`).optional().default([]),
     politicas: z
-      .object({ preco: politicaDePrecoSchema.optional().nullable() })
+      .object({
+        preco: politicaDePrecoSchema.optional().nullable(),
+        // Correções 17/12 (item 3): "se_perguntarem" (padrão, o de sempre) ou "declarar" — a Resolução
+        // CFM 2.454/2026 obriga clínica médica a dizer que é IA na primeira mensagem.
+        ia: z
+          .object({
+            modo: z.enum(MODOS_DE_IA, {
+              errorMap: () => ({ message: `politicas.ia.modo precisa ser um de: ${MODOS_DE_IA.join(', ')}` }),
+            }),
+          })
+          .optional()
+          .nullable(),
+      })
       .optional()
       .nullable(),
     funil: z

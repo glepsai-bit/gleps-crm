@@ -65,6 +65,7 @@ import { politicaDePreco, valoresPermitidosPelaPolitica } from './provisionar/po
 import { valoresCitados } from './agenda/valor';
 import { montarGrafo, nomeDoFluxo, type EtapasDoFluxo } from './provisionar/template-fluxo';
 import { followupPolitica } from './flow/followup-politica';
+import { lerBloqueios, type BloqueioDaAgenda } from './agenda/feriados';
 
 /**
  * ETAPA G — modelo padrão do provisionamento (venda): `gpt-4.1`. O PATCH
@@ -332,6 +333,8 @@ class ProvisionarService {
       profissionalIds?: string[];
       produtoIds?: string[];
       exigirReserva?: boolean;
+      feriadosNacionais?: boolean;
+      bloqueios?: unknown;
     } | null;
     const profissionalIds = agendaDoAgente?.profissionalIds ?? [];
 
@@ -364,6 +367,9 @@ class ProvisionarService {
         ativo: agendaDoAgente?.ativo === true,
         // A trava para marcar como está GRAVADA no agente (spec: `agenda.exigirReserva`).
         exigirReserva: agendaDoAgente?.ativo === true && agendaDoAgente.exigirReserva === true,
+        // Correções 17/12: o que fecha dias na agenda deste agente, como está gravado.
+        feriadosNacionais: agendaDoAgente?.feriadosNacionais !== false,
+        bloqueios: lerBloqueios(agendaDoAgente?.bloqueios),
         configuracao,
         profissionais: profissionais.map((u) => ({ userId: u.id, nome: u.nome, email: u.email })),
       },
@@ -1112,7 +1118,14 @@ class ProvisionarService {
     productIds: string[],
     avisos: string[]
   ): Promise<{
-    agendaDoAgente: { ativo: boolean; profissionalIds: string[]; produtoIds: string[]; exigirReserva?: boolean } | null;
+    agendaDoAgente: {
+      ativo: boolean;
+      profissionalIds: string[];
+      produtoIds: string[];
+      exigirReserva?: boolean;
+      feriadosNacionais?: boolean;
+      bloqueios?: BloqueioDaAgenda[];
+    } | null;
     profissionais: Record<string, string | null>;
   }> {
     const profissionais: Record<string, string | null> = {};
@@ -1177,6 +1190,9 @@ class ProvisionarService {
         // O valor EFETIVO (explícito do spec, ou calculado pelo preço dos serviços), true ou false.
         // Agente antigo, sem o campo gravado, fica desligado até ser provisionado de novo.
         exigirReserva: spec.agenda.exigirReserva === true,
+        // Correções 17/12: feriados nacionais fechados salvo `false` explícito; bloqueios do spec.
+        ...(spec.agenda.feriadosNacionais === false ? { feriadosNacionais: false } : {}),
+        ...(spec.agenda.bloqueios.length > 0 ? { bloqueios: spec.agenda.bloqueios } : {}),
       },
       profissionais,
     };

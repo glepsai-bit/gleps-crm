@@ -56,6 +56,8 @@ export interface ParametrosDeCalculo {
   de: Date;
   ate: Date;
   ocupados: Ocupacao[];
+  /** Correções 17/12: dia civil (AAAA-MM-DD, no fuso) sem atendimento — feriado, bloqueio. */
+  diaFechado?: (dataCivil: string) => boolean;
 }
 
 const MINUTO = 60_000;
@@ -268,6 +270,14 @@ export function selecionarHorarios<T extends { inicio: Date }>(horarios: T[], o:
     }
     if (!pegou) break;
   }
+  if (o.horarioDesejadoMinutos !== null && o.horarioDesejadoMinutos !== undefined) {
+    // Correções 17/12 (item 1): com hora pedida, a ordem é a da PROXIMIDADE dentro de cada dia (dias em
+    // ordem) — o pedido, se livre, é a opção 1. Em ordem de relógio, quem mostra só as 3 primeiras
+    // mostrava 08:00, 08:30 e 09:00 para quem pediu 09:30 (livre).
+    const posicao = new Map<T, number>();
+    filas.forEach((fila, d) => fila.forEach((h, i) => posicao.set(h, d * 10_000 + i)));
+    return resultado.sort((a, b) => (posicao.get(a) ?? 0) - (posicao.get(b) ?? 0));
+  }
   return resultado.sort((a, b) => a.inicio.getTime() - b.inicio.getTime());
 }
 
@@ -310,6 +320,7 @@ export function calcularHorarios(p: ParametrosDeCalculo): Horario[] {
     cursor = new Date(cursor.getTime() + DIA);
     if (diasVistos.has(data)) continue;
     diasVistos.add(data);
+    if (p.diaFechado?.(data)) continue;
 
     const faixas = p.horarios[String(diaDaSemana)] ?? [];
     for (const faixa of faixas) {

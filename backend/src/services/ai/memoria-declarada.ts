@@ -552,6 +552,10 @@ const CAMADAS: readonly (readonly [RegExp, string])[] = [
  * o agente perguntar de novo o que o lead já disse.
  */
 export function valorDeMemoriaVazio(valor: string): boolean {
+  // Correções 17/12 (item 4): estes três, em QUALQUER parte do texto, recusam o valor — pedido explícito
+  // da plataforma ("Manhã, horário não especificado" não é fato a guardar). É a exceção ao "exata, nunca
+  // contém" acima, e só para eles.
+  if (CONTEM_VAZIO.test(semAcento(valor))) return true;
   // "Não informado (lead não respondeu)", "Não informado - perguntar depois": o vazio com a explicação dele.
   // Vazio só se TODAS as partes forem vazio ou motivo do vazio — "Não sei, talvez à tarde" é resposta.
   // "Desconhecido(a)", "desconhecido/a": a marca de gênero não muda o valor.
@@ -559,6 +563,20 @@ export function valorDeMemoriaVazio(valor: string): boolean {
   const partes = valor.split(/\s*(?:[()[\],;]|\s[-–—]\s)\s*/).filter((p) => /[\p{L}\p{N}]/u.test(p));
   if (partes.length > 1 && partes.every((p) => valorSoVazio(p) || MOTIVO_DO_VAZIO.test(semAcento(p)))) return true;
   return valorSoVazio(valor);
+}
+
+/** "não especificado(a)(s)", "não informado(a)(s)", "a definir" em qualquer parte (correções 17/12). */
+const CONTEM_VAZIO = /\bnao (?:especificad|informad)[oa]s?\b|\ba definir\b/;
+
+/**
+ * Correções 17/12 (item 4): o valor que já está guardado no campo é IGUAL ao novo? (sem diferença de
+ * acento, maiúscula, espaço e pontuação nas pontas). Aceita o registro `{ v, por, em }` ou o texto cru.
+ */
+export function mesmoValorGuardado(guardado: unknown, valor: string): boolean {
+  const v = guardado && typeof guardado === 'object' && !Array.isArray(guardado) ? (guardado as { v?: unknown }).v : guardado;
+  if (typeof v !== 'string' && typeof v !== 'number') return false;
+  const norm = (x: string) => semAcento(x).replace(/\s+/g, ' ').replace(/^[\s.,;:!?]+|[\s.,;:!?]+$/g, '');
+  return norm(String(v)) === norm(valor);
 }
 
 /** Por que ficou vazio, escrito pelo modelo ao lado do marcador: "perguntar depois", "aguardar retorno". */

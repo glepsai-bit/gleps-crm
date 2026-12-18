@@ -48,6 +48,7 @@ import { lerHorariosDaMensagem, type LeituraDaMensagem } from './agenda/oferta-v
 import { mesmaOferta, ofertaQueFica, type LugarDaOferta, type OfertaDoTurno } from './agenda/oferta-do-turno';
 import { formatInTimeZone } from 'date-fns-tz';
 import { ptBR } from 'date-fns/locale';
+import { linhaDeDiaFechado, motivoDoDiaFechado, type FechamentosDaAgenda } from './agenda/feriados';
 
 export interface ConfiguracaoDaAgenda {
   antecedenciaMinimaMinutos: number;
@@ -191,7 +192,15 @@ export interface RecusaDaAgenda {
 }
 
 /** O que o agente pode marcar — o campo `agenda` dele, como o serviço enxerga. */
-export interface AgendaParaMarcar {
+/**
+ * Como o lead lê o profissional de uma reunião gravada: `nomeExibicao` ("Dra. Natiele"); sem ele, o
+ * nome do usuário (correções 17/12 — as ferramentas mostravam "Nattielle diniz silva").
+ */
+function nomeDoProfissional(p: { nome: string; agendaProfissional?: { nomeExibicao: string | null } | null } | null | undefined): string {
+  return p?.agendaProfissional?.nomeExibicao?.trim() || p?.nome || 'profissional';
+}
+
+export interface AgendaParaMarcar extends FechamentosDaAgenda {
   profissionalIds: string[];
   produtoIds: string[];
   /**
@@ -500,7 +509,8 @@ class AgendaService {
     const profissionais = await Promise.all(
       regras.map(async (r) => ({
         userId: r.userId,
-        nome: r.user.nome,
+        // Correções 17/12: o lead lê `nomeExibicao` ("Dra. Natiele") em todo lugar, não o nome do usuário.
+        nome: r.nomeExibicao?.trim() || r.user.nome,
         horarios: r.horarios as unknown as HorariosSemanais,
         intervaloMinutos: r.intervaloMinutos,
         google: await agendaGoogleService.estado(r.userId),
@@ -585,7 +595,8 @@ class AgendaService {
    */
   async consultarHorarios(params: {
     accountId: string;
-    agenda: { profissionalIds: string[]; produtoIds: string[] };
+    /** Feriados e bloqueios (correções 17/12) vêm junto: dia fechado não é oferecido. */
+    agenda: { profissionalIds: string[]; produtoIds: string[] } & FechamentosDaAgenda;
     produtoId: string;
     /** Restringe a um profissional. Ausente = todos os que o agente pode marcar. */
     profissionalId?: string | null;
@@ -607,9 +618,15 @@ class AgendaService {
     chaveDeSombra?: string | null;
     shadow?: boolean;
     agora?: Date;
-  }): Promise<{ horarios: HorarioOferecido[]; avisos: string[] }> {
+  }): Promise<{
+    horarios: HorarioOferecido[];
+    avisos: string[];
+    /** Correções 17/12: o dia pedido está fechado — "25/12 não tem atendimento (feriado: Natal)." */
+    fechado?: string;
+  }> {
     const agora = params.agora ?? new Date();
     const catalogo = await this.catalogoDoAgente(params.accountId, params.agenda);
+    const diaFechado = (data: string): boolean => motivoDoDiaFechado(data, params.agenda) !== null;
     const servico = catalogo.servicos.find((s) => s.id === params.produtoId);
     if (!servico) throw new ValidationError('Este serviço não pode ser agendado por este agente');
 
@@ -665,6 +682,7 @@ class AgendaService {
           de,
           ate,
           ocupados,
+          diaFechado,
         });
         for (const h of livres) {
           todos.push({
@@ -732,6 +750,16 @@ class AgendaService {
       if (diaPedido.fim <= agora) {
         avisos.push(`${rotuloDoDia} já passou`);
         return { horarios: [], avisos };
+      }
+      // Correções 17/12 (item 2): dia fechado (feriado, bloqueio). A linha diz por quê, e vêm os horários
+      // do PRÓXIMO dia com atendimento — os 7 dias seguintes; vazios, até a janela máxima.
+      const motivo = params.dia ? motivoDoDiaFechado(params.dia, params.agenda) : null;
+      if (motivo && params.dia) {
+        const fechado = linhaDeDiaFechado(params.dia, motivo);
+        const curto = new Date(Math.min(diaPedido.fim.getTime() + DIAS_DA_PRIMEIRA_CONSULTA * DIA, janelaMaxima.getTime()));
+        let proximos = curto > diaPedido.fim ? selecionar(await buscar(diaPedido.fim, curto), true) : [];
+        if (proximos.length === 0 && janelaMaxima > curto) proximos = selecionar(await buscar(curto, janelaMaxima), true);
+        return { horarios: comIds(proximos), avisos, fechado };
       }
       const noDia = selecionar(await buscar(diaPedido.inicio, diaPedido.fim), true);
       if (noDia.length > 0) return { horarios: comIds(noDia), avisos };
@@ -806,7 +834,7 @@ class AgendaService {
       },
       orderBy: { createdAt: 'desc' },
       include: {
-        profissional: { select: { nome: true } },
+        profissional: { select: { nome: true, agendaProfissional: { select: { nomeExibicao: true } } } },
         product: { select: { nome: true } },
       },
     });
@@ -819,7 +847,7 @@ class AgendaService {
       inicio: ev.startTime,
       fim: ev.endTime,
       rotulo: rotuloDoHorario(ev.startTime, timezone),
-      profissional: ev.profissional?.nome ?? 'profissional',
+      profissional: nomeDoProfissional(ev.profissional),
       servico: ev.product?.nome ?? ev.title,
       expiraEm: ev.holdExpiresAt,
       vencida: ev.holdExpiresAt <= agora,
@@ -1063,7 +1091,7 @@ class AgendaService {
       orderBy: { startTime: 'asc' },
       take: MAXIMO_DE_CONSULTAS_NO_ESTADO,
       include: {
-        profissional: { select: { nome: true } },
+        profissional: { select: { nome: true, agendaProfissional: { select: { nomeExibicao: true } } } },
         product: { select: { nome: true } },
       },
     });
@@ -1076,7 +1104,7 @@ class AgendaService {
       inicio: ev.startTime,
       fim: ev.endTime,
       rotulo: rotuloDoHorario(ev.startTime, timezone),
-      profissional: ev.profissional?.nome ?? 'profissional',
+      profissional: nomeDoProfissional(ev.profissional),
       servico: ev.product?.nome ?? ev.title,
     }));
   }
@@ -1203,6 +1231,11 @@ class AgendaService {
     const prof = catalogo.profissionais.find((p) => p.userId === h.profissionalId);
     if (!prof) return { ok: false, motivo: 'este profissional não está mais disponível para agendamento' };
 
+    // Correções 17/12 (item 2): reservar, agendar e remarcar recusam horário em dia fechado.
+    const diaCivil = formatInTimeZone(h.inicio, catalogo.timezone, 'yyyy-MM-dd');
+    const fechado = motivoDoDiaFechado(diaCivil, agenda);
+    if (fechado) return { ok: false, motivo: linhaDeDiaFechado(diaCivil, fechado).replace(/\.$/, '') };
+
     const fim = new Date(h.inicio.getTime() + servico.duracaoMinutos * MINUTO);
     const { ocupados, indisponivel } = await this.ocupacoesDe(
       accountId,
@@ -1225,6 +1258,7 @@ class AgendaService {
         antecedenciaMinimaMinutos: catalogo.configuracao.antecedenciaMinimaMinutos,
         janelaMaximaDias: catalogo.configuracao.janelaMaximaDias,
         ocupados,
+        diaFechado: (data) => motivoDoDiaFechado(data, agenda) !== null,
       },
       h.inicio
     );
@@ -1728,7 +1762,7 @@ class AgendaService {
         },
         orderBy: { startTime: 'asc' },
         include: {
-          profissional: { select: { id: true, nome: true } },
+          profissional: { select: { id: true, nome: true, agendaProfissional: { select: { nomeExibicao: true } } } },
           product: { select: { id: true, nome: true } },
         },
       });
@@ -1749,7 +1783,7 @@ class AgendaService {
       fim,
       rotulo: rotuloDoHorario(inicio, timezone),
       profissionalId: ev.profissionalUserId as string,
-      profissional: ev.profissional?.nome ?? 'profissional',
+      profissional: nomeDoProfissional(ev.profissional),
       produtoId: ev.productId,
       servico: ev.product?.nome ?? ev.title,
       googleEventId: ev.googleEventId,

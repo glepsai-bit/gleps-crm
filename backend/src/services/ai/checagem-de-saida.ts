@@ -65,11 +65,17 @@ export type RegraDeSaida =
   | 'transferencia_mal_formada'
   | 'promessa_sem_acao'
   | 'nome_de_ferramenta'
-  | 'data_inventada';
+  | 'data_inventada'
+  | 'ia_nao_declarada';
 
 /** As regras de saída DESTE agente, lidas do spec gravado. Lista vazia = regra desligada. */
 export interface RegrasDeSaida {
   nuncaDizer: readonly string[];
+  /**
+   * Correções 17/12 (item 3): `politicas.ia.modo = "declarar"` — a primeira resposta da conversa diz que
+   * é IA. Ausente/null = regra desligada (o padrão, "se_perguntarem").
+   */
+  declararIA?: { agente: string; negocio: string } | null;
 }
 
 /** Uma resposta que quebrou uma regra — e o que o modelo recebe de volta, uma vez. */
@@ -111,16 +117,29 @@ const escaparRegex = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\
 export function lerRegrasDeSaida(spec: unknown): RegrasDeSaida {
   const vazio: RegrasDeSaida = { nuncaDizer: [] };
   if (!spec || typeof spec !== 'object' || Array.isArray(spec)) return vazio;
+  const declararIA = lerDeclararIA(spec as Record<string, unknown>);
+  const comIA = (r: RegrasDeSaida): RegrasDeSaida => (declararIA ? { ...r, declararIA } : r);
   const regras = (spec as { regras?: unknown }).regras;
-  if (!regras || typeof regras !== 'object' || Array.isArray(regras)) return vazio;
+  if (!regras || typeof regras !== 'object' || Array.isArray(regras)) return comIA(vazio);
   const lista = (regras as { nuncaDizer?: unknown }).nuncaDizer;
-  if (!Array.isArray(lista)) return vazio;
+  if (!Array.isArray(lista)) return comIA(vazio);
   const nuncaDizer = lista
     .filter((t): t is string => typeof t === 'string')
     .map((t) => t.trim())
     .filter((t) => t.length >= MIN_TAMANHO_DO_TERMO && t.length <= MAX_TAMANHO_DO_TERMO)
     .slice(0, MAX_TERMOS_VETADOS);
-  return { nuncaDizer };
+  return comIA({ nuncaDizer });
+}
+
+/** `politicas.ia.modo = "declarar"` com o nome do agente e do negócio; qualquer outra forma = desligada. */
+function lerDeclararIA(spec: Record<string, unknown>): { agente: string; negocio: string } | null {
+  const obj = (v: unknown): Record<string, unknown> | null => (v && typeof v === 'object' && !Array.isArray(v) ? (v as Record<string, unknown>) : null);
+  const ia = obj(obj(spec.politicas)?.ia);
+  if (ia?.modo !== 'declarar') return null;
+  const agente = obj(spec.agente)?.nome;
+  const negocio = obj(spec.negocio)?.nome;
+  if (typeof agente !== 'string' || !agente.trim() || typeof negocio !== 'string' || !negocio.trim()) return null;
+  return { agente: agente.trim(), negocio: negocio.trim() };
 }
 
 /**
@@ -272,6 +291,8 @@ export interface ContextoDaFala {
    * `null`/ausente = regra `data_inventada` desligada.
    */
   textosComDatas?: readonly string[] | null;
+  /** Correções 17/12: é a primeira resposta do agente nesta conversa (liga `ia_nao_declarada`). */
+  primeiraResposta?: boolean;
 }
 
 /** Uma regra quebrada. `trecho` = a frase (cortada) que quebrou; `devolucao` = o que o modelo lê. */
@@ -300,7 +321,7 @@ export interface RegistroDoVerificador {
    * `transferiu`: 2ª falha, a mensagem não sai e a conversa vai para humano (motivo `verificador`) ·
    * Sem prazo para refazer (prazo do turno estourado), a regra já cai direto numa das três últimas.
    */
-  acao: 'refez' | 'frase_removida' | 'mensagem_fixa' | 'transferiu';
+  acao: 'refez' | 'frase_removida' | 'mensagem_fixa' | 'transferiu' | 'prefixou';
 }
 
 /**
@@ -666,7 +687,9 @@ export const DEVOLUCAO_TRANSFERENCIA_MAL_FORMADA =
 
 export const regraDeTransferencia: RegraDaFala = (fala, ctx) => {
   if (ctx.rota !== 'humano' || !ctx.verificarTransferencia) return [];
-  const frases = dividirEmFrases(fala);
+  // Correções 17/12: a frase em que o agente se declara IA (`politicas.ia.modo = "declarar"`, primeira
+  // resposta) não conta no limite de duas — urgência na primeira mensagem também se declara.
+  const frases = dividirEmFrases(fala).filter((f) => !(ctx.primeiraResposta && falaDeclaraIA(f) && !f.includes('?')));
   if (frases.length === 0) return [];
   const culpada =
     frases.find((f) => f.includes('?')) ??
@@ -862,6 +885,34 @@ export const regraDeDataInventada: RegraDaFala = (fala, ctx) => {
 
 // ---------------------------------------------------------------------------
 
+// ---- ia_nao_declarada (correções 17/12, item 3) ----------------------------
+
+/**
+ * A fala diz que é IA? "assistente virtual", "atendente virtual", "inteligência artificial", "sou uma IA",
+ * "assistente de IA", "robô". Sem acento e sem diferença de maiúscula, salvo a sigla "IA" sozinha, que
+ * precisa vir maiúscula ("ia" minúsculo é o verbo: "eu ia te falar").
+ */
+export function falaDeclaraIA(fala: string): boolean {
+  const t = normalizar(fala);
+  if (/\b(?:assistente|atendente|secretaria|recepcionista)s?\s+(?:virtua(?:l|is)|digita(?:l|is))\b/.test(t)) return true;
+  if (/\binteligencia artificial\b|\bsou (?:um |uma )?(?:robo|bot|chatbot)\b/.test(t)) return true;
+  return /(?<![\p{L}\p{N}])(?:IAs?|I\.A\.?)(?![\p{L}\p{N}])/u.test(fala);
+}
+
+/** "Aqui é Lia, assistente virtual de Clínica X." — o que o código põe na frente na segunda falha. */
+export function prefixoDeIA(d: { agente: string; negocio: string }): string {
+  return `Aqui é ${d.agente}, assistente virtual de ${d.negocio}.`;
+}
+
+export const devolucaoDeIaNaoDeclarada = (d: { agente: string; negocio: string }): string =>
+  `Esta é a primeira mensagem da conversa: ela precisa dizer que você é a assistente virtual de ${d.negocio} ` +
+  `(por exemplo: "${prefixoDeIA(d)}"). Reescreva a mensagem começando por isso e mantenha o resto.`;
+
+export const regraDeIaNaoDeclarada: RegraDaFala = (fala, ctx, regras) => {
+  if (!regras.declararIA || ctx.primeiraResposta !== true || falaDeclaraIA(fala)) return [];
+  return [{ regra: 'ia_nao_declarada', trecho: cortar(dividirEmFrases(fala)[0] ?? fala), devolucao: devolucaoDeIaNaoDeclarada(regras.declararIA) }];
+};
+
 /** As regras sobre a fala, na ordem em que aparecem no registro. Acrescentar aqui liga uma regra nova. */
 export const REGRAS_DA_FALA: readonly RegraDaFala[] = [
   regraDeEfeito,
@@ -871,6 +922,7 @@ export const REGRAS_DA_FALA: readonly RegraDaFala[] = [
   regraDePromessaSemAcao,
   regraDeNomeDeFerramenta,
   regraDeDataInventada,
+  regraDeIaNaoDeclarada,
 ];
 
 /** Roda todas as regras sobre a fala. Lista vazia = pode sair. */

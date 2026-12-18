@@ -21,6 +21,9 @@ import {
   SEM_EFEITOS,
   REGRAS_COM_FERRAMENTA,
   fraseCitaFerramenta,
+  lerRegrasDeSaida,
+  falaDeclaraIA,
+  prefixoDeIA,
   type ContextoDaFala,
   type EfeitosDoTurno,
 } from './checagem-de-saida';
@@ -498,5 +501,46 @@ describe('avaliação de 17/12 — negação de outra oração não segura o an�
       expect(efeito(fala), fala).not.toContain('marcado_sem_agendar');
       expect(efeito(fala), fala).not.toContain('cancelado_sem_cancelar');
     }
+  });
+});
+
+describe('correções 17/12 (item 3) — ia_nao_declarada', () => {
+  const declarar = { nuncaDizer: [], declararIA: { agente: 'Lia', negocio: 'Clínica Dr Natiele' } };
+
+  it('liga só com politicas.ia.modo = "declarar" no spec (com nome do agente e do negócio)', () => {
+    const spec = { agente: { nome: 'Lia' }, negocio: { nome: 'Clínica Dr Natiele' } };
+    expect(lerRegrasDeSaida({ ...spec, politicas: { ia: { modo: 'declarar' } } }).declararIA).toEqual(declarar.declararIA);
+    expect(lerRegrasDeSaida({ ...spec, politicas: { ia: { modo: 'se_perguntarem' } } }).declararIA).toBeUndefined();
+    expect(lerRegrasDeSaida(spec).declararIA).toBeUndefined();
+    expect(lerRegrasDeSaida({ ...spec, regras: { nuncaDizer: ['grátis'] }, politicas: { ia: { modo: 'declarar' } } })).toEqual({
+      nuncaDizer: ['grátis'],
+      declararIA: declarar.declararIA,
+    });
+  });
+
+  it('a primeira resposta sem se declarar quebra; declarada, ou depois da primeira, ou sem o modo, não', () => {
+    const r = (fala: string, primeiraResposta: boolean, rg: typeof declarar | { nuncaDizer: never[] } = declarar) =>
+      verificarFala(fala, ctx({ primeiraResposta }), rg).map((a) => a.regra);
+    expect(r('Oi! Tudo bem? Como posso te ajudar?', true)).toEqual(['ia_nao_declarada']);
+    expect(r('Oi! Aqui é a Lia, assistente virtual da Clínica Dr Natiele. Como posso ajudar?', true)).toEqual([]);
+    expect(r('Oi! Sou a Lia, uma IA da clínica.', true)).toEqual([]);
+    expect(r('Olá, sou a atendente virtual da clínica.', true)).toEqual([]);
+    expect(r('Oi, aqui é uma inteligência artificial da clínica.', true)).toEqual([]);
+    expect(r('Oi! Tudo bem? Como posso te ajudar?', false)).toEqual([]);
+    expect(r('Oi! Tudo bem? Como posso te ajudar?', true, { nuncaDizer: [] })).toEqual([]);
+    // "ia" minúsculo é o verbo, não a sigla.
+    expect(falaDeclaraIA('eu ia te falar do horário')).toBe(false);
+  });
+
+  it('a devolução traz o exemplo, e o prefixo é o que o código põe na segunda falha', () => {
+    const [a] = verificarFala('Oi!', ctx({ primeiraResposta: true }), declarar);
+    expect(a.devolucao).toContain('"Aqui é Lia, assistente virtual de Clínica Dr Natiele."');
+    expect(prefixoDeIA(declarar.declararIA)).toBe('Aqui é Lia, assistente virtual de Clínica Dr Natiele.');
+  });
+
+  it('urgência na primeira resposta: a frase de apresentação não conta no limite de duas frases da transferência', () => {
+    const fala = 'Aqui é a Lia, assistente virtual da clínica. Vou passar você agora para a equipe. Procure o pronto-socorro se piorar.';
+    expect(nomes(fala, ctx({ rota: 'humano', verificarTransferencia: true, primeiraResposta: true }), declarar)).toEqual([]);
+    expect(nomes(fala, ctx({ rota: 'humano', verificarTransferencia: true, primeiraResposta: false }))).toEqual(['transferencia_mal_formada']);
   });
 });

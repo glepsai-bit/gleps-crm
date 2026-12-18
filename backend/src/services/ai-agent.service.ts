@@ -64,6 +64,8 @@ import {
   valoresForaDaLista,
   fraseTemTermoVetado,
   removerFrases,
+  falaDeclaraIA,
+  prefixoDeIA,
   devolucaoJunta,
   mensagemDeTransferenciaDoSpec,
   type ChecagemDeSaida,
@@ -90,6 +92,7 @@ import {
   chavesDeclaradas,
   ehChaveReservada,
   valorDeMemoriaVazio,
+  mesmoValorGuardado,
   type CampoDeMemoria,
 } from './ai/memoria-declarada';
 import {
@@ -1303,6 +1306,9 @@ class AiAgentService {
               ),
             ]
           : null,
+      // Correções 17/12 (item 3): sem fala do agente no histórico, esta é a primeira resposta da conversa.
+      primeiraResposta:
+        depth === 0 && !historico.messages.some((m) => m.role === 'assistant' && typeof m.content === 'string' && m.content.trim() !== ''),
     });
 
     const rotaDe = (e: Record<string, unknown> | null): string | null =>
@@ -1494,7 +1500,9 @@ class AiAgentService {
 
     // SEGUNDA FALHA: o que ainda está quebrado é tratado por código, sem outra ida ao modelo.
     if (quebrou(avaliacao)) {
-      const restantes = avaliacao.achados;
+      // `ia_nao_declarada` é tratada à parte, no fim: o código põe a apresentação na frente da fala final.
+      const iaNaoDeclarada = avaliacao.achados.find((a) => a.regra === 'ia_nao_declarada');
+      const restantes = avaliacao.achados.filter((a) => a.regra !== 'ia_nao_declarada');
       const rotaHumana = rotaDe(estruturadoAtual) === 'humano';
       const motivoValido = typeof estruturadoAtual?.motivo_transferencia === 'string' && !!estruturadoAtual.motivo_transferencia;
       let fala = falaAtual ?? '';
@@ -1530,6 +1538,18 @@ class AiAgentService {
       }
 
       if (transferir) fala = mensagemFixa;
+      // Correções 17/12 (item 3): a primeira resposta não se declarou nem depois de refeita — o código põe
+      // "Aqui é <agente>, assistente virtual de <negócio>." na frente (também da mensagem fixa).
+      let prefixou = false;
+      if (iaNaoDeclarada && regrasDeSaida.declararIA && !falaDeclaraIA(fala)) {
+        fala = `${prefixoDeIA(regrasDeSaida.declararIA)} ${fala}`.trim();
+        prefixou = true;
+        verificador.push({ regra: 'ia_nao_declarada', trecho: iaNaoDeclarada.trecho, acao: 'prefixou' });
+        logger.warn('[verificador] primeira resposta sem se declarar IA nas duas tentativas; o código pôs a apresentação', {
+          agentId: agent.id,
+          conversationId: input.conversationId,
+        });
+      }
       if (acao) {
         for (const a of restantes) verificador.push({ regra: a.regra, trecho: a.trecho, acao });
         logger.warn('[verificador] segunda falha; o código corrigiu a resposta', {
@@ -1542,7 +1562,7 @@ class AiAgentService {
       }
 
       // Mensagem trocada: vale na saída estruturada e no texto.
-      if (acao) {
+      if (acao || prefixou) {
         if (estruturadoAtual) {
           estruturadoAtual = { ...estruturadoAtual, mensagem_de_resposta: fala };
         } else if (transferir) {
@@ -1611,7 +1631,7 @@ class AiAgentService {
         });
       }
       const acaoFinal = verificador[verificador.length - 1]?.acao;
-      if (acaoFinal === 'frase_removida' || acaoFinal === 'mensagem_fixa') {
+      if (acaoFinal === 'frase_removida' || acaoFinal === 'mensagem_fixa' || acaoFinal === 'prefixou') {
         tentativas.push({ texto: falaAtual, toolCalls: [], regras: [], porCodigo: true });
       }
       logger.info('[verificador] turno com regra quebrada', {
@@ -2415,7 +2435,12 @@ export const AVAILABLE_TOOLS: Record<string, AgentTool> = {
 
       // E6.7 — simulador: grava e devolve a memória como em produção (só em RAM), em vez de
       // "nada foi guardado" — senão a memória não é testada e o modelo repete a chamada.
+      // Correções 17/12 (item 4): o mesmo valor que já está guardado não é gravado de novo (5 de 10
+      // conversas do teste regravavam igual — custo, e o "por/em" do registro perdia o autor original).
+      const jaGuardado = `Já estava guardado (nada mudou): ${campo} = ${valor}`;
+
       if (ctx.chaveDeSombra && !(escopo === 'sessao' ? ctx.conversationId : ctx.contactId)) {
+        if (mesmoValorGuardado(calendarioSombra.memoria(ctx.chaveDeSombra, escopo === 'sessao' ? 'sessao' : 'memoria')[campo], valor)) return jaGuardado;
         calendarioSombra.gravarMemoria(ctx.chaveDeSombra, escopo === 'sessao' ? 'sessao' : 'memoria', campo, registro);
         return escopo === 'sessao' ? `Guardado nesta conversa: ${campo} = ${valor}` : `Guardado: ${campo} = ${valor}`;
       }
@@ -2431,6 +2456,7 @@ export const AVAILABLE_TOOLS: Record<string, AgentTool> = {
         if (!conversa) return 'Conversa não encontrada.';
 
         const attrsConversa = (conversa.customAttributes ?? {}) as Record<string, unknown>;
+        if (mesmoValorGuardado(attrsConversa[campo], valor)) return jaGuardado;
         // Chave CRUA, sem o prefixo `_agente.<id>.` de rascunho privado: campo
         // declarado é dado do atendimento, tem que ser legível por outro
         // agente e por relatório. O prefixo é pro que só interessa a um agente
@@ -2451,6 +2477,7 @@ export const AVAILABLE_TOOLS: Record<string, AgentTool> = {
       if (!contato) return 'Contato não encontrado.';
 
       const attrs = (contato.customAttributes ?? {}) as Record<string, unknown>;
+      if (mesmoValorGuardado(attrs[campo], valor)) return jaGuardado;
       await prisma.contact.update({
         where: { id: ctx.contactId },
         data: { customAttributes: { ...attrs, [campo]: registro } as object },
